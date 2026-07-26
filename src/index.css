@@ -1,0 +1,222 @@
+@import "tailwindcss";
+@import "leaflet/dist/leaflet.css";
+
+@theme {
+  --color-primary: #005f73;
+  --color-secondary: #0a9396;
+  --color-accent: #ee9b00;
+  --color-success: #94d2bd;
+  --color-bg-light: #f8f9fa;
+  --color-sidebar: #1b263b;
+  --color-text-main: #2b2d42;
+  --color-text-dim: #8d99ae;
+  --color-border-custom: #e9ecef;
+  
+  --shadow-card: 0 4px 12px rgba(0,0,0,0.05);
+  
+  --font-sans: 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+}
+
+@layer base {
+  body {
+    @apply bg-bg-light text-text-main font-sans;
+  }
+}
+
+@layer components {
+  .card {
+    @apply bg-white rounded-xl shadow-card border border-border-custom p-5;
+  }
+  
+  .btn-primary {
+    @apply bg-primary text-white px-4 py-2 rounded-lg font-semibold transition-all hover:opacity-90;
+  }
+  
+  .btn-secondary {
+    @apply bg-secondary text-white px-4 py-2 rounded-lg font-semibold transition-all hover:opacity-90;
+  }
+  
+  .badge {
+    @apply px-2 py-1 rounded text-[11px] font-bold uppercase;
+  }
+  
+  .badge-paid { @apply bg-[#d8f3dc] text-[#1b4332]; }
+  .badge-cash { @apply bg-[#fff3b0] text-[#7f5539]; }
+
+  .custom-scrollbar::-webkit-scrollbar {
+    width: 6px;
+  }
+  .custom-scrollbar::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  .custom-scrollbar::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.1);
+    border-radius: 10px;
+  }
+  .custom-scrollbar::-webkit-scrollbar-thumb:hover {
+    background: rgba(255, 255, 255, 0.2);
+  }
+
+  .scrollbar-none::-webkit-scrollbar {
+    display: none !important;
+  }
+  .scrollbar-none {
+    -ms-overflow-style: none !important;
+    scrollbar-width: none !important;
+  }
+}
+
+/* Premium Dark Theme Overrides for Owner Portal (AdminDashboard) */
+.owner-portal-dark {
+  background-color: #050505 !important;
+  color: #ffffff !important;
+}
+
+.owner-portal-dark .text-text-main,
+.owner-portal-dark h1,
+.owner-portal-dark h2,
+.owner-portal-dark h3,
+.owner-portal-dark h4 {
+  color: #ffffff !important;
+}
+
+.owner-portal-dark .text-text-dim {
+  color: rgba(255, 255, 255, 0.45) !important;
+}
+
+.owner-portal-dark .border-border-custom,
+.owner-portal-dark .border-stone-100,
+.owner-portal-dark .border-stone-200,
+.owner-portal-dark .border-stone-200\/60,
+.owner-portal-dark .border-stone-300,
+.owner-portal-dark .border-red-100,
+.owner-portal-dark .border-red-200 {
+  border-color: rgba(255, 255, 255, 0.08) !important;
+}
+
+.owner-portal-dark .bg-white,
+.owner-portal-dark .card {
+  background-color: #111111 !important;
+  border-color: rgba(255, 255, 255, 0.08) !important;
+  color: #ffffff !important;
+}
+
+.owner-portal-dark .bg-stone-50,
+.owner-portal-dark .bg-stone-100,
+.owner-portal-dark .bg-bg-light {
+  background-color: #161616 !important;
+}
+
+.owner-portal-dark .hover\:bg-stone-50:hover,
+.owner-portal-dark .hover\:bg-stone-100:hover,
+.owner-portal-dark .hover\:bg-stone-200:hover {
+  background-color: rgba(255, 255, 255, 0.08) !important;
+  color: #ffffff !important;
+}
+
+.owner-portal-dark input,
+.owner-portal-dark select,
+.owner-portal-dark textarea {
+  background-color: #161616 !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+  color: #ffffff !important;
+}
+
+.owner-portal-dark input::placeholder,
+.owner-portal-dark textarea::placeholder {
+  color: rgba(255, 255, 255, 0.35) !important;
+}
+
+/* Force light gray on stone-based label paragraphs */
+.owner-portal-dark .text-stone-400,
+.owner-portal-dark .text-stone-500,
+.owner-portal-dark .text-stone-600,
+.owner-portal-dark .text-stone-700,
+.owner-portal-dark .text-gray-400,
+.owner-portal-dark .text-gray-500,
+.owner-portal-dark .text-gray-600 {
+  color: rgba(255, 255, 255, 0.6) !important;
+}
+
+/* Force pure white on high-contrast text tags */
+.owner-portal-dark .text-stone-800,
+.owner-portal-dark .text-stone-900,
+.owner-portal-dark .text-stone-950,
+.owner-portal-dark .text-gray-900 {
+  color: #ffffff !important;
+}
+
+/* Make action buttons readable */
+.owner-portal-dark button.bg-white,
+.owner-portal-dark .bg-white button,
+.owner-portal-dark button.border {
+  background-color: #1c1c1c !important;
+  color: #ffffff !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+}
+
+.owner-portal-dark button.bg-white:hover,
+.owner-portal-dark button.border:hover {
+  background-color: #262626 !important;
+}
+
+/* Status alerts and system alerts */
+.owner-portal-dark .bg-red-50 {
+  background-color: rgba(239, 68, 68, 0.08) !important;
+}
+.owner-portal-dark .text-red-600,
+.owner-portal-dark .text-red-700 {
+  color: #fc8181 !important;
+}
+
+.owner-portal-dark .bg-emerald-50,
+.owner-portal-dark .bg-green-50 {
+  background-color: rgba(16, 185, 129, 0.08) !important;
+}
+.owner-portal-dark .text-emerald-700,
+.owner-portal-dark .text-green-700 {
+  color: #68d391 !important;
+}
+
+.owner-portal-dark .recharts-default-tooltip {
+  background-color: #121212 !important;
+  border: 1px solid rgba(255, 255, 255, 0.1) !important;
+  border-radius: 12px;
+}
+
+.owner-portal-dark .recharts-text {
+  fill: rgba(255, 255, 255, 0.5) !important;
+}
+
+.owner-portal-dark table th {
+  background-color: rgba(255, 255, 255, 0.03) !important;
+  color: rgba(255, 255, 255, 0.6) !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
+}
+
+.owner-portal-dark table td {
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05) !important;
+}
+
+/* Selected elements from focus mode styling */
+#owner-orders-section {
+  padding-left: 2px !important;
+  background-color: #121111 !important;
+  border-width: 1px !important;
+  border-radius: 40px !important;
+  border-style: none !important;
+}
+
+#owner-drivers-section {
+  background-color: #121111 !important;
+  border-width: 1px !important;
+  border-style: none !important;
+  border-radius: 40px !important;
+}
+
+#owner-postal-section {
+  background-color: #121111 !important;
+  border-radius: 40px !important;
+  border-style: none !important;
+}
+
