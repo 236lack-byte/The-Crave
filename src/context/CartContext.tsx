@@ -6,6 +6,7 @@ interface CartContextType {
   addToCart: (item: CartItem) => void;
   removeFromCart: (key: string) => void;
   updateQuantity: (key: string, quantity: number) => void;
+  replaceCart: (items: CartItem[]) => void;
   clearCart: () => void;
   cartTotal: number;
 }
@@ -50,6 +51,10 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
   }, []);
 
+  const replaceCart = useCallback((items: CartItem[]) => {
+    setCart(Array.isArray(items) ? items : []);
+  }, []);
+
   const clearCart = useCallback(() => {
     setCart([]);
   }, []);
@@ -57,7 +62,7 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const cartTotal = cart.reduce((total, item) => total + (item.price * item.quantity), 0);
 
   return (
-    <CartContext.Provider value={{ cart, addToCart, removeFromCart, updateQuantity, clearCart, cartTotal }}>
+    <CartContext.Provider value={{ cart, addToCart, removeFromCart, updateQuantity, replaceCart, clearCart, cartTotal }}>
       {children}
     </CartContext.Provider>
   );

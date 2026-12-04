@@ -19,7 +19,9 @@
             "postalCode": { "type": "string" }
           }
         },
-        "role": { "type": "string", "enum": ["customer", "admin", "admin_junior", "admin_senior", "driver", "owner"] },
+        "role": { "type": "string", "enum": ["customer", "admin", "admin_junior", "admin_senior", "driver", "owner", "accountant", "restaurant", "franchise", "rental_contractor"] },
+        "restaurantId": { "type": "string" },
+        "contractorId": { "type": "string" },
         "accessCodeVerified": { "type": "boolean" },
         "driverAgreementAccepted": { "type": "boolean" },
         "lastOrderDate": { "type": "string", "format": "date-time" },
@@ -48,7 +50,8 @@
               "productId": { "type": "string" },
               "name": { "type": "string" },
               "quantity": { "type": "number" },
-              "price": { "type": "number" }
+              "price": { "type": "number" },
+              "originalPrice": { "type": "number" }
             }
           }
         },
@@ -56,7 +59,14 @@
         "deliveryFee": { "type": "number" },
         "paymentMethod": { "type": "string", "enum": ["online"] },
         "paymentStatus": { "type": "string", "enum": ["pending", "completed"] },
-        "status": { "type": "string", "enum": ["pending", "paid", "delivered", "cancelled"] },
+        "status": { "type": "string", "enum": ["pending", "preparing", "ready_for_collection", "ready_for_pickup", "out_for_delivery", "paid", "delivered", "cancelled"] },
+        "isCollection": { "type": "boolean" },
+        "orderType": { "type": "string", "enum": ["delivery", "collection"] },
+        "readyForPickupAt": { "type": "string", "format": "date-time" },
+        "pickupReadyNotified": { "type": "boolean" },
+        "pickupReadyNotifiedAt": { "type": "string", "format": "date-time" },
+        "pickupReadyNotificationCount": { "type": "number" },
+        "customerPushToken": { "type": "string" },
         "location": {
           "type": "object",
           "properties": {
@@ -77,13 +87,25 @@
         "assignmentOfferTime": { "type": "string" },
         "candidateDriversQueue": { "type": "array", "items": { "type": "string" } },
         "candidateDriversIndex": { "type": "number" },
+        "declinedDriverIds": { "type": "array", "items": { "type": "string" } },
+        "assignmentRetryCount": { "type": "number" },
         "batchId": { "type": "string" },
         "batchStatus": { "type": "string" },
         "appliedCommissionPercentage": { "type": "number" },
         "isPotentialBatchOrder": { "type": "boolean" },
         "potentialCommissionPercentage": { "type": "number" },
         "batchAddedOrder": { "type": "boolean" },
-        "isFirstInBatch": { "type": "boolean" }
+        "isFirstInBatch": { "type": "boolean" },
+        "hasRestaurantMessage": { "type": "boolean" },
+        "restaurantMessageCount": { "type": "number" },
+        "customerReplyCount": { "type": "number" },
+        "lastOrderMessageText": { "type": "string" },
+        "lastOrderMessageSender": { "type": "string", "enum": ["restaurant", "customer"] },
+        "lastOrderMessageSenderName": { "type": "string" },
+        "lastOrderMessageAt": { "type": "string", "format": "date-time" },
+        "customerDismissedMessageAt": { "type": "string", "format": "date-time" },
+        "unreadForCustomerCount": { "type": "number" },
+        "unreadForRestaurantCount": { "type": "number" }
       },
       "required": ["customerId", "items", "totalAmount", "paymentMethod", "status", "location", "createdAt", "restaurantId"]
     },
@@ -95,7 +117,11 @@
         "id": { "type": "string" },
         "name": { "type": "string" },
         "price": { "type": "number" },
+        "originalPrice": { "type": "number" },
+        "appliedCommissionPercentage": { "type": "number" },
         "category": { "type": "string" },
+        "menuId": { "type": "string" },
+        "menuName": { "type": "string" },
         "description": { "type": "string" },
         "imageUrl": { "type": "string" },
         "restaurantId": { "type": "string" },
@@ -122,7 +148,40 @@
         "isOpen": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "commissionPercentage": { "type": "number", "description": "Default and minimum is 13%, maximum is 20%." },
-        "pendingTakebackAmount": { "type": "number", "description": "Amount of 3% drops that need to be recovered / credited back from future orders." }
+        "pendingTakebackAmount": { "type": "number", "description": "Amount of 3% drops that need to be recovered / credited back from future orders." },
+        "hasInHouseDrivers": { "type": "boolean" },
+        "inHouseDeliveryFeeMode": { "type": "string", "enum": ["fixed", "formula", "bicycle_vehicle"] },
+        "customDeliveryFee": { "type": "number" },
+        "inHouseBicycleDeliveryFee": { "type": "number" },
+        "inHouseDeliveryBaseFee": { "type": "number" },
+        "inHouseDeliveryPerKmRate": { "type": "number" },
+        "inHouseDeliveryFallbackFee": { "type": "number" },
+        "transportContractorId": { "type": "string" },
+        "transportContractorName": { "type": "string" },
+        "transportRentalVehicleType": { "type": "string", "enum": ["bicycle", "scooter"] },
+        "transportRentalUnits": { "type": "number" },
+        "weatherEmergencyLockOrders": { "type": "boolean" },
+        "weatherEmergencyCarsOnly": { "type": "boolean" },
+        "weatherEmergencyDelayWarning": { "type": "boolean" },
+        "weatherEmergencyUpdatedAt": { "type": "string", "format": "date-time" },
+        "menus": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string" },
+              "name": { "type": "string" },
+              "description": { "type": "string" },
+              "emoji": { "type": "string" },
+              "imageUrl": { "type": "string" },
+              "order": { "type": "number" },
+              "availabilityEnabled": { "type": "boolean" },
+              "availableFrom": { "type": "string" },
+              "availableUntil": { "type": "string" },
+              "createdAt": { "type": "string" }
+            }
+          }
+        }
       },
       "required": ["name"]
     },
@@ -132,9 +191,10 @@
       "type": "object",
       "properties": {
         "email": { "type": "string" },
-        "role": { "type": "string", "enum": ["admin", "admin_junior", "admin_senior", "driver", "restaurant"] },
+        "role": { "type": "string", "enum": ["admin", "admin_junior", "admin_senior", "driver", "restaurant", "franchise", "accountant", "owner", "rental_contractor"] },
         "accessCode": { "type": "string" },
-        "restaurantId": { "type": "string" }
+        "restaurantId": { "type": "string" },
+        "contractorId": { "type": "string" }
       },
       "required": ["email", "role", "accessCode"]
     },
@@ -169,7 +229,8 @@
             }
           }
         },
-        "updatedAt": { "type": "string", "format": "date-time" }
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "hideCustomerBenefits": { "type": "boolean" }
       }
     },
     "SupportTicket": {
@@ -270,6 +331,136 @@
         }
       },
       "required": ["type", "name", "email", "phone", "status", "createdAt"]
+    },
+    "TeamChat": {
+      "title": "Team Chat Thread",
+      "description": "Direct or group chat conversations between owner, admins, and accountants.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "type": { "type": "string", "enum": ["direct", "group"] },
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "dmKey": { "type": "string" },
+        "participantUids": { "type": "array", "items": { "type": "string" } },
+        "participantEmails": { "type": "array", "items": { "type": "string" } },
+        "participants": { "type": "object" },
+        "createdByUid": { "type": "string" },
+        "createdByEmail": { "type": "string" },
+        "createdByName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "lastMessageText": { "type": "string" },
+        "lastMessageSenderEmail": { "type": "string" },
+        "lastMessageSenderName": { "type": "string" },
+        "lastMessageAt": { "type": "string", "format": "date-time" },
+        "unreadBy": { "type": "object" }
+      },
+      "required": ["type", "name", "participantEmails", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "TeamChatMessage": {
+      "title": "Team Chat Message",
+      "description": "Individual messages inside a team chat thread.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "chatId": { "type": "string" },
+        "senderUid": { "type": "string" },
+        "senderEmail": { "type": "string" },
+        "senderName": { "type": "string" },
+        "senderRole": { "type": "string" },
+        "text": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "replyTo": { "type": "object" },
+        "readByEmails": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": ["chatId", "senderUid", "senderEmail", "senderName", "text", "createdAt"]
+    },
+    "OrderMessage": {
+      "title": "Order Message",
+      "description": "Message between restaurant and customer regarding a specific order. Customers can only reply after a restaurant sends a message.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "orderId": { "type": "string" },
+        "restaurantId": { "type": "string" },
+        "customerId": { "type": "string" },
+        "senderRole": { "type": "string", "enum": ["restaurant", "customer"] },
+        "senderUid": { "type": "string" },
+        "senderName": { "type": "string" },
+        "senderEmail": { "type": "string" },
+        "text": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderId", "restaurantId", "customerId", "senderRole", "senderUid", "senderName", "text", "createdAt"]
+    },
+    "TransportRentalContractor": {
+      "title": "Transport Rental Contractor",
+      "description": "Bicycle and scooter rental contractors who rent transport to restaurants on a monthly Paystack subaccount billing cycle.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "contactName": { "type": "string" },
+        "email": { "type": "string" },
+        "phone": { "type": "string" },
+        "transportType": { "type": "string", "enum": ["bicycle", "scooter", "both"] },
+        "paystackSubaccountCode": { "type": "string" },
+        "monthlyRateBicycle": { "type": "number" },
+        "monthlyRateScooter": { "type": "number" },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "transportType", "paystackSubaccountCode", "monthlyRateBicycle", "monthlyRateScooter", "createdAt"]
+    },
+    "TransportRentalPayment": {
+      "title": "Transport Rental Payment",
+      "description": "Monthly rental payments made by restaurants to transport rental contractors via Paystack subaccounts.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "contractorId": { "type": "string" },
+        "contractorName": { "type": "string" },
+        "restaurantId": { "type": "string" },
+        "restaurantName": { "type": "string" },
+        "billingMonth": { "type": "string" },
+        "billingMonthLabel": { "type": "string" },
+        "vehicleType": { "type": "string", "enum": ["bicycle", "scooter"] },
+        "units": { "type": "number" },
+        "unitPrice": { "type": "number" },
+        "amount": { "type": "number" },
+        "status": { "type": "string", "enum": ["paid"] },
+        "paystackReference": { "type": "string" },
+        "paystackSubaccountCode": { "type": "string" },
+        "paymentMode": { "type": "string", "enum": ["live", "test"] },
+        "isTestPayment": { "type": "boolean" },
+        "paidByUid": { "type": "string" },
+        "paidByEmail": { "type": "string" },
+        "paidAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "contractorId", "restaurantId", "billingMonth", "amount", "status", "paystackReference", "paidAt"]
+    },
+    "MenuPopUpExtra": {
+      "title": "Pop-Up Paid Extra",
+      "description": "Paid extra product prompt triggered right after a customer clicks Add to Selection.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "restaurantId": { "type": "string" },
+        "productName": { "type": "string" },
+        "price": { "type": "number" },
+        "originalPrice": { "type": "number" },
+        "appliedCommissionPercentage": { "type": "number" },
+        "imageUrl": { "type": "string" },
+        "appliesToProductIds": { "type": "array", "items": { "type": "string" } },
+        "isAdultOnly": { "type": "boolean" },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["restaurantId", "productName", "price"]
     }
   },
   "firestore": {
@@ -283,7 +474,11 @@
     },
     "/orders/{orderId}": {
       "schema": "Order",
-      "description": "Food delivery orders."
+      "description": "Food delivery and pick up orders."
+    },
+    "/orders/{orderId}/messages/{messageId}": {
+      "schema": "OrderMessage",
+      "description": "Order-specific messages between restaurant and customer."
     },
     "/products/{productId}": {
       "schema": "Product",
@@ -316,6 +511,26 @@
     "/partner_applications/{applicationId}": {
       "schema": "PartnerApplication",
       "description": "Submissions for drivers and merchant partners."
+    },
+    "/team_chats/{chatId}": {
+      "schema": "TeamChat",
+      "description": "Direct and group chats for owner, admins, and accountants."
+    },
+    "/team_chats/{chatId}/messages/{messageId}": {
+      "schema": "TeamChatMessage",
+      "description": "Real-time messages within a team chat."
+    },
+    "/transport_contractors/{contractorId}": {
+      "schema": "TransportRentalContractor",
+      "description": "Bicycle and scooter rental contractors with Paystack subaccounts and monthly pricing."
+    },
+    "/transport_rental_payments/{paymentId}": {
+      "schema": "TransportRentalPayment",
+      "description": "Monthly rental fee receipts paid by restaurants to contractors."
+    },
+    "/menu_pop_up_extras/{popUpExtraId}": {
+      "schema": "MenuPopUpExtra",
+      "description": "Pop-up paid extra upsell prompts displayed after a customer selects a menu item."
     }
   }
 }

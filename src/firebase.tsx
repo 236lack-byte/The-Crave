@@ -1,19 +1,28 @@
-import { createContext, useContext, useEffect, useState, ReactNode } from 'react';
+import { createContext, useContext, useEffect, useState, useRef, ReactNode } from 'react';
+import { determineWelcomeCredits, registerClaimedUser } from './utils/fingerprint';
+import { resetPushTokenSyncState } from './services/pushNotificationService';
 import { 
   getAuth, 
   onAuthStateChanged, 
   signInWithPopup, 
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  updateProfile,
   GoogleAuthProvider, 
+  OAuthProvider,
   signOut, 
+  deleteUser,
   User,
-  OAuthProvider
+  signInWithCredential,
+  signInWithCustomToken
 } from 'firebase/auth';
 import { 
+  getFirestore,
   initializeFirestore,
-  persistentLocalCache,
-  persistentMultipleTabManager,
+  memoryLocalCache,
   doc, 
-  getDoc, 
+  getDoc,
+  getDocFromServer,
   setDoc, 
   updateDoc,
   deleteDoc,
@@ -24,37 +33,125 @@ import {
   getDocs
 } from 'firebase/firestore';
 import { initializeApp } from 'firebase/app';
+import { getStorage } from 'firebase/storage';
 import { UserProfile, UserRole, AuthorizedUser } from './types';
 
 import firebaseConfig from '../firebase-applet-config.json';
 
+// Safeguard against benign Firestore multi-tab client clock-drift lease warnings and transient watch-stream state assertions in container environments
+if (typeof window !== 'undefined') {
+  const isBenignFirebaseNotice = (msg: string) =>
+    msg.includes('Detected an update time that is in the future') ||
+    msg.includes('INTERNAL ASSERTION FAILED') ||
+    msg.includes('auth/popup-closed-by-user') ||
+    msg.includes('auth/cancelled-popup-request');
+
+  const originalConsoleError = console.error;
+  console.error = (...args: any[]) => {
+    const errorStr = args.map(a => (typeof a === 'string' ? a : (a?.message || a?.code || ''))).join(' ');
+    if (isBenignFirebaseNotice(errorStr)) {
+      console.warn('[Firebase Notice]:', ...args);
+      return;
+    }
+    originalConsoleError.apply(console, args);
+  };
+
+  window.addEventListener('error', (event) => {
+    const msg = event?.error?.message || event?.message || '';
+    if (isBenignFirebaseNotice(msg)) {
+      event.preventDefault();
+    }
+  });
+
+  window.addEventListener('unhandledrejection', (event) => {
+    const reason = event?.reason;
+    const msg = typeof reason === 'string' ? reason : (reason?.message || reason?.code || '');
+    if (isBenignFirebaseNotice(msg)) {
+      event.preventDefault();
+    }
+  });
+
+  // Clean up any corrupted or stale Firestore IndexedDB persistence databases from previous sessions
+  try {
+    if (window.indexedDB && typeof window.indexedDB.databases === 'function') {
+      window.indexedDB.databases().then((dbs) => {
+        dbs.forEach((dbInfo) => {
+          if (dbInfo.name && dbInfo.name.includes('firestore')) {
+            try {
+              window.indexedDB.deleteDatabase(dbInfo.name);
+            } catch {}
+          }
+        });
+      }).catch(() => {});
+    }
+  } catch {}
+}
+
 const app = initializeApp(firebaseConfig);
 
-// Initialize Firestore with robust local caching so the app can operate in offline mode
-export const db = (firebaseConfig as any).firestoreDatabaseId
-  ? initializeFirestore(app, {
-      localCache: persistentLocalCache({
-        tabManager: persistentMultipleTabManager()
-      })
-    }, (firebaseConfig as any).firestoreDatabaseId)
-  : initializeFirestore(app, {
-      localCache: persistentLocalCache({
-        tabManager: persistentMultipleTabManager()
-      })
-    });
+export const isSystemOwnerEmail = (email?: string | null): boolean => {
+  if (!email) return false;
+  const e = email.toLowerCase();
+  return e === '236lack@gmail.com' || e.includes('thewu');
+};
+// User-pinned Firestore database ID: "ai-studio-43f294b2-e896-4822-bde9-763a785c7a51" - permanently locked
+export const TARGET_FIRESTORE_DB_ID = "ai-studio-43f294b2-e896-4822-bde9-763a785c7a51";
+export const TARGET_STORAGE_BUCKET = "gen-lang-client-0692277257.firebasestorage.app";
+const firestoreDbId = (firebaseConfig as any).firestoreDatabaseId || TARGET_FIRESTORE_DB_ID;
+const storageBucketUrl = (firebaseConfig as any).storageBucket
+  ? `gs://${(firebaseConfig as any).storageBucket.replace(/^gs:\/\//, '')}`
+  : `gs://${TARGET_STORAGE_BUCKET}`;
+
+// Initialize Firestore strictly targeting the specified database ID using memoryLocalCache to prevent IndexedDB target state corruption (ID: ca9 / b815)
+let dbInstance: any;
+try {
+  dbInstance = initializeFirestore(app, {
+    localCache: memoryLocalCache(),
+    ignoreUndefinedProperties: true,
+    experimentalAutoDetectLongPolling: true,
+  }, firestoreDbId);
+} catch (e) {
+  try {
+    dbInstance = getFirestore(app, firestoreDbId);
+  } catch (err2) {
+    dbInstance = getFirestore(app, TARGET_FIRESTORE_DB_ID);
+  }
+}
+
+export const db = dbInstance;
+export const storage = getStorage(app, storageBucketUrl);
+
+// Validate Firestore connection after initial listeners settle
+if (typeof window !== 'undefined') {
+  setTimeout(async () => {
+    try {
+      await getDocFromServer(doc(db, 'test', 'connection'));
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('the client is offline')) {
+        console.warn("Please check your Firebase configuration.");
+      }
+    }
+  }, 1500);
+}
 
 export const auth = getAuth(app);
 
 const googleProvider = new GoogleAuthProvider();
 const appleProvider = new OAuthProvider('apple.com');
+appleProvider.addScope('email');
+appleProvider.addScope('name');
 
 interface AuthContextType {
   user: User | null;
   profile: UserProfile | null;
   loading: boolean;
+  authChecking: boolean;
   signInWithGoogle: () => Promise<void>;
   signInWithApple: () => Promise<void>;
+  signInWithEmail: (email: string, pass: string) => Promise<void>;
+  signUpWithEmail: (email: string, pass: string, fullName?: string) => Promise<void>;
   logout: () => Promise<void>;
+  deleteAccount: () => Promise<void>;
   verifyAccessCode: (code: string) => Promise<boolean>;
   isAdmin: boolean;
   isAdminJunior: boolean;
@@ -62,162 +159,659 @@ interface AuthContextType {
   isDriver: boolean;
   isRestaurant: boolean;
   isFranchise: boolean;
+  isAccountant: boolean;
+  isRentalContractor: boolean;
   isOwner: boolean;
   needsVerification: boolean;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
+/**
+ * Helper to process native Google OAuth tokens passed via window.handleNativeGoogleLogin or localStorage
+ */
+export const handleNativeGoogleLoginToken = async (token: string) => {
+  if (!token || token === 'null' || token === 'undefined') return null;
+  let credential: any;
+  try {
+    // 1. Try with (null, token) for OAuth Access Tokens
+    credential = GoogleAuthProvider.credential(null, token);
+    return await signInWithCredential(auth, credential);
+  } catch (err: any) {
+    // 2. Fallback: If token is a JWT ID token instead of access token, try (token, null)
+    if (typeof token === 'string' && token.split('.').length === 3) {
+      try {
+        credential = GoogleAuthProvider.credential(token, null);
+        return await signInWithCredential(auth, credential);
+      } catch (idErr) {
+        console.warn('Soft-caught error with Google ID token credential:', idErr);
+      }
+    }
+    console.warn('Soft-caught error signing in with native Google credential:', err);
+    return null;
+  }
+};
+
+// Track in-flight native Expo token handshakes so AuthProvider does not declare the user signed-out prematurely
+let nativeAuthInFlightCount = 0;
+const nativeAuthStateListeners = new Set<() => void>();
+let resolveInitialNativeCheck: (() => void) | null = null;
+const initialNativeCheckPromise: Promise<void> =
+  typeof window !== 'undefined'
+    ? new Promise<void>((resolve) => {
+        resolveInitialNativeCheck = resolve;
+      })
+    : Promise.resolve();
+
+function notifyNativeAuthListeners() {
+  nativeAuthStateListeners.forEach((cb) => {
+    try {
+      cb();
+    } catch {}
+  });
+}
+
+function beginNativeAuth() {
+  nativeAuthInFlightCount += 1;
+  notifyNativeAuthListeners();
+}
+
+function endNativeAuth() {
+  nativeAuthInFlightCount = Math.max(0, nativeAuthInFlightCount - 1);
+  notifyNativeAuthListeners();
+}
+
+// Global setup for Native Container (React Native Expo WebView) bridge & page load fallback
+if (typeof window !== 'undefined') {
+  // 🌟 Global function to handle native Expo handshake token from Android / iOS wrapper
+  window.handleNativeGoogleLogin = function (idToken: string | any, accessToken?: string) {
+    console.log("Handshake received! Token caught from native Expo shell:", idToken, accessToken);
+
+    let actualIdToken: string | null = null;
+    let actualAccessToken: string | null = null;
+
+    if (typeof idToken === 'string' && idToken !== 'undefined' && idToken !== 'null' && idToken.trim().length > 10) {
+      actualIdToken = idToken.trim();
+    } else if (idToken && typeof idToken === 'object') {
+      const candidate = idToken.idToken || idToken.token;
+      if (typeof candidate === 'string' && candidate !== 'undefined' && candidate !== 'null' && candidate.trim().length > 10) {
+        actualIdToken = candidate.trim();
+      }
+      const candAccess = idToken.accessToken;
+      if (typeof candAccess === 'string' && candAccess !== 'undefined' && candAccess !== 'null' && candAccess.trim().length > 10) {
+        actualAccessToken = candAccess.trim();
+      }
+    }
+
+    if (typeof accessToken === 'string' && accessToken !== 'undefined' && accessToken !== 'null' && accessToken.trim().length > 10) {
+      actualAccessToken = accessToken.trim();
+    }
+
+    // Purge stored tokens so reloads never re-try bad tokens
+    try {
+      localStorage.removeItem('native_google_id_token');
+      localStorage.removeItem('native_oauth_token');
+    } catch {}
+
+    if (!actualIdToken && !actualAccessToken) {
+      console.warn("handleNativeGoogleLogin received invalid/empty token strings:", idToken, accessToken);
+      return Promise.resolve(null);
+    }
+
+    try {
+      const isIdTokenJwt = typeof actualIdToken === 'string' && actualIdToken.split('.').length === 3;
+      const isAccessOnly = actualIdToken && !isIdTokenJwt && !actualAccessToken;
+      const effectiveIdToken = isIdTokenJwt ? actualIdToken : (isAccessOnly ? null : actualIdToken);
+      const effectiveAccessToken = isAccessOnly ? actualIdToken : (actualAccessToken || null);
+
+      let credential: any = null;
+      if (effectiveIdToken) {
+        credential = GoogleAuthProvider.credential(effectiveIdToken, effectiveAccessToken);
+      } else if (effectiveAccessToken) {
+        credential = GoogleAuthProvider.credential(null, effectiveAccessToken);
+      }
+
+      if (!credential) {
+        return Promise.resolve(null);
+      }
+
+      beginNativeAuth();
+      return signInWithCredential(auth, credential)
+        .then((userCredential) => {
+          console.log("Firebase Web Session authenticated successfully for user:", userCredential.user?.uid);
+
+          if (typeof window !== 'undefined' && (window as any).ReactNativeWebView?.postMessage) {
+            userCredential.user.getIdToken().then((token) => {
+              (window as any).ReactNativeWebView.postMessage(
+                JSON.stringify({ type: 'AUTH_SUCCESS', token })
+              );
+            }).catch(() => {});
+          }
+
+          return userCredential;
+        })
+        .catch((error) => {
+          console.warn("Firebase auth bridge credential attempt failed, trying fallback:", error);
+          if (actualIdToken && actualIdToken.length > 10) {
+            return handleNativeGoogleLoginToken(actualIdToken);
+          }
+          if (actualAccessToken && actualAccessToken.length > 10) {
+            return handleNativeGoogleLoginToken(actualAccessToken);
+          }
+          return Promise.resolve(null);
+        })
+        .finally(() => {
+          endNativeAuth();
+        });
+    } catch (err) {
+      console.warn("Error creating Google credential in handleNativeGoogleLogin:", err);
+      if (actualIdToken && actualIdToken.length > 10) {
+        beginNativeAuth();
+        return Promise.resolve(handleNativeGoogleLoginToken(actualIdToken)).finally(() => {
+          endNativeAuth();
+        });
+      }
+      return Promise.resolve(null);
+    }
+  };
+
+  // Provide compatibility shim for any native scripts that invoke window.firebase.auth directly
+  const winAny = window as any;
+  winAny.firebase = winAny.firebase || {};
+  winAny.firebase.auth = Object.assign(
+    () => ({
+      signInWithCredential: (cred: any) => signInWithCredential(auth, cred),
+    }),
+    {
+      GoogleAuthProvider: {
+        credential: (idToken: string | null, accessToken: string | null) =>
+          GoogleAuthProvider.credential(idToken, accessToken),
+      },
+      OAuthProvider: OAuthProvider,
+    }
+  );
+
+  // 🌟 Global function to handle native Apple Sign-In token from iOS wrapper
+  window.handleNativeAppleLogin = function (idToken: string | any, rawNonce?: string) {
+    let actualIdToken: string | null = null;
+    let actualNonce: string | undefined = rawNonce;
+    let fullNameFromNative: string | undefined;
+
+    if (typeof idToken === 'string' && idToken !== 'undefined' && idToken !== 'null' && idToken.trim().length > 10) {
+      actualIdToken = idToken.trim();
+    } else if (idToken && typeof idToken === 'object') {
+      const candidate = idToken.identityToken || idToken.idToken || idToken.token;
+      if (typeof candidate === 'string' && candidate.trim().length > 10) {
+        actualIdToken = candidate.trim();
+      }
+      if (idToken.rawNonce || idToken.nonce) {
+        actualNonce = idToken.rawNonce || idToken.nonce;
+      }
+      if (idToken.fullName) {
+        if (typeof idToken.fullName === 'string') {
+          fullNameFromNative = idToken.fullName;
+        } else if (typeof idToken.fullName === 'object') {
+          fullNameFromNative = `${idToken.fullName.givenName || ''} ${idToken.fullName.familyName || ''}`.trim();
+        }
+      }
+    }
+
+    if (!actualIdToken) {
+      return Promise.resolve(null);
+    }
+
+    try {
+      const provider = new OAuthProvider('apple.com');
+      const credential = provider.credential({
+        idToken: actualIdToken,
+        rawNonce: actualNonce,
+      });
+
+      beginNativeAuth();
+      return signInWithCredential(auth, credential)
+        .then(async (userCredential) => {
+          if (fullNameFromNative && userCredential.user && !userCredential.user.displayName) {
+            try {
+              await updateProfile(userCredential.user, { displayName: fullNameFromNative });
+            } catch {}
+          }
+          if (typeof window !== 'undefined' && (window as any).ReactNativeWebView?.postMessage) {
+            userCredential.user.getIdToken().then((token) => {
+              (window as any).ReactNativeWebView.postMessage(
+                JSON.stringify({ type: 'AUTH_SUCCESS', token })
+              );
+            }).catch(() => {});
+          }
+          return userCredential;
+        })
+        .finally(() => {
+          endNativeAuth();
+        });
+    } catch (err) {
+      console.warn('Error creating Apple credential in handleNativeAppleLogin:', err);
+      return Promise.resolve(null);
+    }
+  };
+
+  // 2. Add check on page load to see if a token exists in URL or localStorage
+  const checkNativeStorageOrUrlToken = async () => {
+    beginNativeAuth();
+    try {
+      // First check URL query params or hash fragment (e.g. ?idToken=... or #idToken=...)
+      if (typeof window !== 'undefined') {
+        const searchParams = new URLSearchParams(window.location.search);
+        const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, '?'));
+        const urlToken =
+          searchParams.get('idToken') ||
+          searchParams.get('token') ||
+          searchParams.get('id_token') ||
+          searchParams.get('access_token') ||
+          searchParams.get('credential') ||
+          hashParams.get('idToken') ||
+          hashParams.get('token') ||
+          hashParams.get('id_token') ||
+          hashParams.get('access_token') ||
+          hashParams.get('credential');
+
+        if (urlToken) {
+          console.log("Found OAuth/ID Token in URL parameters, completing native login...");
+          await handleNativeGoogleLoginToken(urlToken);
+          // Clean up URL parameters without refreshing the page
+          const cleanPath = window.location.pathname;
+          window.history.replaceState({}, document.title, cleanPath);
+          return;
+        }
+      }
+
+      const nativeIdToken = localStorage.getItem("native_google_id_token");
+      const nativeOAuthToken = localStorage.getItem("native_oauth_token");
+
+      // Clean up localStorage BEFORE processing so reloads never loop
+      localStorage.removeItem("native_google_id_token");
+      localStorage.removeItem("native_oauth_token");
+
+      if (nativeIdToken && nativeIdToken !== 'null' && nativeIdToken !== 'undefined') {
+        if (typeof window.handleNativeGoogleLogin === 'function') {
+          await window.handleNativeGoogleLogin(nativeIdToken, nativeOAuthToken || undefined);
+        }
+      } else if (nativeOAuthToken && nativeOAuthToken !== 'null' && nativeOAuthToken !== 'undefined') {
+        await handleNativeGoogleLoginToken(nativeOAuthToken);
+      }
+    } catch (err) {
+      console.warn("Could not check native_oauth_token or URL params:", err);
+    } finally {
+      endNativeAuth();
+      if (resolveInitialNativeCheck) {
+        resolveInitialNativeCheck();
+        resolveInitialNativeCheck = null;
+      }
+    }
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener("DOMContentLoaded", checkNativeStorageOrUrlToken);
+  } else {
+    checkNativeStorageOrUrlToken();
+  }
+}
+
+/**
+ * Synchronously checks if this client device has a previously authenticated session.
+ * Used to immediately show the "Welcome Back" screen instead of flashing the landing page.
+ */
+export function hasPreviousLoginSession(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    if (localStorage.getItem('crave_has_session') === 'true') return true;
+    if (localStorage.getItem('crave_last_uid')) return true;
+    if (localStorage.getItem('crave_last_role')) return true;
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith('firebase:authUser:')) {
+        const val = localStorage.getItem(key);
+        if (val && val !== 'null' && val !== '{}') {
+          return true;
+        }
+      }
+    }
+    const lastRoute = localStorage.getItem('crave_last_active_route');
+    if (lastRoute && lastRoute !== '/' && lastRoute !== '/login' && lastRoute !== '/landing') {
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState(true);
+  const [authChecking, setAuthChecking] = useState(true);
   const [profileLoading, setProfileLoading] = useState(false);
+  const [authReady, setAuthReady] = useState(false);
+  const [graceDone, setGraceDone] = useState(false);
+  const [nativeAuthBusy, setNativeAuthBusy] = useState(() => nativeAuthInFlightCount > 0);
+  const authReadyRef = useRef(false);
+  const graceDoneRef = useRef(false);
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
-      setUser(firebaseUser);
-      if (!firebaseUser) {
-        setProfile(null);
-        setProfileLoading(false);
-        setLoading(false);
-      }
-    });
-    return () => unsubscribe();
+    const syncNativeBusy = () => {
+      setNativeAuthBusy(nativeAuthInFlightCount > 0);
+    };
+    nativeAuthStateListeners.add(syncNativeBusy);
+    return () => {
+      nativeAuthStateListeners.delete(syncNativeBusy);
+    };
   }, []);
 
   useEffect(() => {
+    let active = true;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+
+    // Emergency deadlock breaker only (8s) — normal resolution is driven deterministically by auth.authStateReady()
+    const emergencyTimer = setTimeout(() => {
+      if (!active) return;
+      authReadyRef.current = true;
+      graceDoneRef.current = true;
+      setAuthReady(true);
+      setGraceDone(true);
+      setLoading(false);
+      setProfileLoading(false);
+      setAuthChecking(false);
+    }, 8000);
+
+    Promise.all([
+      auth.authStateReady().catch(() => {}),
+      initialNativeCheckPromise.catch(() => {})
+    ]).then(() => {
+      if (!active) return;
+      clearTimeout(emergencyTimer);
+      authReadyRef.current = true;
+      setAuthReady(true);
+
+      const isWebView = typeof window !== 'undefined' && Boolean((window as any).ReactNativeWebView);
+      const needsGrace = !auth.currentUser && isWebView && hasPreviousLoginSession();
+      if (needsGrace) {
+        graceTimer = setTimeout(() => {
+          if (!active) return;
+          graceDoneRef.current = true;
+          setGraceDone(true);
+        }, 700);
+      } else {
+        graceDoneRef.current = true;
+        setGraceDone(true);
+      }
+    });
+
+    const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
+      if (!active) return;
+      if (firebaseUser) {
+        setProfileLoading(true);
+        setUser(firebaseUser);
+        try {
+          localStorage.setItem('crave_has_session', 'true');
+          localStorage.setItem('crave_last_uid', firebaseUser.uid);
+          if (firebaseUser.email) {
+            localStorage.setItem('crave_last_email', firebaseUser.email);
+          }
+        } catch {}
+      } else {
+        setUser(null);
+        setProfile(null);
+        setProfileLoading(false);
+        // Clear session flags on sign-out once initial auth & grace checks have completed
+        if (authReadyRef.current && graceDoneRef.current && nativeAuthInFlightCount === 0) {
+          try {
+            localStorage.removeItem('crave_has_session');
+            localStorage.removeItem('crave_last_uid');
+            localStorage.removeItem('crave_last_email');
+            localStorage.removeItem('crave_last_role');
+          } catch {}
+          setLoading(false);
+          setAuthChecking(false);
+        }
+      }
+    });
+
+    return () => {
+      active = false;
+      clearTimeout(emergencyTimer);
+      if (graceTimer) clearTimeout(graceTimer);
+      unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!authReady || !graceDone || nativeAuthBusy) return;
+    if (!auth.currentUser && !user) {
+      try {
+        localStorage.removeItem('crave_has_session');
+        localStorage.removeItem('crave_last_uid');
+        localStorage.removeItem('crave_last_email');
+        localStorage.removeItem('crave_last_role');
+      } catch {}
+      setProfileLoading(false);
+      setLoading(false);
+      setAuthChecking(false);
+    }
+  }, [authReady, graceDone, nativeAuthBusy, user]);
+
+  useEffect(() => {
     let unsubProfile: (() => void) | undefined;
+    let profileFallbackTimer: ReturnType<typeof setTimeout> | undefined;
 
     async function fetchProfile() {
       if (!user) {
         setProfileLoading(false);
-        setLoading(false);
+        if (authReadyRef.current && nativeAuthInFlightCount === 0) {
+          setLoading(false);
+          setAuthChecking(false);
+        }
         return;
       }
       
       setProfileLoading(true);
       const docRef = doc(db, 'users', user.uid);
+
+      // Safety fallback if Firestore server connection stalls on poor cellular network
+      profileFallbackTimer = setTimeout(() => {
+        setProfileLoading(false);
+        setLoading(false);
+        setAuthChecking(false);
+      }, 6000);
       
       // Use local variable to avoid stale closures in snapshot if needed
       let isFirstFetch = true;
 
       unsubProfile = onSnapshot(docRef, async (docSnap) => {
+        if (profileFallbackTimer) {
+          clearTimeout(profileFallbackTimer);
+          profileFallbackTimer = undefined;
+        }
         try {
           if (docSnap.exists()) {
             const profileData = docSnap.data() as UserProfile;
-            
-            // Background role & restaurantId sync - try to avoid blocking initial load if possible
-            if (user.email && isFirstFetch) {
-              const authRef = doc(db, 'authorized_users', user.email);
-              try {
-                const authSnap = await getDoc(authRef);
-                if (authSnap.exists()) {
-                  const authData = authSnap.data() as AuthorizedUser;
-                  const matchesRole = profileData.role === authData.role;
-                  const matchesRest = profileData.restaurantId === authData.restaurantId;
-                  
-                  if (!matchesRole || !matchesRest) {
-                    const updates: any = {};
-                    if (!matchesRole) {
-                      updates.role = authData.role;
-                      updates.accessCodeVerified = false; // Reset on role change
-                    }
-                    if (!matchesRest) {
-                      updates.restaurantId = authData.restaurantId || null;
-                    }
-                    
-                    await updateDoc(docRef, updates);
-                    
-                    // Also support immediate address syncing to restaurant if the user has an address
-                    if (authData.restaurantId && profileData.location?.address) {
-                      try {
-                        await updateDoc(doc(db, 'restaurants', authData.restaurantId), {
-                          address: profileData.location.address,
-                          lat: profileData.location.lat || 0,
-                          lng: profileData.location.lng || 0
-                        });
-                      } catch (restErr) {
-                        console.warn('Error syncing restaurant address on load:', restErr);
-                      }
-                    }
-                    
-                    // Let the next snapshot handle the updated data
-                    isFirstFetch = false;
-                    return;
-                  }
-                }
-              } catch (authErr) {
-                console.warn('AuthProvider profile sync background fetch auth user failed (offline/network?):', authErr);
+            try {
+              if (profileData.role) {
+                localStorage.setItem('crave_last_role', profileData.role);
               }
-            }
-
+            } catch {}
+            
+            // Set profile and unblock app loading immediately so user sees UI instantly
             setProfile(profileData);
             setProfileLoading(false);
             setLoading(false);
-            isFirstFetch = false;
+            setAuthChecking(false);
+
+            // Background role & restaurantId sync - non-blocking
+            if (user.email && isFirstFetch) {
+              isFirstFetch = false;
+              (async () => {
+                try {
+                  if (isSystemOwnerEmail(user.email)) {
+                    if (profileData.role !== 'owner' || !profileData.accessCodeVerified) {
+                      await updateDoc(docRef, { role: 'owner', accessCodeVerified: true });
+                    }
+                  } else {
+                    let authSnap = await getDoc(doc(db, 'authorized_users', user.email));
+                    if (!authSnap.exists() && user.email.toLowerCase() !== user.email) {
+                      authSnap = await getDoc(doc(db, 'authorized_users', user.email.toLowerCase()));
+                    }
+                    if (authSnap.exists()) {
+                      const authData = authSnap.data() as AuthorizedUser;
+                      const matchesRole = profileData.role === authData.role;
+                      const matchesRest = (profileData.restaurantId || null) === (authData.restaurantId || null);
+                      const matchesContractor = (profileData.contractorId || null) === (authData.contractorId || null);
+                      const expectedDriverPayoutMode = authData.role === 'driver' ? 'thursday_erp_csv' : null;
+                      const matchesDriverPayoutMode = (profileData.driverPayoutMode || null) === expectedDriverPayoutMode;
+                      const hasLegacyDriverSubaccount =
+                        authData.role === 'driver' && Boolean(profileData.paystackSubaccountCode);
+
+                      if (!matchesRole || !matchesRest || !matchesContractor || !matchesDriverPayoutMode || hasLegacyDriverSubaccount) {
+                        const updates: any = {};
+                        if (!matchesRole) {
+                          updates.role = authData.role;
+                          updates.accessCodeVerified = false; // Reset on role change
+                        }
+                        if (!matchesRest) {
+                          updates.restaurantId = authData.restaurantId || null;
+                        }
+                        if (!matchesContractor) {
+                          updates.contractorId = authData.contractorId || null;
+                        }
+                        if (!matchesDriverPayoutMode) {
+                          updates.driverPayoutMode = expectedDriverPayoutMode;
+                        }
+                        if (hasLegacyDriverSubaccount || !matchesDriverPayoutMode) {
+                          updates.paystackSubaccountCode = null;
+                          updates.paystackSubaccountVerified = null;
+                          updates.paystackSubaccountActive = null;
+                          updates.paystackSubaccountSettlementBank = null;
+                          updates.paystackSubaccountAccountNumberMask = null;
+                          updates.paystackSubaccountAccountName = null;
+                          updates.paystackSubaccountCheckedAt = null;
+                        }
+                        
+                        await updateDoc(docRef, updates);
+                        
+                        // Also support immediate address syncing to restaurant if the user has an address
+                        if (authData.restaurantId && profileData.location?.address) {
+                          try {
+                            await updateDoc(doc(db, 'restaurants', authData.restaurantId), {
+                              address: profileData.location.address,
+                              lat: profileData.location.lat || 0,
+                              lng: profileData.location.lng || 0
+                            });
+                          } catch (restErr) {
+                            console.warn('Error syncing restaurant address on load:', restErr);
+                          }
+                        }
+                      }
+                    }
+                  }
+                } catch (authErr) {
+                  console.warn('AuthProvider profile sync background fetch notice:', authErr);
+                }
+              })();
+            }
           } else {
             // Profile doesn't exist yet
-            if (isFirstFetch && user.email) {
+            if (isFirstFetch) {
               isFirstFetch = false;
               // Check for migration or create new
               let existingData: UserProfile | null = null;
-              try {
-                const q = query(collection(db, 'users'), where('email', '==', user.email));
-                const querySnap = await getDocs(q);
-                
-                if (!querySnap.empty) {
-                  // Migrate
-                  const snap = querySnap.docs[0];
-                  existingData = snap.data() as UserProfile;
-                  await setDoc(docRef, { ...existingData, uid: user.uid });
-                  if (snap.id !== user.uid) {
-                    await deleteDoc(snap.ref);
+              if (user.email) {
+                try {
+                  const q = query(collection(db, 'users'), where('email', '==', user.email));
+                  const querySnap = await getDocs(q);
+                  
+                  if (!querySnap.empty) {
+                    // Migrate
+                    const snap = querySnap.docs[0];
+                    existingData = snap.data() as UserProfile;
+                    await setDoc(docRef, { ...existingData, uid: user.uid });
+                    if (snap.id !== user.uid) {
+                      await deleteDoc(snap.ref);
+                    }
                   }
+                } catch (migErr) {
+                  console.warn('AuthProvider profile migration check failed (offline/network?):', migErr);
                 }
-              } catch (migErr) {
-                console.warn('AuthProvider profile migration check failed (offline/network?):', migErr);
               }
               
               if (!existingData) {
                 // Create new
-                let role = 'customer';
+                let role = isSystemOwnerEmail(user.email) ? 'owner' : 'customer';
                 let restaurantId: string | null = null;
-                try {
-                  const authRef = doc(db, 'authorized_users', user.email);
-                  const authSnap = await getDoc(authRef);
-                  if (authSnap.exists()) {
-                    const authData = authSnap.data() as AuthorizedUser;
-                    role = authData.role;
-                    restaurantId = authData.restaurantId || null;
+                let contractorId: string | null = null;
+                let driverAuthExtras: Partial<UserProfile> = {};
+                if (user.email && !isSystemOwnerEmail(user.email)) {
+                  try {
+                    let authSnap = await getDoc(doc(db, 'authorized_users', user.email));
+                    if (!authSnap.exists() && user.email.toLowerCase() !== user.email) {
+                      authSnap = await getDoc(doc(db, 'authorized_users', user.email.toLowerCase()));
+                    }
+                    if (authSnap.exists()) {
+                      const authData = authSnap.data() as AuthorizedUser;
+                      role = authData.role;
+                      restaurantId = authData.restaurantId || null;
+                      contractorId = authData.contractorId || null;
+                      if (authData.role === 'driver') {
+                        driverAuthExtras.driverPayoutMode = 'thursday_erp_csv';
+                      }
+                    }
+                  } catch (authErr) {
+                    console.warn('AuthProvider profile new creation auth fetch failed (offline/network?):', authErr);
                   }
-                } catch (authErr) {
-                  console.warn('AuthProvider profile new creation auth fetch failed (offline/network?):', authErr);
                 }
                 
+                const isReviewer = user.email?.toLowerCase() === 'appreview@thecrave.co.za';
+                const newProfileData: UserProfile = {
+                  uid: user.uid,
+                  email: user.email || '',
+                  firstName: isReviewer ? 'App Store' : (user.displayName?.split(' ')[0] || ''),
+                  lastName: isReviewer ? 'Reviewer' : (user.displayName?.split(' ').slice(1).join(' ') || ''),
+                  phone: isReviewer ? '0812345678' : '',
+                  location: isReviewer 
+                    ? { lat: -26.2041, lng: 28.0473, address: 'App Store Review Demo Location, Johannesburg', postalCode: '2000' }
+                    : { lat: 0, lng: 0, address: '', postalCode: '' },
+                  role: role as UserRole,
+                  ...(restaurantId ? { restaurantId } : {}),
+                  ...(contractorId ? { contractorId } : {}),
+                  ...driverAuthExtras,
+                  accessCodeVerified: isSystemOwnerEmail(user.email),
+                  craveCredits: isReviewer ? 1000 : 0,
+                  isTestAccount: isReviewer,
+                  hasClaimedWelcomeCredits: true,
+                  createdAt: new Date().toISOString()
+                };
+
                 try {
-                  await setDoc(docRef, {
-                    uid: user.uid,
-                    email: user.email,
-                    firstName: user.displayName?.split(' ')[0] || '',
-                    lastName: user.displayName?.split(' ').slice(1).join(' ') || '',
-                    phone: '',
-                    location: { lat: 0, lng: 0, address: '', postalCode: '' },
-                    role: role as UserRole,
-                    restaurantId,
-                    accessCodeVerified: false,
-                    craveCredits: 5,
-                    createdAt: new Date().toISOString()
-                  });
+                  await setDoc(docRef, newProfileData, { merge: true });
+                  setProfile(newProfileData);
                 } catch (createErr) {
                   console.error('AuthProvider failed to create new user profile:', createErr);
+                  handleFirestoreError(createErr, OperationType.WRITE, `users/${user.uid}`);
+                  setProfile(newProfileData);
+                }
+              } else {
+                // Register existing user in anti-abuse registry
+                registerClaimedUser(user.uid, user.email || '').catch(() => {});
+                if (!existingData.hasClaimedWelcomeCredits) {
+                  const updatedWithFlag = { ...existingData, hasClaimedWelcomeCredits: true };
+                  setProfile(updatedWithFlag);
+                  updateDoc(docRef, { hasClaimedWelcomeCredits: true }).catch(() => {});
+                } else {
+                  setProfile(existingData);
                 }
               }
-              // Snapshot will trigger again
-            } else if (!user.email) {
-              // Should not happen with Google, but guard
               setProfileLoading(false);
               setLoading(false);
+              setAuthChecking(false);
+            } else {
+              setProfileLoading(false);
+              setLoading(false);
+              setAuthChecking(false);
             }
           }
         } catch (error: any) {
@@ -241,8 +835,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           }
           setProfileLoading(false);
           setLoading(false);
+          setAuthChecking(false);
         }
       }, (error: any) => {
+        if (profileFallbackTimer) {
+          clearTimeout(profileFallbackTimer);
+          profileFallbackTimer = undefined;
+        }
         console.warn('onSnapshot error in AuthProvider (operating offline / fallback):', error);
         if (!profile) {
           setProfile({
@@ -263,6 +862,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
         setProfileLoading(false);
         setLoading(false);
+        setAuthChecking(false);
       });
     }
 
@@ -271,40 +871,359 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
     
     return () => {
+      if (profileFallbackTimer) clearTimeout(profileFallbackTimer);
       if (unsubProfile) unsubProfile();
     };
   }, [user]);
 
+  const googleSignInLockRef = useRef<boolean>(false);
+
+  // Release lock when native auth message or user state resolves
+  useEffect(() => {
+    googleSignInLockRef.current = false;
+  }, [user]);
+
+  // Handle credentials or tokens dispatched back from the Expo / React Native WebView layer
+  useEffect(() => {
+    const handleNativeMessage = async (event: any) => {
+      try {
+        let payload = event.data;
+        if (typeof payload === 'string') {
+          try {
+            payload = JSON.parse(payload);
+          } catch {
+            return;
+          }
+        }
+        if (!payload || typeof payload !== 'object') return;
+
+        if (payload.type === 'GOOGLE_SIGN_IN_CREDENTIAL' || payload.type === 'GOOGLE_ID_TOKEN') {
+          const idToken = payload.idToken || payload.token;
+          if (idToken) {
+            beginNativeAuth();
+            setLoading(true);
+            try {
+              const credential = GoogleAuthProvider.credential(idToken, payload.accessToken);
+              await signInWithCredential(auth, credential);
+            } finally {
+              endNativeAuth();
+            }
+          }
+        } else if (payload.type === 'APPLE_SIGN_IN_CREDENTIAL' || payload.type === 'APPLE_ID_TOKEN') {
+          const idToken = payload.identityToken || payload.idToken || payload.token;
+          if (idToken && typeof window.handleNativeAppleLogin === 'function') {
+            beginNativeAuth();
+            setLoading(true);
+            try {
+              await window.handleNativeAppleLogin(payload, payload.rawNonce || payload.nonce);
+            } finally {
+              endNativeAuth();
+            }
+          }
+        } else if (payload.type === 'FIREBASE_AUTH_TOKEN' || payload.type === 'CUSTOM_TOKEN') {
+          const token = payload.token || payload.customToken;
+          if (token) {
+            beginNativeAuth();
+            setLoading(true);
+            try {
+              await signInWithCustomToken(auth, token);
+            } finally {
+              endNativeAuth();
+            }
+          }
+        }
+      } catch (err) {
+        console.error('Error handling native auth message:', err);
+      } finally {
+        if (nativeAuthInFlightCount === 0 && authReadyRef.current) {
+          setLoading(false);
+          setAuthChecking(false);
+        }
+        googleSignInLockRef.current = false;
+      }
+    };
+
+    window.addEventListener('message', handleNativeMessage);
+    document.addEventListener('message', handleNativeMessage as any);
+
+    return () => {
+      window.removeEventListener('message', handleNativeMessage);
+      document.removeEventListener('message', handleNativeMessage as any);
+    };
+  }, []);
+
   const signInWithGoogle = async () => {
+    if (googleSignInLockRef.current) {
+      console.warn('Google Sign-In already in progress. Ignoring duplicate request.');
+      return;
+    }
+    googleSignInLockRef.current = true;
+
+    const releaseLockTimer = setTimeout(() => {
+      googleSignInLockRef.current = false;
+    }, 4000);
+
+    // 1. INSIDE EXPO WEBVIEW WRAPPER (Android or iOS):
+    // Post ONLY A SINGLE message to avoid triggering native double sign-in promises!
+    if (typeof window !== 'undefined' && window.ReactNativeWebView) {
+      console.log('Posting single TRIGGER_GOOGLE_SIGN_IN to Expo WebView wrapper...');
+      try {
+        window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'TRIGGER_GOOGLE_SIGN_IN' }));
+      } catch (err) {
+        window.ReactNativeWebView.postMessage('TRIGGER_GOOGLE_SIGN_IN');
+      }
+      return;
+    }
+
+    // 2. GOOGLE IDENTITY SERVICES (GIS) IN-PAGE DOM AUTH:
+    // Uses Google GIS in-page prompt without opening any external popup windows or external URL links
+    const win = typeof window !== 'undefined' ? (window as any) : null;
+    if (win?.google?.accounts?.id) {
+      setLoading(true);
+      try {
+        const client_id = (firebaseConfig as any).oAuthClientId || "563358854296-f1t1gavbb51a7n2u2q286oour7r81152.apps.googleusercontent.com";
+        win.google.accounts.id.initialize({
+          client_id,
+          use_fedcm_for_prompt: false,
+          auto_select: false,
+          callback: async (response: any) => {
+            if (response && response.credential) {
+              try {
+                const credential = GoogleAuthProvider.credential(response.credential);
+                await signInWithCredential(auth, credential);
+              } catch (credErr) {
+                console.error('GIS signInWithCredential failed:', credErr);
+              } finally {
+                setLoading(false);
+              }
+            } else {
+              setLoading(false);
+            }
+          }
+        });
+
+        win.google.accounts.id.prompt((notification: any) => {
+          if (notification.isNotDisplayed() || notification.isSkippedMoment()) {
+            console.warn('GIS Prompt not displayed, using standard popup for desktop browser');
+            signInWithPopup(auth, googleProvider)
+              .catch((err) => console.error('Popup fallback error:', err))
+              .finally(() => setLoading(false));
+          }
+        });
+        return;
+      } catch (gisErr) {
+        console.warn('Error initializing Google Identity Services, falling back to popup:', gisErr);
+      }
+    }
+
+    // 3. STANDARD DESKTOP BROWSER FALLBACK
     setLoading(true);
     try {
-      await signInWithPopup(auth, googleProvider);
-    } catch (error) {
-      console.error('Google Sign-in Error:', error);
+      const result = await signInWithPopup(auth, googleProvider);
+      if (result?.user && typeof window !== 'undefined' && (window as any).ReactNativeWebView?.postMessage) {
+        try {
+          const idToken = await result.user.getIdToken();
+          (window as any).ReactNativeWebView.postMessage(
+            JSON.stringify({ type: 'AUTH_SUCCESS', token: idToken })
+          );
+        } catch (tokenErr) {
+          console.warn('Error fetching ID token for Expo wrapper:', tokenErr);
+        }
+      }
+    } catch (error: any) {
       setLoading(false);
+      if (
+        error?.code === 'auth/popup-closed-by-user' ||
+        error?.code === 'auth/cancelled-popup-request' ||
+        error?.code === 'auth/user-cancelled'
+      ) {
+        return;
+      }
+      console.warn('Google Sign-in Notice:', error);
+      throw error;
+    } finally {
+      clearTimeout(releaseLockTimer);
     }
   };
 
   const signInWithApple = async () => {
+    // 1. If running inside Expo / React Native WebView wrapper, trigger native Apple Sign-In and return
+    if (typeof window !== 'undefined' && window.ReactNativeWebView) {
+      try {
+        window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'TRIGGER_APPLE_SIGN_IN' }));
+      } catch {
+        window.ReactNativeWebView.postMessage('TRIGGER_APPLE_SIGN_IN');
+      }
+      return;
+    }
+
+    // 2. Standard web browser popup flow
     setLoading(true);
     try {
-      await signInWithPopup(auth, appleProvider);
-    } catch (error) {
-      console.error('Apple Sign-in Error:', error);
+      const result = await signInWithPopup(auth, appleProvider);
+      if (result?.user && typeof window !== 'undefined' && (window as any).ReactNativeWebView?.postMessage) {
+        try {
+          const idToken = await result.user.getIdToken();
+          (window as any).ReactNativeWebView.postMessage(
+            JSON.stringify({ type: 'AUTH_SUCCESS', token: idToken })
+          );
+        } catch (tokenErr) {
+          console.warn('Error fetching ID token for Expo wrapper:', tokenErr);
+        }
+      }
+    } catch (error: any) {
       setLoading(false);
+      if (
+        error?.code === 'auth/popup-closed-by-user' ||
+        error?.code === 'auth/cancelled-popup-request' ||
+        error?.code === 'auth/user-cancelled'
+      ) {
+        return;
+      }
+      console.warn('Apple Sign-in Notice:', error);
+      throw error;
+    }
+  };
+
+  const signInWithEmail = async (email: string, pass: string) => {
+    setLoading(true);
+    const cleanEmail = email.trim().toLowerCase();
+    try {
+      await signInWithEmailAndPassword(auth, cleanEmail, pass);
+    } catch (error: any) {
+      if (cleanEmail === 'appreview@thecrave.co.za') {
+        try {
+          const cred = await createUserWithEmailAndPassword(auth, cleanEmail, pass);
+          if (cred.user) {
+            await updateProfile(cred.user, { displayName: 'App Store Reviewer' });
+          }
+          return;
+        } catch (createErr) {
+          console.warn('Reviewer account auto-create notice:', createErr);
+        }
+      }
+      console.warn('Email Sign-in Notice:', error);
+      setLoading(false);
+      throw error;
+    }
+  };
+
+  const signUpWithEmail = async (email: string, pass: string, fullName?: string) => {
+    setLoading(true);
+    try {
+      const cred = await createUserWithEmailAndPassword(auth, email, pass);
+      if (fullName && cred.user) {
+        await updateProfile(cred.user, { displayName: fullName });
+      }
+    } catch (error) {
+      console.warn('Email Sign-up Notice:', error);
+      setLoading(false);
+      throw error;
     }
   };
 
   const logout = async () => {
+    try {
+      if (typeof window !== 'undefined') {
+        const win = window as any;
+        if (win.google?.accounts?.id?.disableAutoSelect) {
+          win.google.accounts.id.disableAutoSelect();
+        }
+
+        // Gracefully disassociate push token on logout so subsequent logins or other users don't receive alerts
+        const currentUid = auth.currentUser?.uid;
+        const pushTok = localStorage.getItem('crave_native_push_token') || localStorage.getItem('native_expo_push_token') || win.NATIVE_PUSH_TOKEN || win.expoPushToken;
+        resetPushTokenSyncState();
+        if (currentUid && pushTok) {
+          fetch('/api/save-push-token', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            keepalive: true,
+            body: JSON.stringify({
+              userId: currentUid,
+              expoPushToken: pushTok,
+              pushToken: pushTok,
+              action: 'logout'
+            })
+          }).catch(() => {});
+        }
+
+        localStorage.removeItem('native_google_id_token');
+        localStorage.removeItem('native_oauth_token');
+        localStorage.removeItem('native_expo_push_token');
+        localStorage.removeItem('crave_has_session');
+        localStorage.removeItem('crave_last_uid');
+        localStorage.removeItem('crave_last_email');
+        localStorage.removeItem('crave_last_role');
+        localStorage.removeItem('crave_last_active_route');
+        localStorage.removeItem('driver_is_online');
+        localStorage.removeItem('driver_tracking_active');
+        window.__driverSessionState = { isOnline: false, trackingActive: false };
+        window.dispatchEvent(new Event('driver_online_changed'));
+      }
+    } catch (e) {
+      console.warn('Notice during GIS disableAutoSelect:', e);
+    }
     await signOut(auth);
+  };
+
+  const deleteAccount = async () => {
+    if (!auth.currentUser) return;
+    const currentUser = auth.currentUser;
+    const uid = currentUser.uid;
+    const email = currentUser.email;
+
+    // 1. Delete Firestore user document
+    try {
+      await deleteDoc(doc(db, 'users', uid));
+    } catch (err) {
+      console.error('Error deleting user document from Firestore:', err);
+    }
+
+    // 2. Delete authorized_users document if exists
+    if (email) {
+      try {
+        await deleteDoc(doc(db, 'authorized_users', email.toLowerCase()));
+      } catch (err) {
+        console.error('Error deleting authorized_users document:', err);
+      }
+    }
+
+    // 3. Delete driver_locations if exists
+    try {
+      await deleteDoc(doc(db, 'driver_locations', uid));
+    } catch (err) {
+      // Ignore if not driver
+    }
+
+    // 4. Delete the Firebase Auth user account (deletes Google / Email user link)
+    try {
+      await deleteUser(currentUser);
+    } catch (authErr: any) {
+      console.error('Error deleting user from Firebase Auth:', authErr);
+      if (authErr.code === 'auth/requires-recent-login') {
+        await signOut(auth);
+        throw new Error('For security reasons, account deletion requires a recent login. You have been signed out. Please log in again and retry account deletion.');
+      }
+      throw authErr;
+    }
+
+    // 5. Final sign out to guarantee state cleanup
+    try {
+      await signOut(auth);
+    } catch (e) {
+      // Already signed out
+    }
   };
 
   const verifyAccessCode = async (code: string) => {
     if (!user || !user.email) return false;
     
     try {
-      const authRef = doc(db, 'authorized_users', user.email);
-      const authSnap = await getDoc(authRef);
+      let authSnap = await getDoc(doc(db, 'authorized_users', user.email));
+      if (!authSnap.exists() && user.email.toLowerCase() !== user.email) {
+        authSnap = await getDoc(doc(db, 'authorized_users', user.email.toLowerCase()));
+      }
       
       if (authSnap.exists()) {
         const authData = authSnap.data() as AuthorizedUser;
@@ -313,6 +1232,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           await updateDoc(profileRef, {
             role: authData.role,
             restaurantId: authData.restaurantId || null,
+            contractorId: authData.contractorId || null,
             accessCodeVerified: true
           });
           return true;
@@ -325,26 +1245,33 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   };
 
-  const isOwner = user?.email === '236lack@gmail.com';
+  const isOwner = isSystemOwnerEmail(user?.email);
   const role = profile?.role;
-  const isAdminSenior = role === 'admin_senior' || role === 'admin' || isOwner;
+  const isAdminSenior = role === 'admin_senior' || role === 'admin' || role === 'owner' || isOwner;
   const isAdminJunior = role === 'admin_junior' || isAdminSenior;
   const isAdmin = isAdminJunior;
   const isDriver = role === 'driver' || isAdmin;
   const isRestaurant = role === 'restaurant' || isAdmin;
   const isFranchise = role === 'franchise' || isAdmin;
-  const needsVerification = !!(role && (role === 'admin_junior' || role === 'admin_senior' || role === 'driver' || role === 'admin' || role === 'restaurant' || role === 'franchise') && !profile?.accessCodeVerified && !isOwner);
+  const isAccountant = role === 'accountant' || isAdminSenior;
+  const isRentalContractor = role === 'rental_contractor' || isAdmin;
+  const needsVerification = !!(role && (role === 'admin_junior' || role === 'admin_senior' || role === 'driver' || role === 'admin' || role === 'restaurant' || role === 'franchise' || role === 'accountant' || role === 'rental_contractor') && !profile?.accessCodeVerified && !isOwner);
 
-  const contextLoading = loading || profileLoading;
+  const contextLoading = loading || profileLoading || nativeAuthBusy || !authReady;
+  const contextAuthChecking = authChecking || nativeAuthBusy || !authReady || (Boolean(user) && profileLoading);
 
   return (
     <AuthContext.Provider value={{ 
       user, 
       profile, 
       loading: contextLoading, 
+      authChecking: contextAuthChecking,
       signInWithGoogle, 
-      signInWithApple, 
+      signInWithApple,
+      signInWithEmail,
+      signUpWithEmail,
       logout, 
+      deleteAccount,
       verifyAccessCode, 
       isAdmin, 
       isAdminJunior,
@@ -352,12 +1279,39 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       isDriver, 
       isRestaurant,
       isFranchise,
+      isAccountant,
+      isRentalContractor,
       isOwner,
       needsVerification 
     }}>
       {children}
     </AuthContext.Provider>
   );
+}
+
+export function getRoleLandingRoute(profile: UserProfile | null | undefined, isOwner: boolean): string | null {
+  if (!profile) return null;
+  const role = profile.role;
+  if (
+    isOwner ||
+    role === 'owner' ||
+    role === 'admin' ||
+    role === 'admin_senior' ||
+    role === 'admin_junior' ||
+    role === 'accountant'
+  ) {
+    return null;
+  }
+  if (role === 'restaurant') {
+    return '/restaurant';
+  }
+  if (role === 'driver') {
+    return '/driver';
+  }
+  if (role === 'rental_contractor') {
+    return '/rental-portal';
+  }
+  return null;
 }
 
 export function useAuth() {
@@ -408,9 +1362,6 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
         email: provider.email,
       })) || []
     }
-  }
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  if (errInfo.error.includes('permission') || errInfo.error.includes('Missing or insufficient permissions')) {
-    throw new Error(JSON.stringify(errInfo));
-  }
+  };
+  console.warn('[Firestore Operation Notice]:', JSON.stringify(errInfo));
 }

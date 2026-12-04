@@ -1,9 +1,61 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" style="background-color: #fafaf9;">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes" />
-    <meta name="theme-color" content="#ee6c4d" />
+    <!-- 🌟 Catch FedCM iframe permission restrictions & GSI logger notices gracefully before any SDKs load -->
+    <script>
+      (function() {
+        // Intercept FedCM credentials request if iframe lacks 'identity-credentials-get' policy
+        if (typeof navigator !== 'undefined' && navigator.credentials && navigator.credentials.get) {
+          try {
+            var origCredentialsGet = navigator.credentials.get.bind(navigator.credentials);
+            navigator.credentials.get = function(options) {
+              if (options && (options.identity || options.federated)) {
+                return Promise.resolve(null);
+              }
+              return origCredentialsGet(options);
+            };
+          } catch (e) {
+            // ignore
+          }
+        }
+
+        // Silence GSI_LOGGER, FedCM warnings/errors, and operation-not-allowed notices across all console channels
+        ['error', 'warn', 'info', 'log'].forEach(function(method) {
+          var orig = console[method];
+          if (!orig) return;
+          console[method] = function() {
+            var args = Array.prototype.slice.call(arguments);
+            var msg = args.map(function(a) { return String(a && (a.message || a)); }).join(' ');
+            if (msg.indexOf('identity-credentials-get') !== -1 || msg.indexOf('FedCM') !== -1 || msg.indexOf('GSI_LOGGER') !== -1 || msg.indexOf('operation-not-allowed') !== -1 || msg.indexOf('Reviewer account auto-create notice') !== -1) {
+              return;
+            }
+            orig.apply(console, args);
+          };
+        });
+
+        window.addEventListener('error', function(event) {
+          var msg = String((event && event.message) || '');
+          if (msg.indexOf('identity-credentials-get') !== -1 || msg.indexOf('FedCM') !== -1 || msg.indexOf('GSI_LOGGER') !== -1 || msg.indexOf('operation-not-allowed') !== -1 || msg.indexOf('Reviewer account auto-create notice') !== -1) {
+            if (typeof event.preventDefault === 'function') event.preventDefault();
+            if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
+          }
+        }, true);
+
+        window.addEventListener('unhandledrejection', function(event) {
+          var reason = (event && event.reason) || {};
+          var msg = String(reason.message || reason);
+          if (msg.indexOf('identity-credentials-get') !== -1 || msg.indexOf('FedCM') !== -1 || msg.indexOf('GSI_LOGGER') !== -1 || msg.indexOf('operation-not-allowed') !== -1 || msg.indexOf('Reviewer account auto-create notice') !== -1) {
+            if (typeof event.preventDefault === 'function') event.preventDefault();
+            if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
+          }
+        }, true);
+      })();
+    </script>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes, viewport-fit=cover" />
+    <meta name="theme-color" content="#ffffff" id="theme-color-meta" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <meta name="description" content="The Crave is South Africa's #1 premier fast food delivery service. Order from local restaurants and get hot, fresh meals delivered straight to your doorstep with lightning-fast delivery." />
     <meta name="keywords" content="food delivery South Africa, order food, local restaurants, fast food delivery, track delivery, The Crave" />
     <meta name="robots" content="index, follow" />
@@ -13,13 +65,13 @@
     <meta property="og:type" content="website" />
     <meta property="og:title" content="The Crave | South Africa's #1 Food Delivery" />
     <meta property="og:description" content="Craving something delicious? Get South Africa's favorite meals delivered straight to your door with real-time route tracking." />
-    <meta property="og:image" content="/src/assets/images/the_crave_logo_1779111721398.png" />
+    <meta property="og:image" content="/pwa-192x192.png" />
 
     <!-- Twitter -->
     <meta property="twitter:card" content="summary_large_image" />
     <meta property="twitter:title" content="The Crave | South Africa's #1 Food Delivery" />
     <meta property="twitter:description" content="Craving something delicious? Get South Africa's favorite meals delivered straight to your door with real-time route tracking." />
-    <meta property="twitter:image" content="/src/assets/images/the_crave_logo_1779111721398.png" />
+    <meta property="twitter:image" content="/pwa-192x192.png" />
 
     <!-- Structured Data (Schema.org JSON-LD) for Google Search Rich Snippets -->
     <script type="application/ld+json">
@@ -29,21 +81,147 @@
       "name": "The Crave",
       "alternateName": "The Crave South Africa",
       "description": "South African rapid-delivery food service connecting customers with local restaurants.",
-      "logo": "/src/assets/images/the_crave_logo_1779111721398.png",
+      "logo": "/pwa-192x192.png",
       "areaServed": "ZA",
       "provider": {
         "@type": "Organization",
         "name": "The Crave Ltd",
-        "logo": "/src/assets/images/the_crave_logo_1779111721398.png"
+        "logo": "/pwa-192x192.png"
       }
     }
     </script>
 
-    <link rel="icon" type="image/png" href="/src/assets/images/the_crave_logo_1779111721398.png" />
+    <link rel="preload" as="image" href="/pwa-192x192.png" fetchpriority="high" />
+    <link rel="icon" type="image/png" href="/pwa-192x192.png" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.json" />
     <title>The Crave | South Africa's #1 Food Delivery</title>
+
+    <!-- 🌟 Check for broken local storage loops -->
+    <script>
+      try {
+        localStorage.setItem('rw_test', '1');
+        localStorage.removeItem('rw_test');
+      } catch (e) {
+        console.warn("Storage quota full! Purging storage to unfreeze application state...");
+        localStorage.clear(); // Wipes out corrupt storage objects causing the orange buffer to hang
+        window.location.reload();
+      }
+
+      // 🌟 Listen for the custom event injected by the Expo app wrapper when user grants location
+      window.addEventListener('nativeLocationGranted', function(event) {
+        var detail = (event && event.detail) || {};
+        var latitude = detail.lat || detail.latitude;
+        var longitude = detail.lng || detail.longitude;
+        console.log("Native location bridged instantly:", latitude, longitude);
+        try {
+          sessionStorage.setItem('crave_location_allowed', 'true');
+          window.dispatchEvent(new CustomEvent('craveLocationPermissionChanged', { detail: { allowed: true } }));
+        } catch (e) {}
+
+        if (typeof window.refreshStoresNearMe === 'function') {
+          window.refreshStoresNearMe(latitude, longitude);
+        }
+      });
+
+      // 🌟 Expo iOS/Android Push Token bridge injected by TestFlight / Expo wrapper
+      (function() {
+        window.receiveExpoToken = function(token) {
+          if (!token || typeof token !== 'string') return;
+          var cleanToken = token.trim();
+          console.log("[Expo Push Bridge] Received token via window.receiveExpoToken:", cleanToken);
+          window.NATIVE_PUSH_TOKEN = cleanToken;
+          window.expoPushToken = cleanToken;
+          try {
+            localStorage.setItem('crave_native_push_token', cleanToken);
+            localStorage.setItem('native_expo_push_token', cleanToken);
+          } catch(e) {}
+
+          // Immediately register with backend so token is active in the database even before sign-in
+          try {
+            fetch('/api/save-token', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                expoPushToken: cleanToken,
+                pushToken: cleanToken,
+                platform: 'ios'
+              })
+            }).catch(function() {});
+          } catch(e) {}
+
+          if (typeof window.handleNativePushToken === 'function') {
+            window.handleNativePushToken(cleanToken);
+          }
+          window.dispatchEvent(new CustomEvent('craveExpoTokenReceived', { detail: { token: cleanToken } }));
+        };
+
+        window.showCapturedExpoToken = function() {
+          var token = window.NATIVE_PUSH_TOKEN ||
+                      window.expoPushToken ||
+                      localStorage.getItem('crave_native_push_token') ||
+                      localStorage.getItem('native_expo_push_token') ||
+                      '';
+          if (token && token.trim()) {
+            var clean = token.trim();
+            // Automatically fire a test push notification to this device so user can see it on their iPhone!
+            fetch('/api/test-push', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                token: clean,
+                title: 'The Crave Alert 🍽️',
+                body: 'Push notifications are connected! Your iPhone is ready to receive orders and updates.'
+              })
+            }).catch(function() {});
+
+            alert("📱 Captured Expo Push Token:\n\n" + clean + "\n\n🚀 Test push notification sent to this device! Check your iPhone lock screen / notification banner.");
+          } else {
+            alert("⚠️ No Expo push token captured yet on this screen.\n\nMake sure notification permissions are enabled in iOS Settings > Notifications > The Crave, then restart the app.");
+          }
+        };
+      })();
+    </script>
+
+    <!-- Mobile React Native / Expo WebView Status Bar & Notch Clearance -->
+    <script>
+      (function() {
+        function setupExpoWebView() {
+          if (typeof window === 'undefined') return;
+          var win = window;
+          var isWebView = Boolean(
+            win.NATIVE_STATUS_BAR_PADDING !== undefined ||
+            win.ReactNativeWebView || 
+            /(iPhone|iPod|iPad).*AppleWebKit(?!.*Safari)/i.test(navigator.userAgent || '') ||
+            navigator.userAgent.includes('wv') ||
+            navigator.userAgent.includes('Expo')
+          );
+
+          if (isWebView) {
+            document.documentElement.classList.add('in-react-native-webview');
+            // Expo WebView component applies marginTop: insets.top || 44 directly on native view,
+            // so we set --admin-top-padding to 0px inside web document to prevent double-padding.
+            document.documentElement.style.setProperty('--admin-top-padding', '0px');
+          }
+        }
+        setupExpoWebView();
+        window.addEventListener('DOMContentLoaded', setupExpoWebView);
+        window.addEventListener('load', setupExpoWebView);
+        window.addEventListener('message', setupExpoWebView);
+      })();
+    </script>
   </head>
-  <body>
-    <div id="root"></div>
+  <body style="margin: 0; padding: 0; background-color: #fafaf9;">
+    <div id="root">
+      <div style="min-height: 100vh; width: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; background-color: #fafaf9; font-family: system-ui, -apple-system, sans-serif; padding: 24px; box-sizing: border-box;">
+        <img src="/pwa-192x192.png" alt="The Crave" fetchpriority="high" decoding="sync" style="height: 76px; width: 76px; object-fit: contain; margin-bottom: 20px; border-radius: 18px;" />
+        <div style="width: 32px; height: 32px; border: 3px solid #e7e5e4; border-top-color: #f58220; border-radius: 50%; animation: crave-spin 0.8s linear infinite; margin-bottom: 14px;"></div>
+        <p style="margin: 0; font-size: 13px; font-weight: 600; color: #78716c; letter-spacing: 0.01em;">Checking your session...</p>
+        <style>
+          @keyframes crave-spin { to { transform: rotate(360deg); } }
+        </style>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

@@ -1,37 +1,28 @@
 import React, { useState, useEffect } from 'react';
-import { 
-  getAuth, 
-  GoogleAuthProvider, 
-  signInWithPopup 
-} from 'firebase/auth';
-import { 
-  doc, 
-  updateDoc, 
-  collection, 
-  query, 
-  where, 
-  getDocs,
+import {
+  doc,
+  updateDoc,
   getDoc
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { Restaurant } from '../types';
+import { DEFAULT_ADMIN_DRIVE_FOLDER_ID } from '../constants';
+import {
+  OWNER_ARCHIVE_EMAIL,
+  isOwnerArchiveAccount,
+  getInMemoryOwnerDriveToken,
+  archiveRestaurantContractToOwnerDrive
+} from '../utils/ownerContractDriveArchive';
 import { useNavigate } from 'react-router-dom';
-import { 
-  FileText, 
-  ShieldCheck, 
-  CheckCircle, 
-  Folder, 
-  Search, 
-  Loader2, 
-  AlertTriangle, 
-  LogOut, 
-  Check, 
-  ExternalLink,
-  ChevronRight,
-  Info,
+import {
+  FileText,
+  ShieldCheck,
+  Loader2,
+  AlertTriangle,
+  LogOut,
+  Check,
   ArrowLeft
 } from 'lucide-react';
-import { motion, AnimatePresence } from 'motion/react';
 
 interface RestaurantAgreementGateProps {
   restaurant: Restaurant;
@@ -47,28 +38,17 @@ export default function RestaurantAgreementGate({
   onLogout 
 }: RestaurantAgreementGateProps) {
   const navigate = useNavigate();
+  const isInformalSpot = Boolean(restaurant.isInformalSpot || restaurant.spotType === 'kota_spot');
+
   // Representative states
   const [businessName, setBusinessName] = useState(restaurant.name || '');
   const [repName, setRepName] = useState('');
   const [repTitle, setRepTitle] = useState('');
   const [termsChecked, setTermsChecked] = useState(false);
 
-  // Connection & OAuth states
-  const [googleToken, setGoogleToken] = useState<string | null>(null);
-  const [googleUserEmail, setGoogleUserEmail] = useState<string | null>(null);
-  const [authProgress, setAuthProgress] = useState(false);
+  // Submission states
   const [isSigning, setIsSigning] = useState(false);
   const [signError, setSignError] = useState<string | null>(null);
-
-  // Drive integration states
-  const [driveFolders, setDriveFolders] = useState<Array<{ id: string; name: string }>>([]);
-  const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
-  const [selectedFolderName, setSelectedFolderName] = useState<string | null>(null);
-  const [adminBackupFolderId, setAdminBackupFolderId] = useState<string | null>(null);
-  const [isFolderPickerOpen, setIsFolderPickerOpen] = useState(false);
-  const [driveSearchQuery, setDriveSearchQuery] = useState('');
-  const [driveLoading, setDriveLoading] = useState(false);
-  const [creatingFolder, setCreatingFolder] = useState(false);
   const [ipAddress, setIpAddress] = useState('127.0.0.1');
   const [contractFontSize, setContractFontSize] = useState<'normal' | 'large' | 'xlarge'>('normal');
 
@@ -83,230 +63,6 @@ export default function RestaurantAgreementGate({
       });
   }, []);
 
-  // Auto-lookup onboarding folder from previous submissions (Join us!)
-  useEffect(() => {
-    const lookupOnboardingFolder = async () => {
-      if (!user?.email) return;
-      try {
-        const q = query(
-          collection(db, 'partner_applications'),
-          where('email', '==', user.email),
-          where('type', '==', 'merchant')
-        );
-        const snap = await getDocs(q);
-        if (!snap.empty) {
-          const appDoc = snap.docs[0].data();
-          if (appDoc.driveFolderId) {
-            setSelectedFolderId(appDoc.driveFolderId);
-            setSelectedFolderName(appDoc.driveFolderUrl ? 'Default Join Us Onboarding Folder' : 'onboarding_folder');
-          }
-          if (appDoc.adminBackupFolderId) {
-            setAdminBackupFolderId(appDoc.adminBackupFolderId);
-          }
-        }
-      } catch (err) {
-        console.warn('Error fetching partner onboarding application folder:', err);
-        handleFirestoreError(err, OperationType.LIST, 'partner_applications');
-      }
-    };
-    lookupOnboardingFolder();
-  }, [user]);
-
-  // Authenticate with Google Drive scopes
-  const handleConnectGoogleDrive = async () => {
-    setAuthProgress(true);
-    setSignError(null);
-    try {
-      const auth = getAuth();
-      const provider = new GoogleAuthProvider();
-      provider.addScope('https://www.googleapis.com/auth/drive');
-      provider.addScope('https://www.googleapis.com/auth/drive.file');
-      
-      const result = await signInWithPopup(auth, provider);
-      const credential = GoogleAuthProvider.credentialFromResult(result);
-      if (!credential || !credential.accessToken) {
-        throw new Error('Could not retrieve Google Drive access token. Please verify your permissions and try again.');
-      }
-      setGoogleToken(credential.accessToken);
-      setGoogleUserEmail(result.user.email);
-      
-      // Load initial folders list
-      await loadDriveFolders(credential.accessToken);
-    } catch (err: any) {
-      console.error('Google Auth Error:', err);
-      setSignError(err?.message || 'Failed to authenticate with Google Drive.');
-    } finally {
-      setAuthProgress(false);
-    }
-  };
-
-  // List folders from Google Drive
-  const loadDriveFolders = async (token: string, search: string = '') => {
-    setDriveLoading(true);
-    try {
-      let qStr = "mimeType='application/vnd.google-apps-folder' and trashed = false";
-      if (search) {
-        // Safe escaping of quotes for query
-        const escapedSearch = search.replace(/'/g, "\\'");
-        qStr += ` and name contains '${escapedSearch}'`;
-      }
-      const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(qStr)}&fields=files(id,name)&orderBy=name&pageSize=15`;
-      const res = await fetch(url, {
-        headers: {
-          'Authorization': `Bearer ${token}`
-        }
-      });
-      if (!res.ok) {
-        throw new Error('Failed to retrieve folders from Google Drive');
-      }
-      const data = await res.json();
-      setDriveFolders(data.files || []);
-    } catch (e: any) {
-      console.error('Error listing folders:', e);
-      setSignError('Could not load Google Drive folders: ' + e.message);
-    } finally {
-      setDriveLoading(false);
-    }
-  };
-
-  const handleFolderSearch = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (googleToken) {
-      loadDriveFolders(googleToken, driveSearchQuery);
-    }
-  };
-
-  // Create a new folder specifically for the agreement
-  const handleCreateNewFolder = async () => {
-    if (!googleToken) return;
-    setCreatingFolder(true);
-    setSignError(null);
-    try {
-      const folderName = `Crave Merchant Agreement - ${businessName}`;
-      const res = await fetch('https://www.googleapis.com/drive/v3/files?fields=id,name,webViewLink', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${googleToken}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          name: folderName,
-          mimeType: 'application/vnd.google-apps.folder'
-        })
-      });
-
-      if (!res.ok) {
-        throw new Error('Google Drive folder creation failed');
-      }
-
-      const folderData = await res.json();
-
-      // Make folder readable by anyone with link (so admin can view files uploaded inside it)
-      await fetch(`https://www.googleapis.com/drive/v3/files/${folderData.id}/permissions`, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${googleToken}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          role: 'reader',
-          type: 'anyone'
-        })
-      });
-
-      setSelectedFolderId(folderData.id);
-      setSelectedFolderName(folderName);
-      setIsFolderPickerOpen(false);
-      
-      // Reload folders list
-      loadDriveFolders(googleToken);
-    } catch (err: any) {
-      console.error('Error creating folder:', err);
-      setSignError('Failed to create new folder: ' + err.message);
-    } finally {
-      setCreatingFolder(false);
-    }
-  };
-
-  // Upload file helper
-  const uploadContractToGoogleDrive = async (
-    file: File, 
-    folderId: string, 
-    token: string
-  ): Promise<{ id: string; webViewLink: string }> => {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = async () => {
-        try {
-          const arrayBuffer = reader.result as ArrayBuffer;
-          const bytes = new Uint8Array(arrayBuffer);
-          let binary = '';
-          for (let i = 0; i < bytes.byteLength; i++) {
-            binary += String.fromCharCode(bytes[i]);
-          }
-          const base64Data = btoa(binary);
-          
-          const boundary = 'c_r_a_v_e_b_o_u_n_d_a_r_y';
-          const delimiter = "\r\n--" + boundary + "\r\n";
-          const closeDelim = "\r\n--" + boundary + "--";
-
-          const metadata = {
-            name: file.name,
-            parents: [folderId]
-          };
-
-          const multipartRequestBody =
-            delimiter +
-            'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
-            JSON.stringify(metadata) +
-            delimiter +
-            'Content-Type: ' + (file.type || 'application/octet-stream') + '\r\n' +
-            'Content-Transfer-Encoding: base64\r\n\r\n' +
-            base64Data +
-            closeDelim;
-
-          const res = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink', {
-            method: 'POST',
-            headers: {
-              'Authorization': `Bearer ${token}`,
-              'Content-Type': `multipart/related; boundary=${boundary}`
-            },
-            body: multipartRequestBody
-          });
-
-          if (!res.ok) {
-            const errText = await res.text();
-            throw new Error(`Google Drive Upload API Failed: ${errText}`);
-          }
-
-          const fileData = await res.json();
-          
-          // Set anyone-with-link permission so App Admin can access the file
-          await fetch(`https://www.googleapis.com/drive/v3/files/${fileData.id}/permissions`, {
-            method: 'POST',
-            headers: {
-              'Authorization': `Bearer ${token}`,
-              'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-              role: 'reader',
-              type: 'anyone'
-            })
-          });
-
-          resolve({
-            id: fileData.id,
-            webViewLink: fileData.webViewLink
-          });
-        } catch (e) {
-          reject(e);
-        }
-      };
-      reader.onerror = () => reject(new Error('Failed to read file contents'));
-      reader.readAsArrayBuffer(file);
-    });
-  };
-
   // Submit and Sign Contract
   const handleAcceptAndSign = async () => {
     if (!repName.trim() || !repTitle.trim() || !businessName.trim()) {
@@ -317,22 +73,15 @@ export default function RestaurantAgreementGate({
       setSignError('You must check the agreement box indicating your acceptance of the terms.');
       return;
     }
-    if (!googleToken) {
-      setSignError('Please connect your Google Drive first to securely archive a copy of this agreement.');
-      return;
-    }
-    if (!selectedFolderId) {
-      setSignError('Please select or create a Google Drive folder where your signed agreement will be securely stored.');
-      return;
-    }
 
     setIsSigning(true);
     setSignError(null);
 
+    const isInformalSpot = Boolean(restaurant.isInformalSpot || restaurant.spotType === 'kota_spot');
     const timestampStr = new Date().toUTCString();
     const uniqueHash = 'HASH_' + Math.random().toString(36).substring(2, 10).toUpperCase() + '_' + Date.now();
 
-    const fullContractText = `========================================================================
+    const standardContractText = `========================================================================
 MASTER MERCHANT MARKETPLACE ENROLMENT AGREEMENT
 (FOOD DELIVERY SERVICES)
 ========================================================================
@@ -362,16 +111,23 @@ The Platform and the Merchant may collectively be referred to as the "Parties" a
 ------------------------------------------------------------------------
 3. LOW-MARGIN FINANCIAL TERMS AND PLATFORM COMMISSIONS
 ------------------------------------------------------------------------
-3.1 Tiered Commission Structure: To support independent restaurant and franchise profitability, the Platform operates on a transparent 3-tier commission structure based on order basket size: Basic Tier (18% for orders under R140), Silver Tier (15% for orders R140 - R199.99), and Gold Tier (12% for orders R200.00+). Qualifying customer orders batched within our 5-minute checkout window receive a R5.00 delivery discount.
-3.2 Payment Processing: Transactions are collected by the Platform’s integrated secure payment gateway. The Platform will deduct its low-margin commission fee, card processing fees of 2.5%, and any applicable statutory taxes before remitting the remaining balance to the Merchant.
+3.1 Tiered Commission Structure & Operational Models: To support restaurant, franchise, and informal food artisan profitability, the Platform operates on a transparent tiered model:
+    a) Franchise Outlets: 10% - 16% corporate commission with customer delivery discounts (R15 off R280+ or R5 off R120+). Platform customer service fee: R10.00.
+    b) Standard Independent Outlets (Platform Couriers): Basic Tier at 13% commission (2 free ad banners/mo, R15 off R220+ or R5 off R100+ delivery discounts); Silver Tier at 16% commission (4 free ad banners/mo); Gold Tier at 18% commission (10 free ad banners/mo). Platform customer service fee: R10.00.
+    c) Independent Outlets with In-House Drivers: Qualified independent merchants operating their own delivery personnel set custom delivery charges and operate at low-margin commissions: 5% (equivalent to 13% Basic Tier visibility & 2 banners), 7% (equivalent to 16% Silver Tier visibility & 4 banners), and 9% (equivalent to 18% Gold Tier visibility & 10 banners). Platform customer service fee: R5.00.
+    d) Informal Kota Spots: 8% - 12% commission tier, operating with dedicated in-house township couriers and a reduced R2.00 customer service fee.
+    e) 5-Minute Batching Discounts: Additional customer orders batched within our 5-minute checkout window receive subtotal-tiered commission discounts (Gold: 5% off under R250 / 9% off R250+; Silver: 3% off under R250 / 6% off R250+; Basic & Franchise: 2% off under R250 / 3% off R250+, down to a 10% minimum floor). Qualifying batched customers receive a R5.00 delivery fee discount.
+3.2 Payment Processing: Transactions are collected by the Platform’s integrated secure payment gateway. The Platform will deduct its low-margin commission fee, payment gateway card processing fees shared 50/50 between the Merchant and the Platform (~0.7% + R0.50 merchant share), and any applicable statutory taxes before remitting the remaining balance to the Merchant.
 3.3 Payout Cycles: The Platform will credit the Merchant’s verified business bank account on a Weekly on Fridays frequency. The Platform will explicitly reject any payouts requested to personal, non-business bank accounts.
 
 ------------------------------------------------------------------------
 4. TRANSPARENT DRIVER LOGISTICS AND COMPENSATION
 ------------------------------------------------------------------------
-4.1 Zero Driver Commissions: The Platform operates a pro-driver logistics network. The Platform does not charge a commission on Couriers. Couriers keep 100% of their delivery fees and 100% of customer tips.
+4.1 Zero Driver Delivery Commissions: The Platform operates a pro-driver logistics network. The Platform does not charge a commission on Couriers' delivery fees. Couriers keep 100% of their delivery fees and 85% of customer tips (subject to a 15% platform tip fee).
 4.2 Base Delivery Fee: To sustainably fund this high-incentive driver ecosystem, the Platform charges customers a higher, transparent "Base Delivery Fee" per order. 
-4.3 Merchant Exclusion from Delivery Costs: The Merchant is entirely exempt from paying courier logistics fees, courier commissions, or delivery subsidies. The Merchant's sole financial obligation to the platform is the base merchant commission outlined in Section 3.1.
+4.3 Delivery Fulfillment Models:
+    a) Platform Couriers: The Merchant is entirely exempt from paying courier logistics fees, courier commissions, or delivery subsidies for orders fulfilled by platform drivers.
+    b) In-House Delivery Operations: Merchants operating under the In-House Driver Model (including qualified Independent Outlets and Informal Kota Spots) retain 100% of custom delivery fees charged to customers, deploy their own courier staff, and assume full operational and statutory responsibility (including COIDA and RAF indemnification) for their in-house drivers.
 
 ------------------------------------------------------------------------
 5. FOOD DISPUTE TIMELINES AND PERFORMANCE PENALTIES
@@ -438,111 +194,144 @@ DIGITAL LOGGING AND AUDIT TRAIL DATA
 ========================================================================
 `;
 
+    const informalContractText = `========================================================================
+INFORMAL MERCHANT & IN-HOUSE LOGISTICS MARKETPLACE AGREEMENT
+(FOOD PREPARATION, UNREGISTERED OUTLET INDEMNITY, HEALTH DISCLAIMER, AND IN-HOUSE DRIVER LIABILITY ASSUMPTION)
+========================================================================
+
+This Informal Merchant & In-House Logistics Marketplace Agreement (the "Agreement") is entered into by and between:
+
+1. THE PLATFORM OPERATOR: Crave (operating via https://thecrave.co.za) (hereinafter referred to as the "Platform").
+2. THE INFORMAL MERCHANT / KOTA SPOT OPERATOR: ${businessName}, executing this digital agreement via the onboarding portal (hereinafter referred to as the "Merchant").
+
+PREAMBLE & RECITALS:
+WHEREAS the Merchant operates an informal, non-traditional, or township-based food preparation establishment (such as a Kota Spot, Spaza Fast Food, Street Food Kitchen, or Informal Eatery) ("Informal Outlet");
+WHEREAS the Informal Outlet may operate as an unregistered sole proprietorship or informal partnership and may not currently possess formal CIPC company registration, SARS Tax Clearance certificates, or municipal health Certificates of Acceptability (R638 CoA);
+WHEREAS the Informal Outlet utilizes an in-house delivery model employing or contracting its own drivers, runners, or couriers ("In-House Drivers") to deliver orders directly to customers;
+WHEREAS the Platform provides marketplace facilitation software to enable customers to browse menus and place orders with the Informal Outlet;
+NOW THEREFORE, the Parties agree as follows under South African law:
+
+------------------------------------------------------------------------
+1. NATURE OF MARKETPLACE FACILITATION SERVICES
+------------------------------------------------------------------------
+1.1 The Platform acts strictly as a digital marketplace software provider and technological intermediary.
+1.2 The Platform connects end-user consumers ("Customers") with informal food vendors.
+1.3 The Merchant acknowledges and agrees that the Platform does NOT prepare, cook, inspect, handle, or package food, nor does the Platform employ, supervise, or dispatch delivery drivers for the Merchant.
+
+------------------------------------------------------------------------
+2. INFORMAL STATUS & STATUTORY TAX / REGISTRATION INDEMNITY
+------------------------------------------------------------------------
+2.1 Independent Informal Vendor: The Merchant confirms it operates as an independent informal commercial operator.
+2.2 Statutory Tax & Revenue Disclaimers: The Merchant assumes 100% sole legal responsibility for declaring all earnings to the South African Revenue Service (SARS) and complying with all relevant tax legislation under the Tax Administration Act 28 of 2011 and Income Tax Act 58 of 1962. The Platform assumes ZERO liability, statutory tax reporting obligations, or tax withholdings on behalf of the informal vendor.
+2.3 Validity of Informal Contracting: The absence of formal CIPC registration or corporate documentation shall not invalidate or impair the legal enforceability of this Agreement under the Electronic Communications and Transactions Act 25 of 2002 (ECTA).
+
+------------------------------------------------------------------------
+3. UNREGISTERED PREMISES, FOOD HYGIENE & TOTAL HEALTH INDEMNITY
+------------------------------------------------------------------------
+3.1 Self-Warranted Food Hygiene: The Merchant warrants that all food prepared, assembled, or sold from its kitchen premises is prepared using fresh, unexpired, and wholesome ingredients under safe and hygienic conditions.
+3.2 Waiver of Health Certificates (R638 CoA Exemption): The Merchant explicitly acknowledges that the Platform does NOT inspect, test, audit, or certify the Merchant's kitchen premises, preparation standards, or health compliance, nor does the Platform verify or require a municipal Certificate of Acceptability (CoA under R638 Health Regulations) as a precondition to marketplace access.
+3.3 Absolute Food Liability Assumption (CPA Section 61): Under Section 61 of the Consumer Protection Act 68 of 2008 (CPA), the Merchant is the sole supplier and producer of food items. The Merchant assumes 100% full, exclusive, and unyielding liability for any foodborne illness, food poisoning, food contamination, allergic reactions, foreign objects, bodily injury, or death arising from food cooked or sold by the Merchant.
+3.4 Hold Harmless & Legal Defense: The Merchant agrees to defend, indemnify, and hold completely harmless the Platform, its directors, software developers, employees, and parent entities from any civil suits, consumer claims, health inspector fines, or legal expenses resulting from food sold by the Merchant.
+
+------------------------------------------------------------------------
+4. IN-HOUSE DRIVER LOGISTICS & COMPLETE DRIVER LIABILITY ASSUMPTION
+------------------------------------------------------------------------
+4.1 Exclusive Merchant In-House Delivery Model: The Merchant explicitly acknowledges that it operates under an In-House Driver Model. All couriers, drivers, riders, or runners utilized to deliver orders are hired, employed, engaged, or dispatched EXCLUSIVELY by the Merchant.
+4.2 Zero Platform Employment Relationship: The Platform is NOT the employer, joint employer, principal, contractor, or supervisor of any In-House Driver. No employment, labor, or agency relationship exists between the Platform and the Merchant’s drivers under the Basic Conditions of Employment Act 75 of 1997 or Labour Relations Act 66 of 1995.
+4.3 Driver Licensing & Vehicle Roadworthiness: The Merchant accepts sole responsibility for verifying that all In-House Drivers possess valid South African driver's licenses, and that all vehicles, motorbikes, scooters, or bicycles used are fully roadworthy and lawfully operated under the National Road Traffic Act 93 of 1996.
+4.4 Total Third-Party & Traffic Accident Indemnity: The Merchant accepts 100% sole civil, criminal, vicarious, and third-party liability for all actions, omissions, traffic violations, fines, motor vehicle accidents, pedestrian collisions, personal injuries, third-party property damage, loss, or theft caused by or involving its In-House Drivers.
+4.5 COIDA & RAF Disclaimers: The Merchant indemnifies and holds harmless the Platform against any claims under the Compensation for Occupational Injuries and Diseases Act 130 of 1993 (COIDA), Road Accident Fund (RAF) disputes, or labor arbitrations involving In-House Drivers.
+
+------------------------------------------------------------------------
+5. LOW COMMISSION RATES AND FINANCIAL TERMS
+------------------------------------------------------------------------
+5.1 Informal Outlet Commission Tier: Informal Kota Spots operate on a discounted 8% - 12% commission tier with a reduced customer service fee of R2.00 (R5.00 for orders over 3km, compared to the standard R10.00 service fee).
+5.2 Shared Gateway Fees: Paystack payment gateway card processing fees are split 65% Platform and 35% Merchant.
+5.3 Weekly Payouts: Net payouts are remitted directly to the Merchant's nominated bank account on a Weekly on Fridays schedule.
+
+------------------------------------------------------------------------
+6. TAMPER-EVIDENT PACKAGING & 48-HOUR DISPUTE WINDOW
+------------------------------------------------------------------------
+6.1 Tamper Packaging: The Merchant must securely seal all cooked meals (e.g. using staples, security tape, or branded stickers) before handing meals to its In-House Drivers.
+6.2 Strict 48-Hour Dispute Window: Any customer order refund claims, missing item reports, or payout calculation adjustments must be submitted in writing within 48 hours of order time.
+
+------------------------------------------------------------------------
+7. CONSUMER PROTECTION ACT (CPA) & ELECTRONIC SIGNATURE (ECTA)
+------------------------------------------------------------------------
+7.1 Plain Language Compliance (CPA Section 49): The Merchant confirms that it has read and understood all liability disclaimers, waivers, and indemnity obligations, which have been presented in clear, bold, plain language.
+7.2 ECTA Click-Wrap Binding: Digital check-box acceptance and IP/timestamp metadata logging constitute a valid, legally enforceable signature under Section 13 of the Electronic Communications and Transactions Act 25 of 2002.
+
+========================================================================
+DIGITAL LOGGING AND AUDIT TRAIL DATA
+========================================================================
+[X] I hereby accept and agree to all terms and conditions outlined in this Informal Merchant & In-House Logistics Marketplace Agreement.
+
+* Merchant Business Name: ${businessName}
+* Authorized Representative Full Name: ${repName}
+* Authorized Representative Title: ${repTitle}
+* IP Address of Signee: ${ipAddress}
+* Timestamp of Acceptance: ${timestampStr} (UTC)
+* Logged-in User Account ID: ${user.uid}
+* Logged-in User Email: ${user.email}
+* Document Authentication Hash: ${uniqueHash}
+========================================================================
+`;
+
+    const fullContractText = isInformalSpot ? informalContractText : standardContractText;
+
     try {
-      // 1. Resolve or auto-create Admin's Backup Folder for this merchant if configured
-      let backupFolderId = adminBackupFolderId;
-      if (!backupFolderId && googleToken) {
-        try {
-          const settingsSnap = await getDoc(doc(db, 'settings', 'business'));
-          if (settingsSnap.exists()) {
-            const settingsData = settingsSnap.data();
-            const adminDriveFolderId = settingsData.adminDriveFolderId;
-            if (adminDriveFolderId) {
-              const fRes = await fetch('https://www.googleapis.com/drive/v3/files?fields=id,webViewLink', {
-                method: 'POST',
-                headers: {
-                  'Authorization': `Bearer ${googleToken}`,
-                  'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({
-                  name: `Crave Merchant Backup - ${businessName}`,
-                  mimeType: 'application/vnd.google-apps.folder',
-                  parents: [adminDriveFolderId]
-                })
-              });
-              if (fRes.ok) {
-                const fData = await fRes.json();
-                backupFolderId = fData.id;
-                setAdminBackupFolderId(fData.id);
-
-                // Set reader permission so Admin can access it
-                await fetch(`https://www.googleapis.com/drive/v3/files/${fData.id}/permissions`, {
-                  method: 'POST',
-                  headers: {
-                    'Authorization': `Bearer ${googleToken}`,
-                    'Content-Type': 'application/json'
-                  },
-                  body: JSON.stringify({
-                    role: 'reader',
-                    type: 'anyone'
-                  })
-                });
-                
-                // Back-update the partner application so the admin dashboard references the backup folder too
-                try {
-                  const q = query(
-                    collection(db, 'partner_applications'),
-                    where('email', '==', user.email),
-                    where('type', '==', 'merchant')
-                  );
-                  const appSnap = await getDocs(q);
-                  if (!appSnap.empty) {
-                    await updateDoc(doc(db, 'partner_applications', appSnap.docs[0].id), {
-                      adminBackupFolderId: fData.id,
-                      adminBackupFolderUrl: fData.webViewLink
-                    });
-                  }
-                } catch (dbErr) {
-                  console.warn('Failed back-updating application with admin folder ID:', dbErr);
-                  handleFirestoreError(dbErr, OperationType.UPDATE, 'partner_applications');
-                }
-              }
-            }
-          }
-        } catch (settingsErr) {
-          console.warn('Failed resolving/auto-creating Admin backup folder:', settingsErr);
-          handleFirestoreError(settingsErr, OperationType.GET, 'settings/business');
-        }
-      }
-
-      // 2. Create a File object from our contract string
-      const blob = new Blob([fullContractText], { type: 'text/plain;charset=utf-8' });
       const sanitizedName = businessName.replace(/[^a-z0-9]/gi, '_').toLowerCase();
-      const fileName = `Master_Merchant_Agreement_${sanitizedName}.txt`;
-      const contractFile = new File([blob], fileName, { type: 'text/plain' });
+      const fileName = isInformalSpot
+        ? `Informal_Merchant_Agreement_${sanitizedName}.txt`
+        : `Master_Merchant_Agreement_${sanitizedName}.txt`;
+      const acceptedAtIso = new Date().toISOString();
 
-      // 3. Upload file to Merchant's selected Google Drive folder
-      const uploadRes = await uploadContractToGoogleDrive(contractFile, selectedFolderId || 'root', googleToken);
-
-      // 4. Duplicate upload of contract to Admin's Google Drive backup folder
-      let backupFileUrl = '';
-      if (backupFolderId) {
-        try {
-          const backupRes = await uploadContractToGoogleDrive(contractFile, backupFolderId, googleToken);
-          backupFileUrl = backupRes.webViewLink;
-        } catch (backupUploadErr) {
-          console.warn('Failed duplicate contract upload to Admin Backup folder:', backupUploadErr);
-        }
-      }
-
-      // 5. Update restaurant document in Firestore
+      // Update restaurant document in Firestore immediately; owner Drive archival happens later via 236lack@gmail.com
       const updateData = {
         name: businessName,
         contractAccepted: true,
-        contractAcceptedAt: new Date().toISOString(),
+        contractAcceptedAt: acceptedAtIso,
         contractRepresentativeName: repName,
         contractRepresentativeTitle: repTitle,
         contractIpAddress: ipAddress,
-        contractDriveFileId: uploadRes.id,
-        contractDriveFileUrl: uploadRes.webViewLink,
-        contractDriveBackupUrl: backupFileUrl || null,
-        // Default commission to competitive 13% (with batching discounts down to 10%)
-        commissionPercentage: 13 
+        contractText: fullContractText,
+        contractFileName: fileName,
+        contractArchiveStatus: 'pending_owner_drive_archive',
+        contractOwnerArchiveTargetEmail: OWNER_ARCHIVE_EMAIL,
+        // Default commission: Informal Spot (8%-12%, default 8%; owner can set 5%-12% with in-house drivers), Standard (13%)
+        commissionPercentage: isInformalSpot
+          ? (restaurant.commissionPercentage ?? 8)
+          : (restaurant.commissionPercentage ?? 13)
       };
 
       await updateDoc(doc(db, 'restaurants', restaurant.id), updateData);
 
-      // 6. Trigger onSigned callback
+      // If the owner (236lack@gmail.com) happens to be signed in with an active in-memory Drive token, archive silently in background
+      const ownerToken = isOwnerArchiveAccount(user?.email) ? getInMemoryOwnerDriveToken() : null;
+      if (ownerToken) {
+        (async () => {
+          try {
+            let masterFolderId = DEFAULT_ADMIN_DRIVE_FOLDER_ID;
+            try {
+              const settingsSnap = await getDoc(doc(db, 'settings', 'business'));
+              if (settingsSnap.exists() && settingsSnap.data()?.adminDriveFolderId) {
+                masterFolderId = settingsSnap.data().adminDriveFolderId;
+              }
+            } catch {
+              // fallback to DEFAULT_ADMIN_DRIVE_FOLDER_ID
+            }
+            await archiveRestaurantContractToOwnerDrive(
+              { ...restaurant, ...updateData },
+              ownerToken,
+              masterFolderId
+            );
+          } catch (bgErr) {
+            console.warn('Background owner Drive archival note:', bgErr);
+          }
+        })();
+      }
+
+      // Trigger onSigned callback immediately without requiring Drive auth from the merchant
       onSigned({
         ...restaurant,
         ...updateData
@@ -551,7 +340,7 @@ DIGITAL LOGGING AND AUDIT TRAIL DATA
     } catch (err: any) {
       console.error('Agreement Signing Failure:', err);
       handleFirestoreError(err, OperationType.UPDATE, `restaurants/${restaurant.id}`);
-      setSignError(err?.message || 'Failed to securely complete and upload your signed agreement. Please check your internet connection or try connecting your Google Drive again.');
+      setSignError(err?.message || 'Failed to save your signed agreement. Please check your internet connection and try again.');
     } finally {
       setIsSigning(false);
     }
@@ -581,11 +370,13 @@ DIGITAL LOGGING AND AUDIT TRAIL DATA
             </div>
 
             <h2 className="text-2xl font-black text-white leading-tight mb-4">
-              Master Merchant Agreement
+              {isInformalSpot ? 'Informal Merchant Agreement' : 'Master Merchant Agreement'}
             </h2>
             
             <p className="text-stone-400 text-xs leading-relaxed mb-6">
-              Welcome to the Crave Platform. Before you can access your restaurant dashboard and start accepting customer orders, you must review, digitally sign, and archive our Master Merchant Marketplace Enrolment Agreement.
+              {isInformalSpot 
+                ? 'Welcome to Crave. Before accessing your Kota Spot portal, review and digitally sign our Informal Merchant & In-House Logistics Agreement covering food safety disclaimers, tax indemnities, and in-house driver risk assumption.' 
+                : 'Welcome to the Crave Platform. Before you can access your restaurant dashboard and start accepting customer orders, you must review and digitally sign our Master Merchant Marketplace Enrolment Agreement.'}
             </p>
 
             {/* Competitive Perks Highlight */}
@@ -593,24 +384,42 @@ DIGITAL LOGGING AND AUDIT TRAIL DATA
               <div className="bg-[#111622]/60 p-3.5 rounded-xl border border-stone-800/80 flex items-start gap-3">
                 <Check className="text-[#0a9396] shrink-0 mt-0.5" size={16} />
                 <div>
-                  <h4 className="text-xs font-bold text-white">Tiered 18% / 15% / 12% Commission & 5-Min Batch Window</h4>
-                  <p className="text-[10px] text-stone-400">Save up to 6% commission on larger basket sizes (down to 12% on R200+ orders) with R5 batch discounts during 5-minute checkout windows.</p>
+                  <h4 className="text-xs font-bold text-white">
+                    {isInformalSpot ? 'Discounted Informal Tier (8% - 12%)' : 'Fair Commission Tiers & 65/35 Gateway Split'}
+                  </h4>
+                  <p className="text-[10px] text-stone-400">
+                    {isInformalSpot 
+                      ? 'Informal Kota Spots enjoy a low 8%-12% commission rate and R2.00 customer service fee (R5.00 over 3km) with 65% platform / 35% merchant card gateway fee sharing.' 
+                      : 'Franchises (10%-16%), Independent Outlets (13%-18%), and Informal Spots (8%-12%). Payment gateway fees are split 65% platform and 35% merchant.'}
+                  </p>
                 </div>
               </div>
 
               <div className="bg-[#111622]/60 p-3.5 rounded-xl border border-stone-800/80 flex items-start gap-3">
                 <Check className="text-[#0a9396] shrink-0 mt-0.5" size={16} />
                 <div>
-                  <h4 className="text-xs font-bold text-white">No Driver Commissions</h4>
-                  <p className="text-[10px] text-stone-400">Drivers keep 100% of delivery fees and tips. Merchants pay nothing towards driver logistics.</p>
+                  <h4 className="text-xs font-bold text-white">
+                    {isInformalSpot ? 'In-House Driver Risk Waiver' : 'No Driver Commissions'}
+                  </h4>
+                  <p className="text-[10px] text-stone-400">
+                    {isInformalSpot 
+                      ? 'Merchant manages its own drivers/runners. Crave bears zero liability or vicarious responsibility for driver traffic accidents or actions.' 
+                      : 'Drivers keep 100% of delivery fees and 85% of customer tips (15% platform fee). Merchants pay nothing towards driver logistics.'}
+                  </p>
                 </div>
               </div>
 
               <div className="bg-[#111622]/60 p-3.5 rounded-xl border border-stone-800/80 flex items-start gap-3">
                 <Check className="text-[#0a9396] shrink-0 mt-0.5" size={16} />
                 <div>
-                  <h4 className="text-xs font-bold text-white">Strict 48-Hour Disputes</h4>
-                  <p className="text-[10px] text-stone-400">Quick, efficient 48-hour cooked-food resolution window protects both parties.</p>
+                  <h4 className="text-xs font-bold text-white">
+                    {isInformalSpot ? 'Self-Warranted Hygiene & CPA Indemnity' : 'Strict 48-Hour Disputes'}
+                  </h4>
+                  <p className="text-[10px] text-stone-400">
+                    {isInformalSpot 
+                      ? 'Merchant assumes 100% legal responsibility for food freshness, hygiene, tax declarations, and product liability under CPA Section 61.' 
+                      : 'Quick, efficient 48-hour cooked-food resolution window protects both parties.'}
+                  </p>
                 </div>
               </div>
             </div>
@@ -643,7 +452,7 @@ DIGITAL LOGGING AND AUDIT TRAIL DATA
           </div>
         </div>
 
-        {/* Right Side: Contract Text, Google Drive & Signing Form */}
+        {/* Right Side: Contract Text & Signing Form */}
         <div className="w-full md:w-[70%] flex flex-col justify-between overflow-y-auto max-h-[95vh] md:h-full bg-[#0a0f18]/25 scrollbar-thin scrollbar-thumb-stone-800 scrollbar-track-transparent">
           
           {/* Contract Section (No inner max-height limit so it flows naturally in the single right panel container) */}
@@ -682,102 +491,194 @@ DIGITAL LOGGING AND AUDIT TRAIL DATA
             <div className={`text-stone-400 font-mono space-y-4 whitespace-pre-wrap leading-relaxed select-text select-all ${
               contractFontSize === 'xlarge' ? 'text-sm md:text-base' : contractFontSize === 'large' ? 'text-[13px] md:text-sm' : 'text-[11px]'
             }`}>
-              <h1 className={`font-black text-white border-b border-stone-800 pb-2 mb-3 ${
-                contractFontSize === 'xlarge' ? 'text-lg' : contractFontSize === 'large' ? 'text-base' : 'text-sm'
-              }`}>
-                MASTER MERCHANT MARKETPLACE ENROLMENT AGREEMENT (FOOD DELIVERY SERVICES)
-              </h1>
-              
-              This Master Merchant Marketplace Enrolment Agreement (the &quot;Agreement&quot;) is entered into by and between:
-              <br/><br/>
-              1. <strong className="text-white">THE PLATFORM OPERATOR</strong>: Crave, operating via its digital web and mobile application infrastructure (hereinafter referred to as the &quot;Platform&quot;).
-              <br/>
-              2. <strong className="text-white">THE MERCHANT</strong>: {businessName || '[Insert Business Name]'}, executing this digital agreement via the onboarding interface (hereinafter referred to as the &quot;Merchant&quot;).
-              <br/><br/>
-              The Platform and the Merchant may collectively be referred to as the &quot;Parties&quot; and individually as a &quot;Party.&quot;
-              
-              <h3 className="text-xs font-bold text-white uppercase mt-4">1. NATURE OF THE SERVICES</h3>
-              1.1 The Platform operates a digital food marketplace website and mobile application infrastructure that acts strictly as a marketplace facilitator.
-              <br/>
-              1.2 The Platform connects Franchises and independent restaurants with end-user consumers (&quot;Customers&quot;) and independent delivery providers (&quot;Couriers&quot;).
-              <br/>
-              1.3 The Merchant acknowledges and agrees that the Platform does not prepare food or act as an agent for the Merchant. The Merchant is an independent vendor utilizing the Platform's software to market its cooked meals.
-              
-              <h3 className="text-xs font-bold text-white uppercase mt-4">2. MERCHANT ELIGIBILITY & FOOD SAFETY COMPLIANCE</h3>
-              2.1 The Merchant warrants that it is a legally registered business entity in good standing with local corporate registries.
-              <br/>
-              2.2 The Merchant must provide a valid Certificate of Acceptability (CoA) or local municipal health permit verifying that its kitchen premises meet national food hygiene standards.
-              <br/>
-              2.3 The Merchant is solely responsible for maintaining the accuracy of its menu, pricing, operational hours, ingredient transparency, and allergen disclosures on the Platform dashboard.
-              <br/>
-              2.4 The Merchant must maintain its own commercial liability insurance covering product liability, foodborne illness, and food contamination.
-              
-              <h3 className="text-xs font-bold text-white uppercase mt-4">3. LOW-MARGIN FINANCIAL TERMS AND PLATFORM COMMISSIONS</h3>
-              3.1 <strong className="text-white">Tiered Commission Structure:</strong> To support independent restaurant and franchise profitability, the Platform operates on a transparent 3-tier commission model based on order basket size: Basic Tier (<strong className="text-white">18%</strong> for orders under R140), Silver Tier (<strong className="text-[#0a9396]">15%</strong> for orders R140 - R199.99), and Gold Tier (<strong className="text-[#f58220]">12%</strong> for orders R200.00+). Qualifying customer orders batched within our 5-minute checkout window receive a R5.00 delivery discount.
-              <br/>
-              3.2 <strong className="text-white">Payment Processing:</strong> Transactions are collected by the Platform’s integrated secure payment gateway. The Platform will deduct its low-margin commission fee, card processing fees of <strong className="text-white">2.5%</strong>, and any applicable statutory taxes before remitting the remaining balance to the Merchant.
-              <br/>
-              3.3 <strong className="text-white">Payout Cycles:</strong> The Platform will credit the Merchant’s verified business bank account on a <strong className="text-white">Weekly on Fridays</strong> frequency. The Platform will explicitly reject any payouts requested to personal, non-business bank accounts.
-              
-              <h3 className="text-xs font-bold text-white uppercase mt-4">4. TRANSPARENT DRIVER LOGISTICS AND COMPENSATION</h3>
-              4.1 <strong className="text-white">Zero Driver Commissions:</strong> The Platform operates a pro-driver logistics network. The Platform does not charge a commission on Couriers. Couriers keep 100% of their delivery fees and 100% of customer tips.
-              <br/>
-              4.2 <strong className="text-white">Base Delivery Fee:</strong> To sustainably fund this high-incentive driver ecosystem, the Platform charges customers a higher, transparent &quot;Base Delivery Fee&quot; per order.
-              <br/>
-              4.3 <strong className="text-white">Merchant Exclusion from Delivery Costs:</strong> The Merchant is entirely exempt from paying courier logistics fees, courier commissions, or delivery subsidies. The Merchant's sole financial obligation to the platform is the base merchant commission outlined in Section 3.1.
-              
-              <h3 className="text-xs font-bold text-white uppercase mt-4">5. FOOD DISPUTE TIMELINES AND PERFORMANCE PENALTIES</h3>
-              5.1 <strong className="text-white">Strict 48-Hour Food Dispute Window:</strong> Because the Merchant is selling freshly cooked food items that degrade rapidly, any disputes regarding customer refunds, missing items, delivery slip-ups, or weekly payout calculations must be lodged in writing with the Platform within forty-eight (48) hours of the order time. Failure to lodge a dispute within 48 hours constitutes an absolute waiver of the Merchant's right to challenge the transaction.
-              <br/>
-              5.2 <strong className="text-white">Order Rejections and Cancellations:</strong> Once a food order is transmitted to the kitchen, the Merchant must accept or reject it immediately. If the Merchant accepts an order and subsequently cancels it (due to running out of ingredients, closing early, etc.), the Merchant shall be assessed a penalty fee of <strong className="text-white">R50</strong> to offset customer recovery vouchers.
-              <br/>
-              5.3 <strong className="text-white">Order Inaccuracy & Missing Items:</strong> If a Customer submits a valid claim for a missing meal component, wrong item, or incorrect order fulfillment, and the Platform issues a refund to the Customer, the Platform will back-charge the Merchant 100% of the value of the missing food item plus an administrative penalty fee of <strong className="text-white">R20</strong>.
-              
-              <h3 className="text-xs font-bold text-white uppercase mt-4">6. OPERATIONAL RESPONSIBILITIES & TAMPER-EVIDENT FOOD PACKAGING</h3>
-              6.1 The Merchant retains sole legal liability for food safety, thermal temperature management, freshness, hygiene, and strict compliance with local consumer protection and food safety laws.
-              <br/>
-              6.2 The Merchant must pack all cooked meals using secure, tamper-evident packaging (such as branded security stickers, heat seals, or heavy-duty staples) to safeguard the meal during transport.
-              <br/>
-              6.3 If a meal arrives at a customer with an intact seal, any food safety, contamination, or incorrect item complaints are the exclusive liability of the Merchant. If the seal is explicitly broken during transit, the Platform's logistics dispute process will apply.
-              
-              <h3 className="text-xs font-bold text-white uppercase mt-4">7. INDEMNIFICATION AND LIMITATION OF LIABILITY</h3>
-              7.1 <strong className="text-white">Indemnification:</strong> The Merchant agrees to indemnify, defend, and hold harmless the Platform, its website affiliates, parent entities, directors, and employees from any claims, losses, civil lawsuits, health department fines, or damages (including legal fees) arising from food poisoning, allergic reactions, unhygienic conditions, trademark infringements on uploaded menu assets, or any breach of local regulatory laws by the Merchant.
-              <br/>
-              7.2 <strong className="text-white">Limitation of Liability:</strong> To the maximum extent permitted by applicable law, the Platform’s maximum aggregate liability to the Merchant for any claims arising out of this Agreement, whether in contract or tort, shall not exceed the total commission fees actually paid by the Merchant to the Platform during the three (3) month period immediately preceding the event giving rise to liability.
-              <br/>
-              7.3 <strong className="text-white">Website/App Uptime:</strong> The Platform provides its website and merchant interface on an &quot;as-is&quot; and &quot;as-available&quot; basis. The Platform is not liable for revenue lost due to unexpected technical downtime, server maintenance, or internet service provider failures.
-              
-              <h3 className="text-xs font-bold text-white uppercase mt-4">8. DATA PRIVACY (PoPIA / GDPR COMPLIANCE)</h3>
-              8.1 The Merchant will receive limited Customer Personal Information (including names, telephone numbers, and delivery addresses) solely to facilitate order preparation or hand-off.
-              <br/>
-              8.2 The Merchant is strictly prohibited from harvesting, downloading, storing, or utilizing this Customer data for independent marketing purposes, nor may they contact the Customer outside the strict scope of fulfilling the specific order. Any violation will result in immediate termination of access to the Platform.
-              
-              <h3 className="text-xs font-bold text-white uppercase mt-4">9. TERMINATION</h3>
-              9.1 Either Party may terminate this Agreement for convenience at any time by giving <strong className="text-white">30 Days</strong> written notice.
-              <br/>
-              9.2 The Platform reserves the right to suspend or terminate the Merchant's digital store visibility immediately and without notice if the Merchant breaches food safety standards, accumulates excessive customer complaints, or fails to pay outstanding penalty balances.
-              
-              <h3 className="text-xs font-bold text-white uppercase mt-4">10. GOVERNING LAW AND DISPUTE RESOLUTION</h3>
-              10.1 This Agreement shall be governed by and construed in accordance with the laws of South Africa.
-              <br/>
-              10.2 Any disputes arising from this agreement shall first be attempted to be resolved via amicable mediation before escalating to formal arbitration.
-              
-              <h3 className="text-xs font-bold text-white uppercase mt-4">11. ELECTRONIC SIGNATURES AND CLICK-WRAP ACCEPTANCE</h3>
-              11.1 The Parties acknowledge and agree that this Agreement is entered into electronically.
-              <br/>
-              11.2 By checking the box labeled &quot;I agree to the Master Merchant Marketplace Enrolment Agreement&quot; and clicking the sign-off button via the digital portal, the Merchant:
-              <br/>
-              a) Explicitly consents to conduct business electronically with the Platform.
-              <br/>
-              b) Affirms that the individual signing is an authorized representative of the Merchant business with the lawful power to bind the business to legal contracts.
-              <br/>
-              c) Acknowledges that checking the box constitutes a valid, enforceable legal signature equivalent to a handwritten physical signature.
-              <br/>
-              11.3 The Platform's systems will automatically log and archive the digital signature metadata. This digital metadata log serves as conclusive evidence of the execution of this Agreement.
+              {isInformalSpot ? (
+                <>
+                  <h1 className={`font-black text-white border-b border-stone-800 pb-2 mb-3 ${
+                    contractFontSize === 'xlarge' ? 'text-lg' : contractFontSize === 'large' ? 'text-base' : 'text-sm'
+                  }`}>
+                    INFORMAL MERCHANT & IN-HOUSE LOGISTICS MARKETPLACE AGREEMENT
+                    <span className="block text-xs font-semibold text-[#ee9b00] mt-1">
+                      (FOOD PREPARATION, UNREGISTERED OUTLET INDEMNITY, HEALTH DISCLAIMER & IN-HOUSE DRIVER LIABILITY ASSUMPTION)
+                    </span>
+                  </h1>
+                  
+                  This Informal Merchant & In-House Logistics Marketplace Agreement (the &quot;Agreement&quot;) is entered into by and between:
+                  <br/><br/>
+                  1. <strong className="text-white">THE PLATFORM OPERATOR</strong>: Crave, operating via its digital web and mobile application infrastructure at https://thecrave.co.za (hereinafter referred to as the &quot;Platform&quot;).
+                  <br/>
+                  2. <strong className="text-white">THE INFORMAL MERCHANT / KOTA SPOT OPERATOR</strong>: {businessName || '[Insert Business Name]'}, executing this digital agreement via the onboarding interface (hereinafter referred to as the &quot;Merchant&quot;).
+                  <br/><br/>
+                  <strong className="text-amber-400">PREAMBLE & RECITALS:</strong>
+                  <br/>
+                  WHEREAS the Merchant operates an informal, non-traditional, or township-based food preparation establishment (&quot;Informal Outlet&quot;) such as a Kota Spot, Spaza Fast Food, Street Food Kitchen, or Informal Eatery;
+                  <br/>
+                  WHEREAS the Informal Outlet may operate as an unregistered sole proprietorship or informal partnership without formal CIPC company registration, SARS Tax Clearance certificates, or municipal health Certificates of Acceptability (R638 CoA);
+                  <br/>
+                  WHEREAS the Informal Outlet utilizes an in-house delivery model employing or contracting its own drivers, runners, or couriers (&quot;In-House Drivers&quot;) to deliver orders directly to customers;
+                  <br/>
+                  WHEREAS the Platform provides marketplace facilitation software to enable customers to browse menus and place orders with the Informal Outlet;
+                  <br/>
+                  NOW THEREFORE, the Parties agree as follows under South African law:
+                  
+                  <h3 className="text-xs font-bold text-white uppercase mt-4">1. NATURE OF MARKETPLACE FACILITATION SERVICES</h3>
+                  1.1 The Platform acts strictly as a digital marketplace software provider and technological intermediary connecting end-user consumers (&quot;Customers&quot;) with informal food vendors.
+                  <br/>
+                  1.2 The Merchant acknowledges and agrees that the Platform does NOT prepare, cook, inspect, handle, or package food, nor does the Platform employ, supervise, or dispatch delivery drivers for the Merchant.
+                  
+                  <h3 className="text-xs font-bold text-white uppercase mt-4">2. INFORMAL STATUS & STATUTORY TAX / REGISTRATION INDEMNITY</h3>
+                  2.1 <strong className="text-white">Independent Informal Vendor:</strong> The Merchant confirms it operates as an independent informal commercial operator.
+                  <br/>
+                  2.2 <strong className="text-white">Statutory Tax & Revenue Disclaimers:</strong> The Merchant assumes 100% sole legal responsibility for declaring all earnings to the South African Revenue Service (SARS) and complying with all relevant tax legislation under the Tax Administration Act 28 of 2011 and Income Tax Act 58 of 1962. The Platform assumes ZERO liability, statutory tax reporting obligations, or tax withholdings on behalf of the informal vendor.
+                  <br/>
+                  2.3 <strong className="text-white">Validity of Informal Contracting:</strong> The absence of formal CIPC registration or corporate documentation shall not invalidate or impair the legal enforceability of this Agreement under the Electronic Communications and Transactions Act 25 of 2002 (ECTA).
+                  
+                  <h3 className="text-xs font-bold text-white uppercase mt-4">3. UNREGISTERED PREMISES, FOOD HYGIENE & TOTAL HEALTH INDEMNITY</h3>
+                  3.1 <strong className="text-white">Self-Warranted Food Hygiene:</strong> The Merchant warrants that all food prepared, assembled, or sold from its kitchen premises is prepared using fresh, unexpired, and wholesome ingredients under safe and hygienic conditions.
+                  <br/>
+                  3.2 <strong className="text-white">Waiver of Health Certificates (R638 CoA Exemption):</strong> The Merchant explicitly acknowledges that the Platform does NOT inspect, test, audit, or certify the Merchant's kitchen premises, preparation standards, or health compliance, nor does the Platform verify or require a municipal Certificate of Acceptability (CoA under R638 Health Regulations) as a precondition to marketplace access.
+                  <br/>
+                  3.3 <strong className="text-white">Absolute Food Liability Assumption (CPA Section 61):</strong> Under Section 61 of the Consumer Protection Act 68 of 2008 (CPA), the Merchant is the sole supplier and producer of food items. The Merchant assumes 100% full, exclusive, and unyielding liability for any foodborne illness, food poisoning, food contamination, allergic reactions, foreign objects, bodily injury, or death arising from food cooked or sold by the Merchant.
+                  <br/>
+                  3.4 <strong className="text-white">Hold Harmless & Legal Defense:</strong> The Merchant agrees to defend, indemnify, and hold completely harmless the Platform, its directors, software developers, employees, and parent entities from any civil suits, consumer claims, health inspector fines, or legal expenses resulting from food sold by the Merchant.
+                  
+                  <h3 className="text-xs font-bold text-white uppercase mt-4">4. IN-HOUSE DRIVER LOGISTICS & COMPLETE DRIVER LIABILITY ASSUMPTION</h3>
+                  4.1 <strong className="text-white">Exclusive Merchant In-House Delivery Model:</strong> The Merchant explicitly acknowledges that it operates under an In-House Driver Model. All couriers, drivers, riders, or runners utilized to deliver orders are hired, employed, engaged, or dispatched EXCLUSIVELY by the Merchant.
+                  <br/>
+                  4.2 <strong className="text-white">Zero Platform Employment Relationship:</strong> The Platform is NOT the employer, joint employer, principal, contractor, or supervisor of any In-House Driver. No employment, labor, or agency relationship exists between the Platform and the Merchant’s drivers under the Basic Conditions of Employment Act 75 of 1997 or Labour Relations Act 66 of 1995.
+                  <br/>
+                  4.3 <strong className="text-white">Driver Licensing & Vehicle Roadworthiness:</strong> The Merchant accepts sole responsibility for verifying that all In-House Drivers possess valid South African driver's licenses, and that all vehicles, motorbikes, scooters, or bicycles used are fully roadworthy and lawfully operated under the National Road Traffic Act 93 of 1996.
+                  <br/>
+                  4.4 <strong className="text-white">Total Third-Party & Traffic Accident Indemnity:</strong> The Merchant accepts 100% sole civil, criminal, vicarious, and third-party liability for all actions, omissions, traffic violations, fines, motor vehicle accidents, pedestrian collisions, personal injuries, third-party property damage, loss, or theft caused by or involving its In-House Drivers.
+                  <br/>
+                  4.5 <strong className="text-white">COIDA & RAF Disclaimers:</strong> The Merchant indemnifies and holds harmless the Platform against any claims under the Compensation for Occupational Injuries and Diseases Act 130 of 1993 (COIDA), Road Accident Fund (RAF) disputes, or labor arbitrations involving In-House Drivers.
+                  
+                  <h3 className="text-xs font-bold text-white uppercase mt-4">5. LOW COMMISSION RATES AND FINANCIAL TERMS</h3>
+                  5.1 <strong className="text-white">Informal Outlet Commission Tier:</strong> Informal Kota Spots operate on a discounted <strong className="text-purple-400">8% - 12% commission tier</strong> with a reduced customer service fee of R2.00 (R5.00 for orders over 3km, compared to the standard R10.00 service fee).
+                  <br/>
+                  5.2 <strong className="text-white">Shared Gateway Fees:</strong> Paystack payment gateway card processing fees are split 65% Platform and 35% Merchant.
+                  <br/>
+                  5.3 <strong className="text-white">Weekly Payouts:</strong> Net payouts are remitted directly to the Merchant's nominated bank account on a Weekly on Fridays schedule.
+                  
+                  <h3 className="text-xs font-bold text-white uppercase mt-4">6. TAMPER-EVIDENT PACKAGING & 48-HOUR DISPUTE WINDOW</h3>
+                  6.1 <strong className="text-white">Tamper Packaging:</strong> The Merchant must securely seal all cooked meals (e.g. using staples, security tape, or branded stickers) before handing meals to its In-House Drivers.
+                  <br/>
+                  6.2 <strong className="text-white">Strict 48-Hour Dispute Window:</strong> Any customer order refund claims, missing item reports, or payout calculation adjustments must be submitted in writing within 48 hours of order time.
+                  
+                  <h3 className="text-xs font-bold text-white uppercase mt-4">7. CONSUMER PROTECTION ACT (CPA) & ELECTRONIC SIGNATURE (ECTA)</h3>
+                  7.1 <strong className="text-white">Plain Language Compliance (CPA Section 49):</strong> The Merchant confirms that it has read and understood all liability disclaimers, waivers, and indemnity obligations, which have been presented in clear, bold, plain language.
+                  <br/>
+                  7.2 <strong className="text-white">ECTA Click-Wrap Binding:</strong> Digital check-box acceptance and IP/timestamp metadata logging constitute a valid, legally enforceable signature under Section 13 of the Electronic Communications and Transactions Act 25 of 2002.
+                </>
+              ) : (
+                <>
+                  <h1 className={`font-black text-white border-b border-stone-800 pb-2 mb-3 ${
+                    contractFontSize === 'xlarge' ? 'text-lg' : contractFontSize === 'large' ? 'text-base' : 'text-sm'
+                  }`}>
+                    MASTER MERCHANT MARKETPLACE ENROLMENT AGREEMENT (FOOD DELIVERY SERVICES)
+                  </h1>
+                  
+                  This Master Merchant Marketplace Enrolment Agreement (the &quot;Agreement&quot;) is entered into by and between:
+                  <br/><br/>
+                  1. <strong className="text-white">THE PLATFORM OPERATOR</strong>: Crave, operating via its digital web and mobile application infrastructure (hereinafter referred to as the &quot;Platform&quot;).
+                  <br/>
+                  2. <strong className="text-white">THE MERCHANT</strong>: {businessName || '[Insert Business Name]'}, executing this digital agreement via the onboarding interface (hereinafter referred to as the &quot;Merchant&quot;).
+                  <br/><br/>
+                  The Platform and the Merchant may collectively be referred to as the &quot;Parties&quot; and individually as a &quot;Party.&quot;
+                  
+                  <h3 className="text-xs font-bold text-white uppercase mt-4">1. NATURE OF THE SERVICES</h3>
+                  1.1 The Platform operates a digital food marketplace website and mobile application infrastructure that acts strictly as a marketplace facilitator.
+                  <br/>
+                  1.2 The Platform connects Franchises and independent restaurants with end-user consumers (&quot;Customers&quot;) and independent delivery providers (&quot;Couriers&quot;).
+                  <br/>
+                  1.3 The Merchant acknowledges and agrees that the Platform does not prepare food or act as an agent for the Merchant. The Merchant is an independent vendor utilizing the Platform's software to market its cooked meals.
+                  
+                  <h3 className="text-xs font-bold text-white uppercase mt-4">2. MERCHANT ELIGIBILITY & FOOD SAFETY COMPLIANCE</h3>
+                  2.1 The Merchant warrants that it is a legally registered business entity in good standing with local corporate registries.
+                  <br/>
+                  2.2 The Merchant must provide a valid Certificate of Acceptability (CoA) or local municipal health permit verifying that its kitchen premises meet national food hygiene standards.
+                  <br/>
+                  2.3 The Merchant is solely responsible for maintaining the accuracy of its menu, pricing, operational hours, ingredient transparency, and allergen disclosures on the Platform dashboard.
+                  <br/>
+                  2.4 The Merchant must maintain its own commercial liability insurance covering product liability, foodborne illness, and food contamination.
+                  
+                  <h3 className="text-xs font-bold text-white uppercase mt-4">3. LOW-MARGIN FINANCIAL TERMS AND PLATFORM COMMISSIONS</h3>
+                  3.1 <strong className="text-white">Tiered Commission Structure & Operational Models:</strong> To support restaurant, franchise, and informal outlet profitability, the Platform operates on a transparent commission model:
+                  <br/>
+                  • <strong className="text-amber-400">Franchise Outlets:</strong> 10% - 16% corporate commission, R15 free delivery on R280+ baskets, R10.00 service fee.
+                  <br/>
+                  • <strong className="text-emerald-400">Standard Independent Outlets:</strong> Basic 13% (2 free banners/mo, R15 off R220+), Silver 16% (4 banners/mo), Gold 18% (10 banners/mo). R10.00 service fee.
+                  <br/>
+                  • <strong className="text-teal-400">Independent Outlets with In-House Drivers:</strong> 5% lowest tier (equivalent to 13% visibility & 2 banners), 7% silver tier (equivalent to 16% visibility & 4 banners), 9% gold tier (equivalent to 18% visibility & 10 banners). Custom delivery fee control and discounted R5.00 customer service fee.
+                  <br/>
+                  • <strong className="text-purple-400">Informal Kota Spots:</strong> 8% - 12% commission tier, operating with dedicated in-house couriers and a reduced R2.00 customer service fee (R5.00 over 3km).
+                  <br/>
+                  • <strong className="text-white">5-Minute Batch Window:</strong> Additional customer orders batched within our 5-minute checkout window receive a subtotal-tiered commission discount (Gold: 5% off under R250 / 9% off R250+; Silver: 3% off under R250 / 6% off R250+; Basic & Franchise: 2% off under R250 / 3% off R250+, down to 10% floor). Qualifying customers receive a R5.00 delivery discount.
+                  <br/>
+                  3.2 <strong className="text-white">Payment Processing:</strong> Transactions are collected by the Platform’s integrated secure payment gateway. The Platform will deduct its low-margin commission fee, payment card gateway fees <strong className="text-white">split 65% Platform and 35% Merchant</strong>, and any applicable statutory taxes before remitting the remaining balance to the Merchant.
+                  <br/>
+                  3.3 <strong className="text-white">Payout Cycles:</strong> The Platform will credit the Merchant’s verified business bank account on a <strong className="text-white">Weekly on Fridays</strong> frequency. The Platform will explicitly reject any payouts requested to personal, non-business bank accounts.
+                  
+                  <h3 className="text-xs font-bold text-white uppercase mt-4">4. TRANSPARENT DRIVER LOGISTICS AND COMPENSATION</h3>
+                  4.1 <strong className="text-white">Zero Driver Delivery Commissions:</strong> The Platform operates a pro-driver logistics network. The Platform does not charge a commission on Couriers&apos; delivery fees. Couriers keep 100% of their delivery fees and 85% of customer tips (subject to a 15% platform tip fee).
+                  <br/>
+                  4.2 <strong className="text-white">Base Delivery Fee:</strong> To sustainably fund this high-incentive driver ecosystem, the Platform charges customers a higher, transparent &quot;Base Delivery Fee&quot; per order.
+                  <br/>
+                  4.3 <strong className="text-white">Delivery Fulfillment Models:</strong> (a) Platform Couriers: The Merchant is entirely exempt from paying courier logistics fees, courier commissions, or delivery subsidies. (b) In-House Delivery Operations: Merchants operating with In-House Drivers (qualified Independent Outlets and Informal Kota Spots) retain 100% of custom delivery fees, manage their couriers directly, and assume full operational and statutory responsibility (including COIDA and RAF indemnification) for their delivery staff.
+                  
+                  <h3 className="text-xs font-bold text-white uppercase mt-4">5. FOOD DISPUTE TIMELINES AND PERFORMANCE PENALTIES</h3>
+                  5.1 <strong className="text-white">Strict 48-Hour Food Dispute Window:</strong> Because the Merchant is selling freshly cooked food items that degrade rapidly, any disputes regarding customer refunds, missing items, delivery slip-ups, or weekly payout calculations must be lodged in writing with the Platform within forty-eight (48) hours of the order time. Failure to lodge a dispute within 48 hours constitutes an absolute waiver of the Merchant's right to challenge the transaction.
+                  <br/>
+                  5.2 <strong className="text-white">Order Rejections and Cancellations:</strong> Once a food order is transmitted to the kitchen, the Merchant must accept or reject it immediately. If the Merchant accepts an order and subsequently cancels it (due to running out of ingredients, closing early, etc.), the Merchant shall be assessed a penalty fee of <strong className="text-white">R50</strong> to offset customer recovery vouchers.
+                  <br/>
+                  5.3 <strong className="text-white">Order Inaccuracy & Missing Items:</strong> If a Customer submits a valid claim for a missing meal component, wrong item, or incorrect order fulfillment, and the Platform issues a refund to the Customer, the Platform will back-charge the Merchant 100% of the value of the missing food item plus an administrative penalty fee of <strong className="text-white">R20</strong>.
+                  
+                  <h3 className="text-xs font-bold text-white uppercase mt-4">6. OPERATIONAL RESPONSIBILITIES & TAMPER-EVIDENT FOOD PACKAGING</h3>
+                  6.1 The Merchant retains sole legal liability for food safety, thermal temperature management, freshness, hygiene, and strict compliance with local consumer protection and food safety laws.
+                  <br/>
+                  6.2 The Merchant must pack all cooked meals using secure, tamper-evident packaging (such as branded security stickers, heat seals, or heavy-duty staples) to safeguard the meal during transport.
+                  <br/>
+                  6.3 If a meal arrives at a customer with an intact seal, any food safety, contamination, or incorrect item complaints are the exclusive liability of the Merchant. If the seal is explicitly broken during transit, the Platform's logistics dispute process will apply.
+                  
+                  <h3 className="text-xs font-bold text-white uppercase mt-4">7. INDEMNIFICATION AND LIMITATION OF LIABILITY</h3>
+                  7.1 <strong className="text-white">Indemnification:</strong> The Merchant agrees to indemnify, defend, and hold harmless the Platform, its website affiliates, parent entities, directors, and employees from any claims, losses, civil lawsuits, health department fines, or damages (including legal fees) arising from food poisoning, allergic reactions, unhygienic conditions, trademark infringements on uploaded menu assets, or any breach of local regulatory laws by the Merchant.
+                  <br/>
+                  7.2 <strong className="text-white">Limitation of Liability:</strong> To the maximum extent permitted by applicable law, the Platform’s maximum aggregate liability to the Merchant for any claims arising out of this Agreement, whether in contract or tort, shall not exceed the total commission fees actually paid by the Merchant to the Platform during the three (3) month period immediately preceding the event giving rise to liability.
+                  <br/>
+                  7.3 <strong className="text-white">Website/App Uptime:</strong> The Platform provides its website and merchant interface on an &quot;as-is&quot; and &quot;as-available&quot; basis. The Platform is not liable for revenue lost due to unexpected technical downtime, server maintenance, or internet service provider failures.
+                  
+                  <h3 className="text-xs font-bold text-white uppercase mt-4">8. DATA PRIVACY (PoPIA / GDPR COMPLIANCE)</h3>
+                  8.1 The Merchant will receive limited Customer Personal Information (including names, telephone numbers, and delivery addresses) solely to facilitate order preparation or hand-off.
+                  <br/>
+                  8.2 The Merchant is strictly prohibited from harvesting, downloading, storing, or utilizing this Customer data for independent marketing purposes, nor may they contact the Customer outside the strict scope of fulfilling the specific order. Any violation will result in immediate termination of access to the Platform.
+                  
+                  <h3 className="text-xs font-bold text-white uppercase mt-4">9. TERMINATION</h3>
+                  9.1 Either Party may terminate this Agreement for convenience at any time by giving <strong className="text-white">30 Days</strong> written notice.
+                  <br/>
+                  9.2 The Platform reserves the right to suspend or terminate the Merchant's digital store visibility immediately and without notice if the Merchant breaches food safety standards, accumulates excessive customer complaints, or fails to pay outstanding penalty balances.
+                  
+                  <h3 className="text-xs font-bold text-white uppercase mt-4">10. GOVERNING LAW AND DISPUTE RESOLUTION</h3>
+                  10.1 This Agreement shall be governed by and construed in accordance with the laws of South Africa.
+                  <br/>
+                  10.2 Any disputes arising from this agreement shall first be attempted to be resolved via amicable mediation before escalating to formal arbitration.
+                  
+                  <h3 className="text-xs font-bold text-white uppercase mt-4">11. ELECTRONIC SIGNATURES AND CLICK-WRAP ACCEPTANCE</h3>
+                  11.1 The Parties acknowledge and agree that this Agreement is entered into electronically.
+                  <br/>
+                  11.2 By checking the box labeled &quot;I agree to the Master Merchant Marketplace Enrolment Agreement&quot; and clicking the sign-off button via the digital portal, the Merchant:
+                  <br/>
+                  a) Explicitly consents to conduct business electronically with the Platform.
+                  <br/>
+                  b) Affirms that the individual signing is an authorized representative of the Merchant business with the lawful power to bind the business to legal contracts.
+                  <br/>
+                  c) Acknowledges that checking the box constitutes a valid, enforceable legal signature equivalent to a handwritten physical signature.
+                  <br/>
+                  11.3 The Platform's systems will automatically log and archive the digital signature metadata. This digital metadata log serves as conclusive evidence of the execution of this Agreement.
+                </>
+              )}
             </div>
           </div>
 
-          {/* Form & Google Drive Integration Actions */}
+          {/* Form & Signing Actions */}
           <div className="p-6 md:p-8 space-y-6">
             
             {signError && (
@@ -823,194 +724,6 @@ DIGITAL LOGGING AND AUDIT TRAIL DATA
               </div>
             </div>
 
-            {/* Step 1: Connect Google Drive (MANDATORY ARCHIVE) */}
-            <div className="bg-[#141b2c] rounded-2xl p-4 border border-stone-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-              <div className="space-y-1">
-                <div className="flex items-center gap-2">
-                  <span className="w-5 h-5 bg-[#ee9b00]/20 border border-[#ee9b00]/40 rounded-full flex items-center justify-center text-[#ee9b00] text-[10px] font-bold">1</span>
-                  <h4 className="text-xs font-bold text-white">Secure Google Drive Archival</h4>
-                </div>
-                <p className="text-[10px] text-stone-400">
-                  {googleToken 
-                    ? `Archival linked successfully to: ${googleUserEmail}` 
-                    : 'Connect your Google Drive so we can automatically save a signed copy in your merchant folder.'}
-                </p>
-              </div>
-
-              {googleToken ? (
-                <div className="flex items-center gap-2 text-xs font-bold text-emerald-400">
-                  <CheckCircle size={16} />
-                  Connected
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={handleConnectGoogleDrive}
-                  disabled={authProgress}
-                  className="bg-gradient-to-r from-teal-600 to-teal-500 hover:opacity-95 text-white font-bold text-xs px-5 py-2.5 rounded-xl transition-all shadow-md flex items-center justify-center gap-2"
-                >
-                  {authProgress ? (
-                    <>
-                      <Loader2 size={14} className="animate-spin" />
-                      Connecting...
-                    </>
-                  ) : (
-                    <>
-                      <img src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/auth/google.svg" className="w-4 h-4 bg-white p-0.5 rounded-full" alt="Google" referrerPolicy="no-referrer" />
-                      Connect Google Drive
-                    </>
-                  )}
-                </button>
-              )}
-            </div>
-
-            {/* Step 2: Choose target folder (MANDATORY) */}
-            {googleToken && (
-              <div className="bg-[#141b2c] rounded-2xl p-4 border border-stone-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2">
-                    <span className="w-5 h-5 bg-[#ee9b00]/20 border border-[#ee9b00]/40 rounded-full flex items-center justify-center text-[#ee9b00] text-[10px] font-bold">2</span>
-                    <h4 className="text-xs font-bold text-white">Target Archival Folder</h4>
-                  </div>
-                  <p className="text-[10px] text-stone-400">
-                    {selectedFolderId 
-                      ? `Saving directly into: ${selectedFolderName || 'Selected Folder'}` 
-                      : 'Please choose or create a Google Drive folder manually.'}
-                  </p>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsFolderPickerOpen(true);
-                      loadDriveFolders(googleToken);
-                    }}
-                    className="bg-stone-800 hover:bg-stone-700 text-white font-bold text-xs px-4 py-2 rounded-xl transition-all border border-stone-700 flex items-center gap-1.5"
-                  >
-                    <Folder size={14} />
-                    Choose Folder Manually
-                  </button>
-
-                  {!selectedFolderId && (
-                    <button
-                      type="button"
-                      onClick={handleCreateNewFolder}
-                      disabled={creatingFolder}
-                      className="bg-stone-900 hover:bg-stone-800 text-stone-300 font-bold text-xs px-4 py-2 rounded-xl transition-all border border-stone-800 flex items-center gap-1.5"
-                    >
-                      {creatingFolder ? (
-                        <>
-                          <Loader2 size={14} className="animate-spin" />
-                          Creating...
-                        </>
-                      ) : (
-                        'Auto-Create Folder'
-                      )}
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* Folder Picker Modal (Sleek UI) */}
-            <AnimatePresence>
-              {isFolderPickerOpen && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
-                  <motion.div 
-                    initial={{ opacity: 0, scale: 0.95 }}
-                    animate={{ opacity: 1, scale: 1 }}
-                    exit={{ opacity: 0, scale: 0.95 }}
-                    className="bg-[#111622] rounded-3xl border border-stone-800 p-6 max-w-lg w-full flex flex-col max-h-[80vh] shadow-2xl relative"
-                  >
-                    <h3 className="text-lg font-bold text-white mb-2 flex items-center gap-2">
-                      <Folder size={20} className="text-[#ee9b00]" />
-                      Select Google Drive Destination
-                    </h3>
-                    <p className="text-[11px] text-stone-400 mb-4 leading-relaxed">
-                      Select where to archive your Master Merchant Agreement file from the directory below, or search for a specific folder.
-                    </p>
-
-                    {/* Search folders */}
-                    <form onSubmit={handleFolderSearch} className="flex gap-2 mb-4">
-                      <div className="relative flex-1">
-                        <Search className="absolute left-3 top-2.5 text-stone-500" size={14} />
-                        <input 
-                          type="text" 
-                          value={driveSearchQuery}
-                          onChange={(e) => setDriveSearchQuery(e.target.value)}
-                          className="w-full bg-[#0a0f18] border border-stone-800 rounded-xl pl-9 pr-4 py-2 text-xs text-white focus:outline-none focus:border-[#0a9396]"
-                          placeholder="Search folders..."
-                        />
-                      </div>
-                      <button 
-                        type="submit"
-                        className="px-4 py-2 bg-stone-800 text-white rounded-xl text-xs font-bold hover:bg-stone-700 transition-all"
-                      >
-                        Search
-                      </button>
-                    </form>
-
-                    {/* List area */}
-                    <div className="flex-1 overflow-y-auto space-y-2 max-h-[300px] pr-1">
-                      {driveLoading ? (
-                        <div className="py-12 flex flex-col items-center justify-center text-stone-500 text-xs">
-                          <Loader2 className="animate-spin text-teal-400 mb-2" size={24} />
-                          Retrieving directories...
-                        </div>
-                      ) : driveFolders.length === 0 ? (
-                        <div className="py-12 text-center text-stone-500 text-xs border border-dashed border-stone-800 rounded-2xl">
-                          No folders found. Click "Create Agreement Folder" to start a new directory.
-                        </div>
-                      ) : (
-                        driveFolders.map((f) => (
-                          <button
-                            key={f.id}
-                            type="button"
-                            onClick={() => {
-                              setSelectedFolderId(f.id);
-                              setSelectedFolderName(f.name);
-                              setIsFolderPickerOpen(false);
-                            }}
-                            className={`w-full p-3 rounded-xl border flex items-center justify-between text-left transition-all ${
-                              selectedFolderId === f.id 
-                                ? 'bg-[#005f73]/20 border-[#0a9396] text-white' 
-                                : 'bg-[#0a0f18] border-stone-800 hover:border-stone-700 text-stone-300'
-                            }`}
-                          >
-                            <div className="flex items-center gap-2.5">
-                              <Folder size={16} className={selectedFolderId === f.id ? 'text-[#0a9396]' : 'text-stone-500'} />
-                              <span className="text-xs font-bold truncate max-w-[280px]">{f.name}</span>
-                            </div>
-                            <ChevronRight size={14} className="text-stone-600" />
-                          </button>
-                        ))
-                      )}
-                    </div>
-
-                    {/* Footer buttons */}
-                    <div className="mt-6 pt-4 border-t border-stone-800 flex items-center justify-between gap-3">
-                      <button
-                        type="button"
-                        onClick={handleCreateNewFolder}
-                        disabled={creatingFolder}
-                        className="px-4 py-2 bg-[#005f73]/20 hover:bg-[#005f73]/30 border border-[#005f73]/50 text-white font-bold text-xs rounded-xl transition-all"
-                      >
-                        {creatingFolder ? 'Creating...' : '+ Create Agreement Folder'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setIsFolderPickerOpen(false)}
-                        className="px-4 py-2 bg-stone-900 border border-stone-800 text-stone-400 font-bold text-xs rounded-xl transition-all hover:bg-stone-800"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  </motion.div>
-                </div>
-              )}
-            </AnimatePresence>
-
             {/* Click-wrap agreement checkbox */}
             <div className="pt-2">
               <label className="flex items-start gap-3 select-none cursor-pointer">
@@ -1021,7 +734,7 @@ DIGITAL LOGGING AND AUDIT TRAIL DATA
                   className="w-4 h-4 rounded border-stone-800 bg-[#0a0f18] text-[#0a9396] focus:ring-0 focus:ring-offset-0 mt-0.5 accent-[#0a9396]"
                 />
                 <span className="text-[11px] leading-relaxed text-stone-400 font-medium">
-                  I hereby accept and agree to all terms and conditions outlined in this <strong className="text-white">Master Merchant Marketplace Enrolment Agreement</strong>, and warrant that I am authorized to bind the merchant business entity.
+                  I hereby accept and agree to all terms and conditions outlined in this <strong className="text-white">{isInformalSpot ? 'Informal Merchant & In-House Logistics Marketplace Agreement' : 'Master Merchant Marketplace Enrolment Agreement'}</strong>, including all health disclaimers, tax indemnities, and in-house driver risk waivers, and warrant that I am authorized to bind the merchant.
                 </span>
               </label>
             </div>
@@ -1052,13 +765,13 @@ DIGITAL LOGGING AND AUDIT TRAIL DATA
               <button
                 type="button"
                 onClick={handleAcceptAndSign}
-                disabled={isSigning || !termsChecked || !googleToken || !selectedFolderId}
+                disabled={isSigning || !termsChecked}
                 className="bg-[#005f73] hover:bg-[#0a9396] disabled:bg-stone-800 disabled:border-stone-800 disabled:text-stone-600 font-black text-xs uppercase tracking-wider px-8 py-3.5 rounded-xl transition-all shadow-md flex items-center justify-center gap-2 text-white border border-[#005f73]"
               >
                 {isSigning ? (
                   <>
                     <Loader2 size={16} className="animate-spin" />
-                    Signing & Archiving...
+                    Digitally Signing...
                   </>
                 ) : (
                   <>

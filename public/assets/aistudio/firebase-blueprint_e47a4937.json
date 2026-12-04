@@ -1,0 +1,321 @@
+{
+  "entities": {
+    "User": {
+      "title": "User Profile",
+      "description": "Stores user information including delivery location and role.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "firstName": { "type": "string" },
+        "lastName": { "type": "string" },
+        "phone": { "type": "string" },
+        "email": { "type": "string" },
+        "location": {
+          "type": "object",
+          "properties": {
+            "lat": { "type": "number" },
+            "lng": { "type": "number" },
+            "address": { "type": "string" },
+            "postalCode": { "type": "string" }
+          }
+        },
+        "role": { "type": "string", "enum": ["customer", "admin", "admin_junior", "admin_senior", "driver", "owner"] },
+        "accessCodeVerified": { "type": "boolean" },
+        "driverAgreementAccepted": { "type": "boolean" },
+        "lastOrderDate": { "type": "string", "format": "date-time" },
+        "isUnpaid": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "firstName", "lastName", "phone", "email", "role"]
+    },
+    "Order": {
+      "title": "Food Order",
+      "description": "Stores details of a food delivery order.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "customerId": { "type": "string" },
+        "customerName": { "type": "string" },
+        "customerEmail": { "type": "string" },
+        "customerPhone": { "type": "string" },
+        "restaurantId": { "type": "string" },
+        "restaurantName": { "type": "string" },
+        "items": { 
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "productId": { "type": "string" },
+              "name": { "type": "string" },
+              "quantity": { "type": "number" },
+              "price": { "type": "number" }
+            }
+          }
+        },
+        "totalAmount": { "type": "number" },
+        "deliveryFee": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["online"] },
+        "paymentStatus": { "type": "string", "enum": ["pending", "completed"] },
+        "status": { "type": "string", "enum": ["pending", "paid", "delivered", "cancelled"] },
+        "location": {
+          "type": "object",
+          "properties": {
+            "lat": { "type": "number" },
+            "lng": { "type": "number" },
+            "address": { "type": "string" },
+            "postalCode": { "type": "string" }
+          }
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "specialInstructions": { "type": "string" },
+        "allergiesAndSpecialRequests": { "type": "string" },
+        "deliveredAt": { "type": "string", "format": "date-time" },
+        "paystackReference": { "type": "string" },
+        "driverId": { "type": "string" },
+        "assignmentCandidateId": { "type": "string" },
+        "assignmentStatus": { "type": "string" },
+        "assignmentOfferTime": { "type": "string" },
+        "candidateDriversQueue": { "type": "array", "items": { "type": "string" } },
+        "candidateDriversIndex": { "type": "number" },
+        "batchId": { "type": "string" },
+        "batchStatus": { "type": "string" },
+        "appliedCommissionPercentage": { "type": "number" },
+        "isPotentialBatchOrder": { "type": "boolean" },
+        "potentialCommissionPercentage": { "type": "number" },
+        "batchAddedOrder": { "type": "boolean" },
+        "isFirstInBatch": { "type": "boolean" }
+      },
+      "required": ["customerId", "items", "totalAmount", "paymentMethod", "status", "location", "createdAt", "restaurantId"]
+    },
+    "Product": {
+      "title": "Food Product",
+      "description": "Stores meal names, categories and pricing.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "price": { "type": "number" },
+        "category": { "type": "string" },
+        "description": { "type": "string" },
+        "imageUrl": { "type": "string" },
+        "restaurantId": { "type": "string" },
+        "order": { "type": "number" },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "price", "restaurantId"]
+    },
+    "Restaurant": {
+      "title": "Restaurant",
+      "description": "Stores information about a restaurant.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "imageUrl": { "type": "string" },
+        "category": { "type": "string" },
+        "address": { "type": "string" },
+        "rating": { "type": "number" },
+        "deliveryTime": { "type": "string" },
+        "isOpen": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "commissionPercentage": { "type": "number", "description": "Default and minimum is 13%, maximum is 20%." },
+        "pendingTakebackAmount": { "type": "number", "description": "Amount of 3% drops that need to be recovered / credited back from future orders." }
+      },
+      "required": ["name"]
+    },
+    "AuthorizedUser": {
+      "title": "Authorized Team Member",
+      "description": "Pre-registered users with specific roles and access codes.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string" },
+        "role": { "type": "string", "enum": ["admin", "admin_junior", "admin_senior", "driver", "restaurant"] },
+        "accessCode": { "type": "string" },
+        "restaurantId": { "type": "string" }
+      },
+      "required": ["email", "role", "accessCode"]
+    },
+    "BusinessSettings": {
+      "title": "Business Settings",
+      "description": "Global settings for the business including bank details and contact info.",
+      "type": "object",
+      "properties": {
+        "bankDetails": {
+          "type": "object",
+          "properties": {
+            "accountHolder": { "type": "string" },
+            "bankName": { "type": "string" },
+            "accountNumber": { "type": "string" },
+            "branchCode": { "type": "string" },
+            "paystackPublicKey": { "type": "string" }
+          }
+        },
+        "whatsappNumber": { "type": "string" },
+        "deliveryFee": { "type": "number" },
+        "monthlyResets": { "type": "object" },
+        "yearlyResets": { "type": "object" },
+        "cuisines": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string" },
+              "name": { "type": "string" },
+              "emoji": { "type": "string" },
+              "keywords": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "SupportTicket": {
+      "title": "Support Ticket",
+      "description": "Customer enquiry or refund request.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "customerId": { "type": "string" },
+        "customerName": { "type": "string" },
+        "customerEmail": { "type": "string" },
+        "customerPhone": { "type": "string" },
+        "type": { "type": "string", "enum": ["enquiry", "refund"] },
+        "subject": { "type": "string" },
+        "message": { "type": "string" },
+        "status": { "type": "string", "enum": ["open", "in-progress", "resolved", "rejected"] },
+        "orderId": { "type": "string" },
+        "bankDetails": {
+          "type": "object",
+          "properties": {
+            "accountHolder": { "type": "string" },
+            "bankName": { "type": "string" },
+            "accountNumber": { "type": "string" },
+            "branchCode": { "type": "string" }
+          }
+        },
+        "adminNotes": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["customerId", "customerName", "type", "subject", "message", "status", "createdAt"]
+    },
+    "CancellationAlert": {
+      "title": "Cancellation Alert",
+      "description": "Alert for administrators when a restaurant cancels an order.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "orderId": { "type": "string" },
+        "restaurantId": { "type": "string" },
+        "restaurantName": { "type": "string" },
+        "customerName": { "type": "string" },
+        "totalAmount": { "type": "number" },
+        "paystackReference": { "type": "string" },
+        "reason": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "resolved"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderId", "restaurantId", "status", "createdAt"]
+    },
+    "DriverAgreement": {
+      "title": "Driver Agreement",
+      "description": "Electronic sign-off for the Independent Contractor & Data Protection Agreement.",
+      "type": "object",
+      "properties": {
+        "driverId": { "type": "string" },
+        "fullName": { "type": "string" },
+        "saIdNumber": { "type": "string" },
+        "phone": { "type": "string" },
+        "acceptedAt": { "type": "string", "format": "date-time" },
+        "agreementText": { "type": "string" }
+      },
+      "required": ["driverId", "fullName", "saIdNumber", "phone", "acceptedAt"]
+    },
+    "AdImage": {
+      "title": "Ad Image",
+      "description": "Promotional or ad image uploaded by a restaurant for slideshow display.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "restaurantId": { "type": "string" },
+        "restaurantName": { "type": "string" },
+        "imageUrl": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["restaurantId", "restaurantName", "imageUrl", "status", "createdAt"]
+    },
+    "PartnerApplication": {
+      "title": "Partner Application",
+      "description": "Applicant submissions for Driver Program or Merchant Partner.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "type": { "type": "string", "enum": ["driver", "merchant"] },
+        "name": { "type": "string" },
+        "email": { "type": "string" },
+        "phone": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "driveFolderUrl": { "type": "string" },
+        "driveFolderId": { "type": "string" },
+        "huruLink": { "type": "string" },
+        "documents": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      },
+      "required": ["type", "name", "email", "phone", "status", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "User",
+      "description": "User profiles and settings."
+    },
+    "/driver_agreements/{driverId}": {
+      "schema": "DriverAgreement",
+      "description": "Signed driver independent contractor agreements."
+    },
+    "/orders/{orderId}": {
+      "schema": "Order",
+      "description": "Food delivery orders."
+    },
+    "/products/{productId}": {
+      "schema": "Product",
+      "description": "Available food products and pricing."
+    },
+    "/restaurants/{restaurantId}": {
+      "schema": "Restaurant",
+      "description": "Available restaurants."
+    },
+    "/authorized_users/{email}": {
+      "schema": "AuthorizedUser",
+      "description": "Authorized team members and their access codes."
+    },
+    "/settings/business": {
+      "schema": "BusinessSettings",
+      "description": "Global business configuration."
+    },
+    "/support_tickets/{ticketId}": {
+      "schema": "SupportTicket",
+      "description": "Customer enquiries and refund requests."
+    },
+    "/cancellation_alerts/{alertId}": {
+      "schema": "CancellationAlert",
+      "description": "Administrator alerts for cancelled orders requiring refunds."
+    },
+    "/ad_images/{adImageId}": {
+      "schema": "AdImage",
+      "description": "Promotional or ad images uploaded by restaurants pending or approved by admins."
+    },
+    "/partner_applications/{applicationId}": {
+      "schema": "PartnerApplication",
+      "description": "Submissions for drivers and merchant partners."
+    }
+  }
+}

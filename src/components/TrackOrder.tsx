@@ -1,8 +1,9 @@
-import React, { useState, useEffect } from 'react';
-import { useAuth } from '../firebase';
+import React, { useState, useEffect, useRef } from 'react';
+import { useAuth, handleFirestoreError, OperationType } from '../firebase';
 import { db } from '../firebase';
-import { collection, query, where, onSnapshot, orderBy, doc, updateDoc, getDoc } from 'firebase/firestore';
-import { Link, useNavigate } from 'react-router-dom';
+import { collection, query, where, onSnapshot, orderBy, doc, updateDoc, getDoc, getDocs, addDoc } from 'firebase/firestore';
+import { dispatchOrderMessagePush } from '../services/pushNotificationService';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { 
   ShoppingBag, 
   Clock, 
@@ -22,12 +23,33 @@ import {
   Key,
   Star,
   MessageSquare,
-  AlertCircle
+  AlertCircle,
+  Store,
+  Send,
+  CloudRain
 } from 'lucide-react';
-import { cn } from '../lib/utils';
-import { Order, OrderStatus } from '../types';
-import { formatCurrency } from '../lib/utils';
+import { cn, getDistance, formatCurrency } from '../lib/utils';
+import { Order, OrderMessage, OrderStatus, Restaurant } from '../types';
 import { motion, AnimatePresence } from 'motion/react';
+import { MapContainer, TileLayer, Marker, Popup, Polyline, useMap } from 'react-leaflet';
+import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
+import { getMapTileConfig, DEFAULT_OPERATIONAL_LOCATION } from '../utils/mapConfig';
+import { calculateOrderServiceFee } from '../utils/restaurantUtils';
+
+function FitTrackingBounds({ points }: { points: [number, number][] }) {
+  const map = useMap();
+  useEffect(() => {
+    if (points.length >= 2) {
+      const bounds = L.latLngBounds(points);
+      map.fitBounds(bounds, { padding: [45, 45], maxZoom: 16 });
+    } else if (points.length === 1) {
+      map.setView(points[0], 15);
+    }
+    setTimeout(() => map.invalidateSize(), 150);
+  }, [JSON.stringify(points), map]);
+  return null;
+}
 
 interface DriverLocation {
   driverId: string;
@@ -43,10 +65,22 @@ interface DriverLocation {
 export default function TrackOrder() {
   const { user } = useAuth();
   const navigate = useNavigate();
+  const { orderId: paramOrderId } = useParams<{ orderId?: string }>();
+  const [searchParams] = useSearchParams();
+  const queryOrderId = searchParams.get('orderId') || searchParams.get('id');
+  const targetOrderId = paramOrderId || queryOrderId;
+
   const [orders, setOrders] = useState<Order[]>([]);
   const [driverLocations, setDriverLocations] = useState<DriverLocation[]>([]);
+  const [trackedRestaurant, setTrackedRestaurant] = useState<Restaurant | null>(null);
   const [loading, setLoading] = useState(true);
-  const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
+  const [selectedOrderId, setSelectedOrderId] = useState<string | null>(targetOrderId || null);
+
+  useEffect(() => {
+    if (targetOrderId) {
+      setSelectedOrderId(targetOrderId);
+    }
+  }, [targetOrderId]);
   const [isCompressed, setIsCompressed] = useState(false);
   const [isMounted, setIsMounted] = useState(false);
   const [wakeLockStatus, setWakeLockStatus] = useState<'active' | 'inactive' | 'unsupported' | 'restricted'>('inactive');
@@ -63,6 +97,21 @@ export default function TrackOrder() {
   const [notesText, setNotesText] = useState('');
   const [savingNotes, setSavingNotes] = useState(false);
 
+  // Order messaging state (reply button ONLY unlocked when restaurant messages first)
+  const openChatRequested = searchParams.get('openChat') === '1';
+  const [orderMessages, setOrderMessages] = useState<OrderMessage[]>([]);
+  const [isReplyComposerOpen, setIsReplyComposerOpen] = useState<boolean>(openChatRequested);
+  const [replyText, setReplyText] = useState('');
+  const [sendingReply, setSendingReply] = useState(false);
+  const [replyFeedback, setReplyFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (openChatRequested) {
+      setIsReplyComposerOpen(true);
+    }
+  }, [openChatRequested, targetOrderId]);
+
   const handleRateOrder = async (orderId: string, restaurantId?: string, ratingValue?: number, comment?: string) => {
     if (!ratingValue || ratingValue < 1 || ratingValue > 5) return;
     setSubmittingRating(true);
@@ -76,18 +125,51 @@ export default function TrackOrder() {
 
       if (restaurantId) {
         const restRef = doc(db, 'restaurants', restaurantId);
-        const restSnap = await getDoc(restRef);
-        if (restSnap.exists()) {
-          const rData = restSnap.data();
-          const currentCount = rData.ratingCount || 0;
-          const currentTotal = rData.totalRatings || ((rData.rating || 4.5) * (currentCount || 1));
-          const newCount = currentCount + 1;
-          const newTotal = currentTotal + ratingValue;
-          const newAvg = Math.round((newTotal / newCount) * 10) / 10;
+        let computedCount = 0;
+        let computedTotal = 0;
+
+        try {
+          const restOrdersSnap = await getDocs(
+            query(collection(db, 'orders'), where('restaurantId', '==', restaurantId))
+          );
+          const ratedMap = new Map<string, number>();
+          restOrdersSnap.docs.forEach((orderDoc) => {
+            const val = Number(orderDoc.data()?.rating);
+            if (!isNaN(val) && val >= 1 && val <= 5) {
+              ratedMap.set(orderDoc.id, val);
+            }
+          });
+          // Ensure the newly submitted rating is represented accurately without double-counting
+          ratedMap.set(orderId, ratingValue);
+          computedCount = ratedMap.size;
+          ratedMap.forEach((val) => {
+            computedTotal += val;
+          });
+        } catch (aggErr) {
+          console.warn('Could not re-aggregate all order ratings, using incremental sum:', aggErr);
+          const restSnap = await getDoc(restRef);
+          if (restSnap.exists()) {
+            const rData = restSnap.data();
+            const currentCount = Number(rData.ratingCount || 0);
+            const currentTotal = currentCount > 0
+              ? (typeof rData.totalRatings === 'number' && rData.totalRatings > 0
+                  ? rData.totalRatings
+                  : (Number(rData.rating || 0) * currentCount))
+              : 0;
+            computedCount = currentCount + 1;
+            computedTotal = currentTotal + ratingValue;
+          } else {
+            computedCount = 1;
+            computedTotal = ratingValue;
+          }
+        }
+
+        if (computedCount > 0) {
+          const newAvg = Math.round((computedTotal / computedCount) * 10) / 10;
           await updateDoc(restRef, {
             rating: newAvg,
-            ratingCount: newCount,
-            totalRatings: newTotal
+            ratingCount: computedCount,
+            totalRatings: computedTotal
           });
         }
       }
@@ -230,10 +312,18 @@ export default function TrackOrder() {
 
         setOrders(orderList);
         
-        // Auto-select the first active order if none is selected
-        if (orderList.length > 0 && !selectedOrderId) {
-          const firstActive = orderList.find(o => o.status !== 'delivered' && o.status !== 'cancelled');
-          setSelectedOrderId(firstActive ? firstActive.id : orderList[0].id);
+        // Auto-select requested targetOrderId or the first active order
+        if (orderList.length > 0) {
+          setSelectedOrderId(prev => {
+            if (targetOrderId && orderList.some(o => o.id === targetOrderId)) {
+              return targetOrderId;
+            }
+            if (prev && orderList.some(o => o.id === prev)) {
+              return prev;
+            }
+            const firstActive = orderList.find(o => o.status !== 'delivered' && o.status !== 'cancelled');
+            return firstActive ? firstActive.id : orderList[0].id;
+          });
         }
         setLoading(false);
       },
@@ -244,14 +334,16 @@ export default function TrackOrder() {
     );
 
     return () => unsubscribe();
-  }, [user, selectedOrderId]);
+  }, [user]);
 
   // Listen for active drivers for GPS tracking when food is out for delivery
   useEffect(() => {
     const q = query(collection(db, 'driver_locations'), where('status', '==', 'online'));
     const unsubscribe = onSnapshot(q, 
       (snapshot) => {
-        const locs = snapshot.docs.map(doc => doc.data() as DriverLocation);
+        const locs = snapshot.docs
+          .map(d => ({ ...(d.data() as DriverLocation), driverId: d.data().driverId || d.id }))
+          .filter(d => typeof d.lat === 'number' && typeof d.lng === 'number' && !isNaN(d.lat) && !isNaN(d.lng) && d.lat !== 0 && d.lng !== 0);
         setDriverLocations(locs);
       },
       (error) => console.error('Error listening to driver locations:', error)
@@ -259,22 +351,150 @@ export default function TrackOrder() {
     return () => unsubscribe();
   }, []);
 
-  if (loading) {
-    return (
-      <div className="min-h-screen flex flex-col items-center justify-center p-6 bg-[#0a0a0a] text-white">
-        <Loader2 className="animate-spin text-primary" size={40} />
-        <span className="text-xs font-bold uppercase tracking-wider text-white/40 mt-4 animate-pulse">Loading active tracks...</span>
-      </div>
-    );
-  }
-
   const activeOrder = orders.find(o => o.id === selectedOrderId);
   const pastOrdersList = orders.filter(o => o.status === 'delivered' || o.status === 'cancelled');
 
-  // Find nearby driver or broadcast driver info if order is out for delivery
-  const primaryDriver = activeOrder?.status === 'out_for_delivery' 
-    ? driverLocations[0] // Show an online tracking pointer safely
+  // Listen live to the active order's restaurant so bad weather delay warnings reach existing orders immediately
+  useEffect(() => {
+    if (!activeOrder?.restaurantId) {
+      setTrackedRestaurant(null);
+      return;
+    }
+
+    const unsubRest = onSnapshot(
+      doc(db, 'restaurants', activeOrder.restaurantId),
+      (snap) => {
+        if (snap.exists()) {
+          setTrackedRestaurant({ id: snap.id, ...snap.data() } as Restaurant);
+        } else {
+          setTrackedRestaurant(null);
+        }
+      },
+      (err) => {
+        console.warn('Could not listen to restaurant weather status:', err);
+      }
+    );
+
+    return () => unsubRest();
+  }, [activeOrder?.restaurantId]);
+
+  // Listen to restaurant <-> customer messages for the selected activeOrder
+  useEffect(() => {
+    if (!activeOrder?.id) {
+      setOrderMessages([]);
+      return;
+    }
+
+    const qMsgs = query(
+      collection(db, 'orders', activeOrder.id, 'messages'),
+      orderBy('createdAt', 'asc')
+    );
+
+    const unsubscribe = onSnapshot(
+      qMsgs,
+      (snapshot) => {
+        const msgs = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as OrderMessage));
+        setOrderMessages(msgs);
+        setTimeout(() => {
+          messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+        }, 80);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, `orders/${activeOrder.id}/messages`);
+      }
+    );
+
+    return () => unsubscribe();
+  }, [activeOrder?.id]);
+
+  // Reset composer UI when switching orders unless deep-linked
+  useEffect(() => {
+    setReplyFeedback(null);
+    setReplyText('');
+    setIsReplyComposerOpen(openChatRequested);
+  }, [activeOrder?.id, openChatRequested]);
+
+  // Strict rule: Customer ONLY gets a Reply button if the restaurant has sent at least one message on this order
+  const canCustomerReply = Boolean(
+    activeOrder?.hasRestaurantMessage ||
+    orderMessages.some(m => m.senderRole === 'restaurant')
+  );
+
+  // Clear unread count once customer opens/views the restaurant message section
+  useEffect(() => {
+    if (!activeOrder?.id || !canCustomerReply) return;
+    if ((activeOrder.unreadForCustomerCount || 0) > 0 && isReplyComposerOpen) {
+      updateDoc(doc(db, 'orders', activeOrder.id), {
+        unreadForCustomerCount: 0
+      }).catch((err) => console.warn('Could not clear unreadForCustomerCount:', err));
+    }
+  }, [activeOrder?.id, canCustomerReply, activeOrder?.unreadForCustomerCount, isReplyComposerOpen]);
+
+  const handleSendCustomerReply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeOrder || !canCustomerReply || sendingReply) return;
+    const trimmed = replyText.trim();
+    if (!trimmed) return;
+
+    setSendingReply(true);
+    setReplyFeedback(null);
+    const nowIso = new Date().toISOString();
+    const senderName = activeOrder.customerName || user?.displayName || 'Customer';
+
+    try {
+      await addDoc(collection(db, 'orders', activeOrder.id, 'messages'), {
+        orderId: activeOrder.id,
+        restaurantId: activeOrder.restaurantId || '',
+        customerId: activeOrder.customerId || user?.uid || '',
+        senderRole: 'customer',
+        senderUid: user?.uid || '',
+        senderName,
+        senderEmail: user?.email || activeOrder.customerEmail || '',
+        text: trimmed,
+        createdAt: nowIso
+      });
+
+      await updateDoc(doc(db, 'orders', activeOrder.id), {
+        customerReplyCount: (activeOrder.customerReplyCount || 0) + 1,
+        lastOrderMessageText: trimmed,
+        lastOrderMessageSender: 'customer',
+        lastOrderMessageSenderName: senderName,
+        lastOrderMessageAt: nowIso,
+        unreadForRestaurantCount: (activeOrder.unreadForRestaurantCount || 0) + 1,
+        unreadForCustomerCount: 0
+      });
+
+      setReplyText('');
+      await dispatchOrderMessagePush({
+        orderId: activeOrder.id,
+        text: trimmed,
+        senderRole: 'customer'
+      });
+      setReplyFeedback({
+        type: 'success',
+        text: 'Reply sent to the restaurant!'
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `orders/${activeOrder.id}/messages`);
+    } finally {
+      setSendingReply(false);
+    }
+  };
+
+  // Match assigned driver first, then fallback to online driver
+  const primaryDriver = activeOrder
+    ? driverLocations.find(
+        d =>
+          (activeOrder.driverId && d.driverId === activeOrder.driverId) ||
+          (activeOrder.driverName && d.driverName?.toLowerCase() === activeOrder.driverName.toLowerCase())
+      ) || driverLocations[0] || null
     : null;
+
+  const isPickupActiveOrder = Boolean(
+    activeOrder?.isCollection ||
+    activeOrder?.orderType === 'collection' ||
+    /\[(CUSTOMER PICK UP|IN-STORE COLLECTION)/i.test(String(activeOrder?.specialInstructions || ''))
+  );
 
   const getStatusStep = (status: OrderStatus) => {
     switch (status) {
@@ -283,6 +503,7 @@ export default function TrackOrder() {
         return 1;
       case 'preparing':
         return 2;
+      case 'ready_for_pickup':
       case 'ready_for_collection':
         return 3;
       case 'out_for_delivery':
@@ -294,25 +515,42 @@ export default function TrackOrder() {
     }
   };
 
-  const steps = [
-    { title: 'Ordered', desc: 'Awaiting preparation', icon: ShoppingBag, val: 1 },
-    { title: 'Kitchen', desc: 'Preparing culinary magic', icon: Utensils, val: 2 },
-    { title: 'Ready', desc: 'Waiting for pickup', icon: PackageCheck, val: 3 },
-    { title: 'Dispatch', desc: 'Out for delivery', icon: Truck, val: 4 },
-    { title: 'Arrived', desc: 'Received & Enjoyed', icon: CheckCircle, val: 5 },
-  ];
+  const steps = isPickupActiveOrder
+    ? [
+        { title: 'Ordered', desc: 'Awaiting kitchen confirmation', icon: ShoppingBag, val: 1 },
+        { title: 'Kitchen', desc: 'Preparing your meal', icon: Utensils, val: 2 },
+        { title: 'Ready', desc: 'Ready for Pick Up', icon: PackageCheck, val: 3 },
+        { title: 'Counter', desc: 'Waiting for you in-store', icon: Store, val: 4 },
+        { title: 'Picked Up', desc: 'Collected & Enjoyed', icon: CheckCircle, val: 5 },
+      ]
+    : [
+        { title: 'Ordered', desc: 'Awaiting preparation', icon: ShoppingBag, val: 1 },
+        { title: 'Kitchen', desc: 'Preparing culinary magic', icon: Utensils, val: 2 },
+        { title: 'Ready', desc: 'Waiting for pickup', icon: PackageCheck, val: 3 },
+        { title: 'Dispatch', desc: 'Out for delivery', icon: Truck, val: 4 },
+        { title: 'Arrived', desc: 'Received & Enjoyed', icon: CheckCircle, val: 5 },
+      ];
 
   const orderStep = activeOrder ? getStatusStep(activeOrder.status) : 0;
+
+  if (loading) {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center p-6 bg-[#0a0a0a] text-white">
+        <Loader2 className="animate-spin text-primary" size={40} />
+        <span className="text-xs font-bold uppercase tracking-wider text-white/40 mt-4 animate-pulse">Loading active tracks...</span>
+      </div>
+    );
+  }
 
   return (
     <div className="relative min-h-screen text-white">
       {/* Background Layer */}
-      <div className="fixed inset-0 z-0 bg-[#0a0a0a]">
+      <div className="fixed inset-0 z-0 bg-[#0a0a0a] pointer-events-none">
         <div 
-          className="absolute inset-0 bg-cover bg-center bg-no-repeat opacity-20 mix-blend-overlay"
+          className="absolute inset-0 bg-cover bg-center bg-no-repeat opacity-25"
           style={{ backgroundImage: `url('https://images.unsplash.com/photo-1555396273-367ea4eb4db5?auto=format&fit=crop&q=80&w=2074')` }}
         />
-        <div className="absolute inset-0 bg-gradient-to-t from-black via-black/95 to-transparent" />
+        <div className="absolute inset-0 bg-gradient-to-b from-black/75 via-stone-950/85 to-black/95" />
       </div>
 
       <div className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 font-sans">
@@ -416,7 +654,14 @@ export default function TrackOrder() {
                       }`}
                     >
                       <div>
-                        <h4 className="font-extrabold text-sm">#{item.id.slice(-6).toUpperCase()}</h4>
+                        <div className="flex items-center gap-2">
+                          <h4 className="font-extrabold text-sm">#{item.id.slice(-6).toUpperCase()}</h4>
+                          {(item.unreadForCustomerCount || 0) > 0 && item.hasRestaurantMessage && (
+                            <span className="px-2 py-0.5 rounded-full bg-indigo-500 text-white text-[9px] font-black uppercase animate-pulse">
+                              💬 {item.unreadForCustomerCount} New
+                            </span>
+                          )}
+                        </div>
                         <p className="text-[10px] uppercase font-bold text-primary mt-0.5">{item.restaurantName}</p>
                         <p className="text-xs text-white/50 mt-1">{formatCurrency(item.totalAmount)}</p>
                       </div>
@@ -512,6 +757,24 @@ export default function TrackOrder() {
                     </div>
                   </div>
 
+                  {Boolean(trackedRestaurant?.weatherEmergencyDelayWarning) &&
+                    activeOrder.status !== 'delivered' &&
+                    activeOrder.status !== 'cancelled' && (
+                      <div className="mb-6 p-4 sm:p-5 rounded-2xl bg-amber-500/15 border-2 border-amber-400/50 flex items-start gap-3.5 shadow-xl shadow-amber-950/30">
+                        <div className="w-10 h-10 rounded-xl bg-amber-500/25 border border-amber-400/40 flex items-center justify-center text-amber-300 shrink-0 mt-0.5">
+                          <CloudRain size={20} className="animate-pulse" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-xs font-black uppercase tracking-wider text-amber-300">
+                            Bad Weather Delivery Delay Notice
+                          </div>
+                          <p className="text-xs sm:text-sm text-white/90 font-semibold mt-0.5 leading-relaxed">
+                            {trackedRestaurant?.name || activeOrder.restaurantName} reports that order arrivals will be delayed due to bad weather. Thank you for your patience.
+                          </p>
+                        </div>
+                      </div>
+                    )}
+
                   {isCompressed ? (
                     /* Compressed View: Only showing Order ID/Number, Time, Status, and Name of Meal */
                     <div className="space-y-4 pt-2">
@@ -587,9 +850,10 @@ export default function TrackOrder() {
                           <p className="text-[10px] text-white/40 font-medium">
                             {(activeOrder.status === 'pending' || activeOrder.status === 'paid') && 'We are notifying the restaurant partner to accept the preparation request.'}
                             {activeOrder.status === 'preparing' && 'The chef is busy preparing and packing your delicacies.'}
-                            {activeOrder.status === 'ready_for_collection' && 'Ready for courier. A driver is on the way to pick it up.'}
+                            {activeOrder.status === 'ready_for_pickup' && 'Your order is ready! Please head to the restaurant counter to pick up your food.'}
+                            {activeOrder.status === 'ready_for_collection' && (isPickupActiveOrder ? 'Your order is ready! Please head to the restaurant counter to pick up your food.' : 'Ready for courier. A driver is on the way to pick it up.')}
                             {activeOrder.status === 'out_for_delivery' && 'A driver has secured your package and is on route to you.'}
-                            {activeOrder.status === 'delivered' && 'Delivered successfully! Thank you for choosing The Crave.'}
+                            {activeOrder.status === 'delivered' && (isPickupActiveOrder ? 'Picked up successfully! Thank you for choosing The Crave.' : 'Delivered successfully! Thank you for choosing The Crave.')}
                             {activeOrder.status === 'cancelled' && 'This order was cancelled.'}
                           </p>
                         </div>
@@ -675,6 +939,168 @@ export default function TrackOrder() {
                           </div>
                         )}
                       </div>
+
+                      {/* Restaurant Messages & Conditional Reply (ONLY rendered if restaurant messaged the client on this order) */}
+                      {canCustomerReply && (
+                        <div className="mt-4 bg-indigo-950/35 border border-indigo-400/40 rounded-2xl p-4 sm:p-5 space-y-3 shadow-xl">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2.5">
+                              <div className="w-8 h-8 rounded-xl bg-indigo-500/25 border border-indigo-400/40 flex items-center justify-center text-indigo-300 shrink-0">
+                                <MessageSquare size={16} />
+                              </div>
+                              <div>
+                                <div className="flex items-center gap-2">
+                                  <h5 className="font-black text-xs text-white uppercase tracking-wider">
+                                    Messages from {activeOrder.restaurantName || 'Restaurant'}
+                                  </h5>
+                                  {(activeOrder.unreadForCustomerCount || 0) > 0 && (
+                                    <span className="px-2 py-0.5 rounded-full bg-indigo-500 text-white text-[9px] font-black uppercase animate-pulse">
+                                      {activeOrder.unreadForCustomerCount} New
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-[10px] text-indigo-200/70 font-medium">
+                                  Order update conversation regarding #{activeOrder.id.slice(-6).toUpperCase()}
+                                </p>
+                              </div>
+                            </div>
+
+                            {!isReplyComposerOpen && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setIsReplyComposerOpen(true);
+                                  if ((activeOrder.unreadForCustomerCount || 0) > 0) {
+                                    updateDoc(doc(db, 'orders', activeOrder.id), {
+                                      unreadForCustomerCount: 0
+                                    }).catch(() => {});
+                                  }
+                                }}
+                                className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-black uppercase tracking-wider transition-all flex items-center gap-1.5 shadow-md cursor-pointer"
+                              >
+                                <MessageSquare size={13} />
+                                <span>Reply</span>
+                              </button>
+                            )}
+                          </div>
+
+                          {/* Thread Messages */}
+                          <div className="space-y-2.5 max-h-60 overflow-y-auto bg-black/40 border border-white/10 rounded-xl p-3">
+                            {orderMessages.length === 0 && activeOrder.lastOrderMessageText ? (
+                              <div className="bg-indigo-500/20 border border-indigo-400/30 rounded-xl px-3.5 py-2.5 text-xs text-white font-medium">
+                                <span className="block text-[10px] font-bold text-indigo-300 mb-0.5">
+                                  {activeOrder.restaurantName || 'Restaurant'}
+                                </span>
+                                {activeOrder.lastOrderMessageText}
+                              </div>
+                            ) : (
+                              orderMessages.map((msg) => {
+                                const isCustomer = msg.senderRole === 'customer';
+                                return (
+                                  <div
+                                    key={msg.id}
+                                    className={cn(
+                                      "flex flex-col max-w-[85%]",
+                                      isCustomer ? "ml-auto items-end" : "mr-auto items-start"
+                                    )}
+                                  >
+                                    <span className="text-[10px] font-bold text-white/45 mb-0.5 px-1">
+                                      {isCustomer ? 'You' : `${msg.senderName || activeOrder.restaurantName || 'Restaurant'}`}
+                                    </span>
+                                    <div
+                                      className={cn(
+                                        "px-3.5 py-2 rounded-2xl text-xs leading-relaxed font-medium break-words",
+                                        isCustomer
+                                          ? "bg-primary text-white rounded-br-sm"
+                                          : "bg-indigo-600/35 text-white border border-indigo-400/30 rounded-bl-sm"
+                                      )}
+                                    >
+                                      {msg.text}
+                                    </div>
+                                    <span className="text-[9px] text-white/35 mt-0.5 px-1">
+                                      {formatSafely(msg.createdAt, true)}
+                                    </span>
+                                  </div>
+                                );
+                              })
+                            )}
+                            <div ref={messagesEndRef} />
+                          </div>
+
+                          {/* Reply Composer */}
+                          {isReplyComposerOpen && (
+                            <form onSubmit={handleSendCustomerReply} className="space-y-2 pt-1">
+                              {replyFeedback && (
+                                <div className={cn(
+                                  "px-3 py-1.5 rounded-lg text-[11px] font-bold border",
+                                  replyFeedback.type === 'success'
+                                    ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-300"
+                                    : "bg-red-500/15 border-red-500/30 text-red-300"
+                                )}>
+                                  {replyFeedback.text}
+                                </div>
+                              )}
+                              <div className="flex items-end gap-2">
+                                <textarea
+                                  value={replyText}
+                                  onChange={(e) => setReplyText(e.target.value)}
+                                  placeholder={`Reply to ${activeOrder.restaurantName || 'the restaurant'}...`}
+                                  rows={2}
+                                  className="flex-1 bg-black/60 border border-indigo-400/40 focus:border-indigo-400 rounded-xl p-3 text-xs text-white placeholder-white/35 outline-none resize-none"
+                                />
+                                <div className="flex flex-col gap-1.5 shrink-0">
+                                  <button
+                                    type="submit"
+                                    disabled={sendingReply || !replyText.trim()}
+                                    className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-black text-xs uppercase tracking-wider rounded-xl shadow-md transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                                  >
+                                    {sendingReply ? <Loader2 size={13} className="animate-spin" /> : <Send size={13} />}
+                                    <span>Send Reply</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setIsReplyComposerOpen(false)}
+                                    className="px-3 py-1 bg-white/5 hover:bg-white/10 text-white/60 text-[10px] font-bold rounded-lg transition-all cursor-pointer"
+                                  >
+                                    Close
+                                  </button>
+                                </div>
+                              </div>
+                            </form>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Driver Arrival Notification Alert Banner */}
+                      {activeOrder.driverArrivedAt && activeOrder.status !== 'delivered' && activeOrder.status !== 'cancelled' && (
+                        <div className="mt-4 bg-gradient-to-r from-emerald-500/25 via-emerald-600/15 to-transparent border-2 border-emerald-500/50 rounded-2xl p-5 shadow-2xl relative overflow-hidden">
+                          <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+                            <div className="flex items-center gap-3.5">
+                              <div className="relative shrink-0">
+                                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                                <div className="relative w-12 h-12 rounded-2xl bg-emerald-500 text-white flex items-center justify-center text-2xl shadow-lg shadow-emerald-500/30">
+                                  🚗
+                                </div>
+                              </div>
+                              <div>
+                                <div className="inline-flex items-center gap-1.5 text-[10px] font-black text-emerald-400 uppercase tracking-widest bg-emerald-500/20 px-2.5 py-0.5 rounded-full border border-emerald-500/30 mb-1">
+                                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" /> DRIVER HAS ARRIVED OUTSIDE
+                                </div>
+                                <h4 className="text-lg font-black text-white uppercase italic tracking-tight">
+                                  {activeOrder.driverName || 'Your Driver'} is Outside!
+                                </h4>
+                                <p className="text-xs text-white/70 font-medium mt-0.5">
+                                  Please meet your driver outside with your 4-digit Delivery PIN.
+                                </p>
+                              </div>
+                            </div>
+                            <div className="bg-stone-950/80 border border-emerald-400/40 px-4 py-2.5 rounded-xl text-center shrink-0 w-full sm:w-auto">
+                              <span className="text-[9px] font-black uppercase tracking-wider text-emerald-400 block">DELIVERY PIN</span>
+                              <span className="font-mono text-2xl font-black text-white tracking-widest">{activeOrder.deliveryPin || '1234'}</span>
+                            </div>
+                          </div>
+                        </div>
+                      )}
 
                       {/* Secure Delivery PIN Section */}
                       {activeOrder.status !== 'delivered' && activeOrder.status !== 'cancelled' && (
@@ -855,13 +1281,118 @@ export default function TrackOrder() {
                   )}
                 </div>
 
+                {/* Live Courier & Delivery Tracking Map */}
+                {!isCompressed && (
+                  <div className="bg-white/5 border border-white/10 rounded-[2rem] p-5 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <div className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
+                        <h4 className="font-black text-xs text-white uppercase tracking-wider">
+                          Live Delivery & Driver Tracking Map
+                        </h4>
+                      </div>
+                      {primaryDriver && activeOrder.location?.lat && activeOrder.location?.lng ? (
+                        <div className="flex items-center gap-3 text-[11px] font-bold">
+                          <span className="px-2.5 py-1 rounded-full bg-emerald-500/20 border border-emerald-500/30 text-emerald-300">
+                            Courier: {primaryDriver.driverName || 'Active Driver'}
+                          </span>
+                          <span className="px-2.5 py-1 rounded-full bg-amber-500/20 border border-amber-500/30 text-amber-300">
+                            {(() => {
+                              const dKm = getDistance(
+                                primaryDriver.lat,
+                                primaryDriver.lng,
+                                activeOrder.location.lat,
+                                activeOrder.location.lng
+                              );
+                              return dKm < 1 ? `${Math.round(dKm * 1000)}m away` : `${dKm.toFixed(1)} km away`;
+                            })()}
+                          </span>
+                        </div>
+                      ) : (
+                        <span className="text-[11px] text-white/50 font-semibold">
+                          {activeOrder.status === 'out_for_delivery'
+                            ? 'Awaiting courier GPS signal...'
+                            : 'Courier GPS activates on dispatch'}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="h-64 w-full rounded-2xl overflow-hidden border border-white/10 relative z-0">
+                      {(() => {
+                        const custLat =
+                          activeOrder.location?.lat && activeOrder.location.lat !== 0
+                            ? activeOrder.location.lat
+                            : DEFAULT_OPERATIONAL_LOCATION.lat;
+                        const custLng =
+                          activeOrder.location?.lng && activeOrder.location.lng !== 0
+                            ? activeOrder.location.lng
+                            : DEFAULT_OPERATIONAL_LOCATION.lng;
+
+                        const mapPoints: [number, number][] = [[custLat, custLng]];
+                        if (primaryDriver && primaryDriver.lat && primaryDriver.lng) {
+                          mapPoints.push([primaryDriver.lat, primaryDriver.lng]);
+                        }
+
+                        return (
+                          <MapContainer
+                            center={[custLat, custLng]}
+                            zoom={15}
+                            style={{ height: '100%', width: '100%' }}
+                          >
+                            <TileLayer
+                              url={getMapTileConfig().url}
+                              attribution={getMapTileConfig().attribution}
+                              maxZoom={19}
+                            />
+                            <FitTrackingBounds points={mapPoints} />
+                            {/* Customer Drop-off Marker */}
+                            <Marker position={[custLat, custLng]}>
+                              <Popup>
+                                <div className="text-xs font-bold text-stone-900">
+                                  Delivery Destination
+                                  <div className="text-[10px] font-normal text-stone-600 mt-0.5">
+                                    {activeOrder.location?.address || 'Customer Address'}
+                                  </div>
+                                </div>
+                              </Popup>
+                            </Marker>
+
+                            {/* Active Driver Marker & Route Polyline */}
+                            {primaryDriver && primaryDriver.lat && primaryDriver.lng && (
+                              <>
+                                <Marker position={[primaryDriver.lat, primaryDriver.lng]}>
+                                  <Popup>
+                                    <div className="text-xs font-bold text-stone-900">
+                                      🛵 {primaryDriver.driverName || 'Crave Courier'}
+                                      <div className="text-[10px] font-normal text-stone-600 mt-0.5">
+                                        Live GPS Active
+                                      </div>
+                                    </div>
+                                  </Popup>
+                                </Marker>
+                                <Polyline
+                                  positions={[
+                                    [primaryDriver.lat, primaryDriver.lng],
+                                    [custLat, custLng],
+                                  ]}
+                                  pathOptions={{ color: '#f59e0b', weight: 4, dashArray: '8, 8' }}
+                                />
+                              </>
+                            )}
+                          </MapContainer>
+                        );
+                      })()}
+                    </div>
+                  </div>
+                )}
+
                 {/* Map/Courier Tracking Details */}
                 {!isCompressed && (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                  {/* Delivery Location Address details */}
+                  {/* Delivery / Pick Up Location Address details */}
                   <div className="bg-white/5 border border-white/10 rounded-[2rem] p-6 space-y-4">
                     <div className="flex items-center gap-1.5 text-[10px] font-bold text-white/30 uppercase tracking-widest mb-1">
-                      <MapPin size={14} className="text-primary" /> Delivery Destination
+                      <MapPin size={14} className="text-primary" /> {isPickupActiveOrder ? 'Pick Up Location' : 'Delivery Destination'}
                     </div>
                     <p className="text-sm font-bold text-white leading-relaxed">{activeOrder.location.address}</p>
                     <p className="text-xs text-white/40 font-bold">Postal Code: {activeOrder.location.postalCode}</p>
@@ -913,7 +1444,7 @@ export default function TrackOrder() {
                         <div className="flex justify-between">
                           <span>Service Fee</span>
                           <span className="font-bold text-white/80">
-                            {formatCurrency(activeOrder.serviceFee !== undefined ? activeOrder.serviceFee : 10)}
+                            {formatCurrency(activeOrder.serviceFee !== undefined ? activeOrder.serviceFee : calculateOrderServiceFee(activeOrder.items.reduce((sum, item) => sum + (item.price * item.quantity), 0)))}
                           </span>
                         </div>
                       )}

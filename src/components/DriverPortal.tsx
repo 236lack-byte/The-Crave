@@ -1,15 +1,20 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { db, useAuth, handleFirestoreError, OperationType } from '../firebase';
-import { collection, query, onSnapshot, doc, updateDoc, where, orderBy, setDoc, serverTimestamp, getDoc } from 'firebase/firestore';
-import { Order, Restaurant, UserProfile, BusinessSettings } from '../types';
+import { collection, query, onSnapshot, doc, updateDoc, where, orderBy, setDoc, serverTimestamp, getDoc, getDocs } from 'firebase/firestore';
+import { Order, Restaurant, UserProfile, BusinessSettings, VehicleType } from '../types';
 import { sendOrderReceipt } from '../services/emailService';
+import { dispatchDriverArrivedPush } from '../services/pushNotificationService';
 import { formatCurrency, cn } from '../lib/utils';
 import { playOrderAlarm, stopOrderAlarm } from '../lib/sound';
-import { moveToNextDriver, findAndQueueDrivers } from '../utils/assignment';
-import { Truck, MapPin, Phone, MessageSquare, ExternalLink, Loader2, CheckCircle, Navigation, Map as MapIcon, List, Route as RouteIcon, Store, Clock, CreditCard, RefreshCw, Award, Info, User, Landmark, Shield, FileText, Check, AlertCircle } from 'lucide-react';
-import { calculateDriverDue } from '../lib/payouts';
+import { moveToNextDriver, findAndQueueDrivers, getEffectiveDeliveryDistanceKm, normalizeVehicleType } from '../utils/assignment';
+import { Truck, MapPin, Phone, MessageSquare, ExternalLink, Loader2, CheckCircle, Navigation, Map as MapIcon, List, Route as RouteIcon, Store, Clock, CreditCard, RefreshCw, Award, Info, User, Landmark, Shield, FileText, Check, AlertCircle, Bike, LogOut, X, Key, BellRing, CheckCircle2, Banknote, ArrowUp, CornerUpLeft, CornerUpRight, ChevronDown, ChevronUp, Crosshair, Flag, Volume2, VolumeX, SkipBack, SkipForward } from 'lucide-react';
+import { calculateDriverDue, calculateDriverTipShare, resolveEffectiveDeliveryRates, DeliveryPricingConfig } from '../lib/payouts';
+import { completeOrderDeliveryWithCodSettlement } from '../utils/codSettlement';
+import { isOwnerAccount236, isTheCraveRestaurant } from '../utils/ownerScoping';
 import { motion, AnimatePresence } from 'motion/react';
+import { getMapTileConfig, getCurrentDeviceLocation } from '../utils/mapConfig';
 import { MapContainer, TileLayer, Marker, Popup, Polyline, useMap } from 'react-leaflet';
+import { SignedStoreMarkers } from './StoreMapMarkers';
 import L from 'leaflet';
 
 // Custom Default Icon (SVG)
@@ -30,29 +35,289 @@ const driverIcon = L.divIcon({
   iconAnchor: [20, 20]
 });
 
-// Custom Order Icon
-const orderIcon = (index: number) => L.divIcon({
+// Cached Custom Order Icons so re-renders never destroy/recreate DOM nodes during mobile pinch-zoom
+const orderIconCache = new Map<number, L.DivIcon>();
+const getOrderIcon = (index: number) => {
+  const cached = orderIconCache.get(index);
+  if (cached) return cached;
+  const icon = L.divIcon({
+    className: 'custom-div-icon',
+    html: `<div style="background-color: #0a9396; color: white; width: 28px; height: 28px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-weight: bold; border: 2px solid white; box-shadow: 0 2px 5px rgba(0,0,0,0.2); font-size: 12px;">${index + 1}</div>`,
+    iconSize: [28, 28],
+    iconAnchor: [14, 14]
+  });
+  orderIconCache.set(index, icon);
+  return icon;
+};
+
+// Highlighted OSM Turn Step Marker
+const turnFocusIcon = L.divIcon({
   className: 'custom-div-icon',
-  html: `<div style="background-color: #0a9396; color: white; width: 28px; height: 28px; border-radius: 50%; display: flex; items-center; justify-content: center; font-weight: bold; border: 2px solid white; box-shadow: 0 2px 5px rgba(0,0,0,0.2); font-size: 12px;">${index + 1}</div>`,
-  iconSize: [28, 28],
-  iconAnchor: [14, 14]
+  html: `<div style="width: 22px; height: 22px; border-radius: 9999px; background: #10b981; border: 3px solid #ffffff; box-shadow: 0 0 0 6px rgba(16, 185, 129, 0.35), 0 4px 12px rgba(0,0,0,0.5);"></div>`,
+  iconSize: [22, 22],
+  iconAnchor: [11, 11]
 });
 
 // Custom Restaurant Pickup Icon
 const pickupMarkerIcon = L.divIcon({
   className: 'custom-div-icon',
-  html: `<div style="background-color: #bb3e03; color: white; width: 32px; height: 32px; border-radius: 10px; display: flex; items-center; justify-content: center; border: 3px solid white; box-shadow: 0 4px 10px rgba(187, 62, 3, 0.3);"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m2 7 4.41-4.41A2 2 0 0 1 7.83 2h8.34a2 2 0 0 1 1.42.59L22 7"/><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><path d="M15 22v-4a2 2 0 0 0-2-2h-2a2 2 0 0 0-2 2v4"/><path d="M2 7h20"/><path d="M22 7v3a2 2 0 0 1-2 2v0a2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 16 12a2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 12 12a2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 8 12a2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 4 12v0a2 2 0 0 1-2-2V7"/></svg></div>`,
+  html: `<div style="background-color: #bb3e03; color: white; width: 32px; height: 32px; border-radius: 10px; display: flex; align-items: center; justify-content: center; border: 3px solid white; box-shadow: 0 4px 10px rgba(187, 62, 3, 0.3);"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m2 7 4.41-4.41A2 2 0 0 1 7.83 2h8.34a2 2 0 0 1 1.42.59L22 7"/><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><path d="M15 22v-4a2 2 0 0 0-2-2h-2a2 2 0 0 0-2 2v4"/><path d="M2 7h20"/><path d="M22 7v3a2 2 0 0 1-2 2v0a2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 16 12a2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 12 12a2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 8 12a2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 4 12v0a2 2 0 0 1-2-2V7"/></svg></div>`,
   iconSize: [32, 32],
   iconAnchor: [16, 16]
 });
 
-function ChangeView({ center, zoom }: { center: [number, number], zoom: number }) {
-  const map = useMap();
-  useEffect(() => {
-    if (center && typeof center[0] === 'number' && typeof center[1] === 'number' && !isNaN(center[0]) && !isNaN(center[1])) {
-      map.setView(center, zoom);
+interface OsmGuideStep {
+  index: number;
+  instruction: string;
+  streetName: string;
+  distanceMeters: number;
+  durationSeconds: number;
+  maneuverType: string;
+  maneuverModifier?: string;
+  location: [number, number];
+}
+
+interface OsmGuideStop {
+  id: string;
+  kind: 'pickup' | 'delivery';
+  label: string;
+  sublabel: string;
+  lat: number;
+  lng: number;
+}
+
+interface ActiveOsmGuide {
+  mode: 'pickup' | 'delivery' | 'combined';
+  title: string;
+  coordinates: [number, number][];
+  distanceKm: number;
+  durationMins: number;
+  stops: OsmGuideStop[];
+  steps: OsmGuideStep[];
+  targetRestaurantId?: string;
+  isStraightLineFallback?: boolean;
+}
+
+function formatStepDistance(meters: number): string {
+  if (!Number.isFinite(meters) || meters <= 0) return '0 m';
+  if (meters < 1000) return `${Math.round(meters / 10) * 10 || Math.round(meters)} m`;
+  return `${(meters / 1000).toFixed(2)} km`;
+}
+
+function formatOsrmManeuver(step: any, legDestinationLabel?: string): string {
+  const type = step?.maneuver?.type || 'continue';
+  const mod = step?.maneuver?.modifier || '';
+  const road = step?.name ? ` onto ${step.name}` : '';
+  const modText = mod ? mod.replace(/_/g, ' ') : '';
+
+  if (type === 'depart') {
+    return step?.name ? `Head ${modText || 'forward'} on ${step.name}` : `Start route${modText ? ` (${modText})` : ''}`;
+  }
+  if (type === 'arrive') {
+    return legDestinationLabel ? `Arrive at ${legDestinationLabel}` : 'Arrive at destination';
+  }
+  if (type === 'roundabout' || type === 'rotary' || type === 'roundabout turn') {
+    const exitNum = step?.maneuver?.exit;
+    return exitNum
+      ? `Take exit ${exitNum} at the roundabout${road}`
+      : `Enter the roundabout${road}`;
+  }
+  if (type === 'turn' || type === 'end of road') {
+    const prefix = type === 'end of road' ? 'At end of road, turn ' : 'Turn ';
+    return `${prefix}${modText || 'ahead'}${road}`;
+  }
+  if (type === 'fork') {
+    return `Keep ${modText || 'straight'} at the fork${road}`;
+  }
+  if (type === 'merge') {
+    return `Merge ${modText || ''}${road}`.trim();
+  }
+  if (type === 'on ramp' || type === 'off ramp') {
+    return `Take the ${modText ? `${modText} ` : ''}ramp${road}`;
+  }
+  if (type === 'new name') {
+    return step?.name ? `Continue onto ${step.name}` : 'Continue straight';
+  }
+  if (modText && modText !== 'straight') {
+    return `Keep ${modText}${road}`;
+  }
+  return step?.name ? `Continue on ${step.name}` : 'Continue straight';
+}
+
+function formatSpokenDistance(meters: number): string {
+  if (!Number.isFinite(meters) || meters <= 0) return 'a few meters';
+  if (meters < 150) {
+    const rounded = Math.max(20, Math.round(meters / 10) * 10);
+    return `${rounded} meters`;
+  }
+  if (meters < 950) {
+    const rounded = Math.round(meters / 50) * 50;
+    return `${rounded} meters`;
+  }
+  const km = +(meters / 1000).toFixed(1);
+  return `${km} ${km === 1 ? 'kilometer' : 'kilometers'}`;
+}
+
+function expandRoadAbbreviations(text: string): string {
+  return (text || '')
+    .replace(/\bRd\b\.?/gi, 'Road')
+    .replace(/\bSt\b\.?/gi, 'Street')
+    .replace(/\bAve\b\.?/gi, 'Avenue')
+    .replace(/\bDr\b\.?/gi, 'Drive')
+    .replace(/\bBlvd\b\.?/gi, 'Boulevard')
+    .replace(/\bCres\b\.?/gi, 'Crescent')
+    .replace(/\bLn\b\.?/gi, 'Lane')
+    .replace(/\bHwy\b\.?/gi, 'Highway');
+}
+
+function speakNavigationInstruction(text: string, interrupt = true) {
+  if (typeof window === 'undefined') return;
+  const cleanText = expandRoadAbbreviations(text).trim();
+  if (!cleanText) return;
+
+  try {
+    if ((window as any).ReactNativeWebView?.postMessage) {
+      (window as any).ReactNativeWebView.postMessage(JSON.stringify({
+        type: 'SPEAK_NAVIGATION_DIRECTION',
+        text: cleanText,
+        interrupt
+      }));
     }
-  }, [center, zoom, map]);
+  } catch {}
+
+  try {
+    if ('speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined') {
+      const synth = window.speechSynthesis;
+      if (interrupt) {
+        synth.cancel();
+      }
+      const utterance = new SpeechSynthesisUtterance(cleanText);
+      const voices = synth.getVoices ? synth.getVoices() : [];
+      const preferredVoice =
+        voices.find(v => /en[-_]ZA/i.test(v.lang)) ||
+        voices.find(v => /en[-_](GB|US|AU)/i.test(v.lang)) ||
+        voices.find(v => /^en/i.test(v.lang));
+      if (preferredVoice) {
+        utterance.voice = preferredVoice;
+      }
+      utterance.lang = preferredVoice?.lang || 'en-ZA';
+      utterance.rate = 0.98;
+      utterance.pitch = 1.0;
+      utterance.volume = 1.0;
+      synth.speak(utterance);
+    }
+  } catch (err) {
+    console.warn('Voice navigation speech notice:', err);
+  }
+}
+
+function stopVoiceGuidance() {
+  if (typeof window === 'undefined') return;
+  try {
+    if ('speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+  } catch {}
+}
+
+function MapStabilityController({
+  center,
+  zoom,
+  isDefaultCenter = false,
+  focusVersion = 0,
+  focusPoints = null,
+  stepFocusTarget = null
+}: {
+  center: [number, number];
+  zoom: number;
+  isDefaultCenter?: boolean;
+  focusVersion?: number;
+  focusPoints?: [number, number][] | null;
+  stepFocusTarget?: { lat: number; lng: number; seq: number } | null;
+}) {
+  const map = useMap();
+  const hasCenteredOnRealLocationRef = useRef(false);
+  const hasUserInteractedRef = useRef(false);
+  const lastFocusVersionRef = useRef(0);
+  const lastStepSeqRef = useRef(0);
+
+  useEffect(() => {
+    const container = map.getContainer();
+    const markUserInteracted = () => {
+      hasUserInteractedRef.current = true;
+    };
+
+    map.on('dragstart', markUserInteracted);
+    map.on('zoomstart', markUserInteracted);
+    map.on('zoomend', markUserInteracted);
+    container.addEventListener('touchstart', markUserInteracted, { passive: true });
+    container.addEventListener('pointerdown', markUserInteracted, { passive: true });
+    container.addEventListener('wheel', markUserInteracted, { passive: true });
+
+    const resizeTimer = window.setTimeout(() => {
+      try {
+        map.invalidateSize({ animate: false });
+      } catch {}
+    }, 150);
+
+    return () => {
+      window.clearTimeout(resizeTimer);
+      map.off('dragstart', markUserInteracted);
+      map.off('zoomstart', markUserInteracted);
+      map.off('zoomend', markUserInteracted);
+      container.removeEventListener('touchstart', markUserInteracted);
+      container.removeEventListener('pointerdown', markUserInteracted);
+      container.removeEventListener('wheel', markUserInteracted);
+    };
+  }, [map]);
+
+  // Center ONCE on initial real coordinates if the driver hasn't touched or zoomed the map yet
+  useEffect(() => {
+    if (!center || typeof center[0] !== 'number' || typeof center[1] !== 'number' || isNaN(center[0]) || isNaN(center[1])) {
+      return;
+    }
+    if (hasUserInteractedRef.current || hasCenteredOnRealLocationRef.current) {
+      return;
+    }
+    if (!isDefaultCenter) {
+      hasCenteredOnRealLocationRef.current = true;
+      map.setView(center, map.getZoom() || zoom, { animate: false });
+    }
+  }, [center, zoom, isDefaultCenter, map]);
+
+  // Explicit one-time route framing ONLY when user clicks "OSM Optimized Route" or "Fit Route"
+  useEffect(() => {
+    if (focusVersion <= 0 || focusVersion === lastFocusVersionRef.current) return;
+    lastFocusVersionRef.current = focusVersion;
+    if (!focusPoints || focusPoints.length === 0) return;
+
+    const validPts = focusPoints.filter(
+      (p) => Array.isArray(p) && typeof p[0] === 'number' && typeof p[1] === 'number' && !isNaN(p[0]) && !isNaN(p[1])
+    );
+    if (validPts.length === 0) return;
+
+    hasUserInteractedRef.current = true;
+    hasCenteredOnRealLocationRef.current = true;
+
+    if (validPts.length === 1) {
+      map.setView(validPts[0], Math.max(map.getZoom(), 15), { animate: true });
+      return;
+    }
+
+    const bounds = L.latLngBounds(validPts);
+    if (bounds.isValid()) {
+      map.fitBounds(bounds, { padding: [48, 48], maxZoom: 16, animate: true });
+    }
+  }, [focusVersion, focusPoints, map]);
+
+  // Pan smoothly to a tapped turn-by-turn instruction step without resetting user zoom
+  useEffect(() => {
+    if (!stepFocusTarget || stepFocusTarget.seq <= 0 || stepFocusTarget.seq === lastStepSeqRef.current) return;
+    lastStepSeqRef.current = stepFocusTarget.seq;
+    hasUserInteractedRef.current = true;
+    map.panTo([stepFocusTarget.lat, stepFocusTarget.lng], { animate: true });
+  }, [stepFocusTarget, map]);
+
   return null;
 }
 
@@ -63,15 +328,27 @@ export default function DriverPortal() {
   const [restaurantProfiles, setRestaurantProfiles] = useState<UserProfile[]>([]);
   const [loading, setLoading] = useState(true);
   
-  // Persist online and tracking state
-  const [trackingActive, setTrackingActive] = useState(() => {
-    const saved = localStorage.getItem('driver_tracking_active');
-    return saved === 'true';
+  // Online and tracking states persist until manually changed by the driver in the Driver Portal
+  const [isOnline, setIsOnline] = useState<boolean>(() => {
+    try {
+      const stored = localStorage.getItem('driver_is_online');
+      if (stored !== null) return stored === 'true';
+      return Boolean(window.__driverSessionState?.isOnline);
+    } catch {
+      return false;
+    }
   });
-  
-  const [isOnline, setIsOnline] = useState(() => {
-    const saved = localStorage.getItem('driver_is_online');
-    return saved === 'true';
+
+  const [trackingActive, setTrackingActive] = useState<boolean>(() => {
+    try {
+      const onlineStored = localStorage.getItem('driver_is_online');
+      const isOnlineNow = onlineStored !== null ? onlineStored === 'true' : Boolean(window.__driverSessionState?.isOnline);
+      const stored = localStorage.getItem('driver_tracking_active');
+      if (stored !== null) return isOnlineNow && stored === 'true';
+      return Boolean(window.__driverSessionState?.isOnline && window.__driverSessionState?.trackingActive);
+    } catch {
+      return false;
+    }
   });
 
   const [confirmingOrderId, setConfirmingOrderId] = useState<string | null>(null);
@@ -83,13 +360,81 @@ export default function DriverPortal() {
   const [allDriverCompletedOrders, setAllDriverCompletedOrders] = useState<Order[]>([]);
   const [businessSettings, setBusinessSettings] = useState<BusinessSettings | null>(null);
 
+  // Cash on Delivery (COD) Handover PIN State
+  const [codHandoverPins, setCodHandoverPins] = useState<{ [orderId: string]: string }>({});
+  const [verifyingCodOrderId, setVerifyingCodOrderId] = useState<string | null>(null);
+
+  const handleConfirmCashHandover = async (order: Order) => {
+    const enteredPin = (codHandoverPins[order.id] || '').trim();
+    if (!enteredPin || enteredPin !== order.codHandoverPin) {
+      alert("Invalid Handover PIN! Please ask the restaurant staff for the 4-digit PIN displayed on their portal screen.");
+      return;
+    }
+
+    setVerifyingCodOrderId(order.id);
+    try {
+      await updateDoc(doc(db, 'orders', order.id), {
+        cashHandedOver: true,
+        cashHandedOverAt: new Date().toISOString(),
+        cashHandoverPinVerifiedByDriverId: user?.uid || profile?.uid || 'driver',
+        paymentStatus: 'completed'
+      });
+      alert("Cash handover successfully confirmed with restaurant!");
+    } catch (err) {
+      console.error("Error confirming cash handover:", err);
+      alert("Failed to confirm cash handover.");
+    } finally {
+      setVerifyingCodOrderId(null);
+    }
+  };
+
+  // In-App OSM / OSRM Route Guide State (no external OpenStreetMap redirects)
+  const [activeOsmGuide, setActiveOsmGuide] = useState<ActiveOsmGuide | null>(null);
+  const [isLoadingOsrmRoute, setIsLoadingOsrmRoute] = useState<boolean>(false);
+  const [osmGuideError, setOsmGuideError] = useState<string | null>(null);
+  const [isOsmGuideStepsOpen, setIsOsmGuideStepsOpen] = useState<boolean>(true);
+  const [activeGuideStepIdx, setActiveGuideStepIdx] = useState<number>(0);
+  const [routeFocusState, setRouteFocusState] = useState<{ version: number; points: [number, number][] | null }>({
+    version: 0,
+    points: null
+  });
+  const [stepFocusTarget, setStepFocusTarget] = useState<{ lat: number; lng: number; seq: number } | null>(null);
+  const [isRoutePanelCollapsed, setIsRoutePanelCollapsed] = useState<boolean>(false);
+  const [voiceNavEnabled, setVoiceNavEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('driver_voice_nav_enabled');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const voiceNavEnabledRef = useRef(voiceNavEnabled);
+  const spokenPreAlertStepRef = useRef<number>(-1);
+  const spokenTurnStepRef = useRef<number>(-1);
+
+  useEffect(() => {
+    voiceNavEnabledRef.current = voiceNavEnabled;
+    try {
+      localStorage.setItem('driver_voice_nav_enabled', String(voiceNavEnabled));
+    } catch {}
+    if (!voiceNavEnabled) {
+      stopVoiceGuidance();
+    }
+  }, [voiceNavEnabled]);
+
+  useEffect(() => {
+    return () => {
+      stopVoiceGuidance();
+    };
+  }, []);
+
   // Profile & Banking form state
   const [phoneInput, setPhoneInput] = useState('');
   const [bankNameInput, setBankNameInput] = useState('');
   const [accountHolderInput, setAccountHolderInput] = useState('');
   const [accountNumberInput, setAccountNumberInput] = useState('');
   const [branchCodeInput, setBranchCodeInput] = useState('');
-  const [vehicleType, setVehicleType] = useState<'car' | 'motorcycle'>('motorcycle');
+  const [vehicleType, setVehicleType] = useState<VehicleType>('motorcycle');
   const [prefOption1, setPrefOption1] = useState(false);
   const [prefOption2, setPrefOption2] = useState(false);
   const [prefOption3, setPrefOption3] = useState(false);
@@ -103,6 +448,125 @@ export default function DriverPortal() {
   const [agreementChecked, setAgreementChecked] = useState(false);
   const [submittingAgreement, setSubmittingAgreement] = useState(false);
   const [agreementError, setAgreementError] = useState('');
+  const [hasLocallyAcceptedAgreement, setHasLocallyAcceptedAgreement] = useState<boolean>(() => {
+    try {
+      if (typeof window !== 'undefined' && user?.uid) {
+        return localStorage.getItem(`crave_driver_agreement_${user.uid}`) === 'true' ||
+               sessionStorage.getItem(`crave_driver_agreement_${user.uid}`) === 'true';
+      }
+    } catch {}
+    return false;
+  });
+
+  // Driver "I'm Here" Arrival Notification State
+  const [arrivedNotifyingIds, setArrivedNotifyingIds] = useState<string[]>([]);
+  const [arrivalSuccessBanner, setArrivalSuccessBanner] = useState<string | null>(null);
+
+  // In-House Driver Session State
+  const [inHouseSession, setInHouseSession] = useState<{
+    driverId?: string;
+    restaurantId: string;
+    restaurantName: string;
+    driverEmail: string;
+    driverName: string;
+    driverPhone?: string;
+    vehicleType: string;
+    accessCode: string;
+  } | null>(() => {
+    try {
+      const saved = localStorage.getItem('in_house_driver_session');
+      return saved ? JSON.parse(saved) : null;
+    } catch {
+      return null;
+    }
+  });
+
+  const [showInHouseLoginModal, setShowInHouseLoginModal] = useState(false);
+  const [inHouseLoginEmail, setInHouseLoginEmail] = useState('');
+  const [inHouseLoginCode, setInHouseLoginCode] = useState('');
+  const [inHouseLoginError, setInHouseLoginError] = useState<string | null>(null);
+  const [isLoggingInInHouse, setIsLoggingInInHouse] = useState(false);
+
+  const handleInHouseLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!inHouseLoginEmail.trim() || !inHouseLoginCode.trim()) {
+      setInHouseLoginError('Please enter both Email and Access Code.');
+      return;
+    }
+
+    setIsLoggingInInHouse(true);
+    setInHouseLoginError(null);
+
+    const cleanEmail = inHouseLoginEmail.trim().toLowerCase();
+    const cleanCode = inHouseLoginCode.trim();
+
+    try {
+      const qInHouse = query(
+        collection(db, 'in_house_drivers'),
+        where('email', '==', cleanEmail),
+        where('accessCode', '==', cleanCode)
+      );
+      const snap = await getDocs(qInHouse);
+
+      let matchData: any = null;
+      if (!snap.empty) {
+        matchData = { id: snap.docs[0].id, ...snap.docs[0].data() };
+      } else {
+        const qR = query(collection(db, 'restaurants'));
+        const rSnap = await getDocs(qR);
+        for (const rDoc of rSnap.docs) {
+          const rData = rDoc.data() as Restaurant;
+          if (rData.inHouseDrivers && Array.isArray(rData.inHouseDrivers)) {
+            const matched = rData.inHouseDrivers.find(
+              d => d.email === cleanEmail && d.accessCode === cleanCode
+            );
+            if (matched) {
+              matchData = {
+                id: matched.id,
+                restaurantId: rDoc.id,
+                restaurantName: rData.name,
+                email: matched.email,
+                name: matched.name,
+                phone: matched.phone,
+                vehicleType: matched.vehicleType,
+                accessCode: matched.accessCode
+              };
+              break;
+            }
+          }
+        }
+      }
+
+      if (matchData) {
+        const session = {
+          driverId: matchData.id,
+          restaurantId: matchData.restaurantId,
+          restaurantName: matchData.restaurantName,
+          driverEmail: matchData.email,
+          driverName: matchData.name || 'In-House Driver',
+          driverPhone: matchData.phone,
+          vehicleType: matchData.vehicleType || 'bicycle',
+          accessCode: matchData.accessCode
+        };
+        setInHouseSession(session);
+        localStorage.setItem('in_house_driver_session', JSON.stringify(session));
+        setShowInHouseLoginModal(false);
+        setInHouseLoginEmail('');
+        setInHouseLoginCode('');
+      } else {
+        setInHouseLoginError('Invalid Email or Access Code. Please verify credentials with your restaurant manager.');
+      }
+    } catch (err: any) {
+      setInHouseLoginError(err.message || 'Login failed. Please try again.');
+    } finally {
+      setIsLoggingInInHouse(false);
+    }
+  };
+
+  const handleInHouseLogout = () => {
+    setInHouseSession(null);
+    localStorage.removeItem('in_house_driver_session');
+  };
 
   const handleToggleOption1 = (checked: boolean) => {
     if (checked) {
@@ -135,7 +599,7 @@ export default function DriverPortal() {
     }
   };
 
-  const handleVehicleTypeChange = (type: 'car' | 'motorcycle') => {
+  const handleVehicleTypeChange = (type: VehicleType) => {
     setVehicleType(type);
     if (type === 'car') {
       setPrefOption1(true);
@@ -165,6 +629,29 @@ export default function DriverPortal() {
       setAgreementPhone(prev => prev || profile.phone || '');
     }
   }, [profile]);
+
+  // Sync and persist local driver agreement state across reloads and wrapper sessions
+  useEffect(() => {
+    if (user?.uid) {
+      try {
+        const stored = localStorage.getItem(`crave_driver_agreement_${user.uid}`) ||
+                       sessionStorage.getItem(`crave_driver_agreement_${user.uid}`);
+        if (stored === 'true') {
+          setHasLocallyAcceptedAgreement(true);
+        }
+      } catch {}
+    }
+  }, [user?.uid]);
+
+  useEffect(() => {
+    if (profile?.driverAgreementAccepted && user?.uid) {
+      try {
+        localStorage.setItem(`crave_driver_agreement_${user.uid}`, 'true');
+        sessionStorage.setItem(`crave_driver_agreement_${user.uid}`, 'true');
+        setHasLocallyAcceptedAgreement(true);
+      } catch {}
+    }
+  }, [profile?.driverAgreementAccepted, user?.uid]);
 
   const handleSubmitAgreement = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -218,10 +705,10 @@ Collectively, the Platform and the Driver shall be referred to as the "Parties,"
 ------------------------------------------------------------------------
 2. COMPENSATION, PAYOUT STRUCTURE, AND LOGISTICS FEES
 ------------------------------------------------------------------------
-2.1 TRANSPARENT TRIP FEES: The Driver will be compensated per completed delivery based on the platform's transparent dynamic payout tiers. Base delivery fees range from R25.00 to R35.00 based on basket size, food volume, or delivery zone complexity.
-2.2 EXTRA DISTANCE SURCHARGE: To compensate for long-distance deliveries fairly, for every kilometer traveled beyond a 3.0-kilometer baseline from the merchant's location to the delivery address, the Driver shall earn an extra distance rate of R${(businessSettings?.deliveryPerKmRate || 6).toFixed(2)} per kilometer (calculated proportionally, e.g., an extra 1.5 km adds R${((businessSettings?.deliveryPerKmRate || 6) * 1.5).toFixed(2)}).
-2.3 100% TIPS & ZERO LOGISTICS COMMISSION: The Platform operates on a pro-driver logistics philosophy. The Platform does not charge any commission or service fee on the Driver's delivery earnings. The Driver keeps 100% of the delivery fees charged to the customer and 100% of any digital or cash customer tips.
-2.4 WEEKLY PAYOUT FREQUENCY: The Platform processes all completed digital delivery earnings and digital tips once a week on Tuesdays. Payouts will be remitted directly via Electronic Funds Transfer (EFT) into the Driver's verified South African bank account or cellular digital wallet. The Driver warrants that bank details provided are accurate and belong to the Driver.
+2.1 TRANSPARENT TRIP FEES: The Driver is compensated per completed delivery directly from the Platform's Delivery & Logistical Pricing Configuration set in the Owner Portal. Currently: Base Fee of R${effectiveDriverRates.baseFee.toFixed(2)} for the first 3.0 km (or R${effectiveDriverRates.fallbackFee.toFixed(2)} standard flat fee when GPS distance is unavailable).
+2.2 EXTRA DISTANCE SURCHARGE: For every kilometer traveled beyond the 3.0-kilometer baseline from the merchant's location to the delivery address, the Driver earns an extra distance rate of R${effectiveDriverRates.perKmRate.toFixed(2)} per kilometer (Formula: Base Fee + ((Distance - 3) * R${effectiveDriverRates.perKmRate.toFixed(2)})).
+2.3 PLATFORM SHARE (5%) & 85% TIPS: The Platform retains a 5% platform logistics fee from the Driver's delivery earnings (the Driver receives 95% of online delivery fees) and a 15% tip processing fee (the Driver keeps 85% of customer tips). For completed Cash on Delivery (COD) orders where the Driver collects the delivery fee in cash from the customer, the Platform deducts that 5% fee from the Driver's next Thursday online payout balance.
+2.4 WEEKLY PAYOUT FREQUENCY: The Platform processes all completed digital delivery earnings and digital tips weekly via the Thursday ERP/CSV batch EFT payout process. Payouts will be remitted directly into the Driver's verified South African bank account. The Driver warrants that bank details provided are accurate and belong to the Driver.
 2.5 CASH ON DELIVERY (COD) PROTOCOLS:
     a) The Driver may opt to accept cash-on-delivery orders, requiring them to collect cash from customers upon physical food hand-off.
     b) The Driver agrees to handle all cash collections with absolute integrity and care.
@@ -295,25 +782,47 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
 * Driver User ID: ${user.uid}
 ========================================================================`;
 
-      // Save the signed agreement document
-      await setDoc(doc(db, 'driver_agreements', user.uid), {
+      // 1. Immediately record optimistic local acceptance so the driver is never stuck behind the gate
+      setHasLocallyAcceptedAgreement(true);
+      setSubmittingAgreement(false);
+      try {
+        localStorage.setItem(`crave_driver_agreement_${user.uid}`, 'true');
+        sessionStorage.setItem(`crave_driver_agreement_${user.uid}`, 'true');
+      } catch {}
+
+      // 2. Notify native Expo wrapper if running inside React Native WebView
+      if (typeof window !== 'undefined' && (window as any).ReactNativeWebView?.postMessage) {
+        try {
+          (window as any).ReactNativeWebView.postMessage(JSON.stringify({
+            type: 'DRIVER_AGREEMENT_ACCEPTED',
+            driverId: user.uid,
+            driverName: agreementName
+          }));
+        } catch {}
+      }
+
+      // 3. Save to Firestore in background without blocking the UI (queued for 236lack@gmail.com Drive archival)
+      const sanitizedDriverName = agreementName.replace(/[^a-z0-9]/gi, '_').toLowerCase();
+      setDoc(doc(db, 'driver_agreements', user.uid), {
         driverId: user.uid,
+        driverEmail: user.email || '',
         fullName: agreementName,
         saIdNumber: agreementIdNumber,
         phone: agreementPhone,
         acceptedAt: new Date().toISOString(),
-        agreementText: agreementText
-      });
+        agreementText: agreementText,
+        contractFileName: `Driver_Contractor_Agreement_${sanitizedDriverName}.txt`,
+        driveArchiveStatus: 'pending_owner_drive_archive',
+        driveOwnerArchiveTargetEmail: '236lack@gmail.com'
+      }, { merge: true }).catch((err) => console.warn('Driver agreement write notice:', err));
 
-      // Update user profile
-      await updateDoc(doc(db, 'users', user.uid), {
-        driverAgreementAccepted: true
-      });
+      setDoc(doc(db, 'users', user.uid), {
+        driverAgreementAccepted: true,
+        driverAgreementAcceptedAt: new Date().toISOString()
+      }, { merge: true }).catch((err) => console.warn('User agreement update notice:', err));
 
     } catch (error) {
-      console.error('Error saving agreement:', error);
-      setAgreementError('Failed to save agreement. Please try again.');
-    } finally {
+      console.warn('Driver agreement background sync notice:', error);
       setSubmittingAgreement(false);
     }
   };
@@ -345,35 +854,95 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
     }
   };
 
+  const driverPricingConfig = useMemo<DeliveryPricingConfig>(() => ({
+    deliveryBaseFee: businessSettings?.deliveryBaseFee,
+    deliveryPerKmRate: businessSettings?.deliveryPerKmRate,
+    deliveryFee: businessSettings?.deliveryFee
+  }), [businessSettings?.deliveryBaseFee, businessSettings?.deliveryPerKmRate, businessSettings?.deliveryFee]);
+
+  const effectiveDriverRates = useMemo(
+    () => resolveEffectiveDeliveryRates(driverPricingConfig),
+    [driverPricingConfig]
+  );
+
   const earningsInfo = useMemo(() => {
-    if (!user?.uid) return { totalDue: 0, unpaidRunsCount: 0, unpaidOrdersCount: 0, allRuns: [], unpaidRuns: [], paidRuns: [] };
-    const perKm = businessSettings?.deliveryPerKmRate !== undefined ? businessSettings.deliveryPerKmRate : 6;
-    return calculateDriverDue(allDriverCompletedOrders, user.uid, perKm);
-  }, [allDriverCompletedOrders, user?.uid, businessSettings?.deliveryPerKmRate]);
+    if (!user?.uid) {
+      return {
+        totalDue: 0,
+        totalBasePayoutDue: 0,
+        totalExtraDistanceDue: 0,
+        totalGrossDeliveryDue: 0,
+        totalPlatformFeeDue: 0,
+        totalNetDeliveryDue: 0,
+        totalTipsDue: 0,
+        unpaidRunsCount: 0,
+        unpaidOrdersCount: 0,
+        allRuns: [],
+        unpaidRuns: [],
+        paidRuns: []
+      };
+    }
+    return calculateDriverDue(allDriverCompletedOrders, user.uid, driverPricingConfig);
+  }, [allDriverCompletedOrders, user?.uid, driverPricingConfig]);
+
+  const activeLocationDocId = useMemo(() => {
+    if (user?.uid) return user.uid;
+    if (inHouseSession) {
+      return `inhouse_${inHouseSession.restaurantId}_${inHouseSession.driverEmail.toLowerCase().replace(/[^a-z0-9]/g, '_')}`;
+    }
+    return null;
+  }, [user?.uid, inHouseSession]);
+
+  const activeDriverVehicleType = useMemo<VehicleType>(() => {
+    const raw = (inHouseSession?.vehicleType || vehicleType || profile?.vehicleType || 'motorcycle') as VehicleType;
+    return raw;
+  }, [inHouseSession?.vehicleType, vehicleType, profile?.vehicleType]);
 
   const activeOffer = useMemo(() => {
-    return orders.find(o => 
-      o.status === 'ready_for_collection' && 
-      o.assignmentCandidateId === user?.uid && 
-      o.assignmentStatus === 'offered'
-    );
-  }, [orders, user]);
+    const activeDriverEmail = inHouseSession?.driverEmail || user?.email || profile?.email;
+    const restrictToCrave = isOwnerAccount236(activeDriverEmail);
+    return orders.find(o => {
+      if (
+        (o.status !== 'preparing' && o.status !== 'ready_for_collection') ||
+        o.isCollection ||
+        o.orderType === 'collection' ||
+        o.assignmentStatus !== 'offered'
+      ) {
+        return false;
+      }
+      if (restrictToCrave && !isTheCraveRestaurant(o)) return false;
+      if (user?.uid && o.assignmentCandidateId === user.uid) return true;
+      if (activeLocationDocId && o.assignmentCandidateId === activeLocationDocId) return true;
+      if (inHouseSession) {
+        const ihEmail = inHouseSession.driverEmail.toLowerCase();
+        if (o.assignmentCandidateEmail?.toLowerCase() === ihEmail) return true;
+        if (o.assignmentCandidateId === inHouseSession.driverEmail || (inHouseSession.driverId && o.assignmentCandidateId === inHouseSession.driverId)) {
+          return true;
+        }
+      }
+      return false;
+    });
+  }, [orders, user?.uid, user?.email, profile?.email, activeLocationDocId, inHouseSession]);
 
   useEffect(() => {
     if (activeOffer && (isOnline || trackingActive)) {
-      playOrderAlarm("NEW DELIVERY OFFER AVAILABLE!");
+      playOrderAlarm("NEW DELIVERY OFFER AVAILABLE!", "/driver", "driver-portal");
     } else {
-      stopOrderAlarm();
+      stopOrderAlarm("driver-portal");
     }
     return () => {
-      stopOrderAlarm();
+      stopOrderAlarm("driver-portal");
     };
   }, [activeOffer, isOnline, trackingActive]);
 
   const handleAcceptOffer = async (orderId: string) => {
     try {
       const orderDoc = orders.find(o => o.id === orderId);
-      const vehicleType = profile?.vehicleType || 'motorcycle';
+      const effectiveVehicle = activeDriverVehicleType || 'motorcycle';
+      const acceptedDriverId = user?.uid || inHouseSession?.driverId || inHouseSession?.driverEmail || activeLocationDocId || '';
+      const acceptedDriverName = inHouseSession?.driverName || (profile?.firstName ? `${profile.firstName} ${profile.lastName || ''}`.trim() : user?.displayName) || 'Driver';
+      const acceptedDriverEmail = inHouseSession?.driverEmail || user?.email || profile?.email || '';
+
       if (orderDoc && orderDoc.batchId) {
         // It's a batch! Get all active orders in this batch
         const batchOrders = orders.filter(o => o.batchId === orderDoc.batchId && o.status !== 'cancelled' && o.status !== 'delivered');
@@ -385,7 +954,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
           return tA - tB;
         });
 
-        const maxAllowed = vehicleType === 'car' ? 3 : 2;
+        const maxAllowed = effectiveVehicle === 'car' ? 3 : 2;
         const toAccept = batchOrders.slice(0, maxAllowed);
         const toRemove = batchOrders.slice(maxAllowed);
 
@@ -394,9 +963,12 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
           const bo = toAccept[idx];
           const isFirst = idx === 0;
           await updateDoc(doc(db, 'orders', bo.id), {
-            driverId: user?.uid,
+            driverId: acceptedDriverId,
+            driverName: acceptedDriverName,
+            ...(acceptedDriverEmail ? { driverEmail: acceptedDriverEmail } : {}),
+            driverType: inHouseSession ? 'in_house' : 'platform_fleet',
             assignmentStatus: 'accepted',
-            driverVehicleType: vehicleType,
+            driverVehicleType: effectiveVehicle,
             driverPrefOption1: profile?.prefOption1 || false,
             driverPrefOption2: profile?.prefOption2 || false,
             driverPrefOption3: profile?.prefOption3 || false,
@@ -448,9 +1020,12 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
       } else {
         // Standard single order accept
         await updateDoc(doc(db, 'orders', orderId), {
-          driverId: user?.uid,
+          driverId: acceptedDriverId,
+          driverName: acceptedDriverName,
+          ...(acceptedDriverEmail ? { driverEmail: acceptedDriverEmail } : {}),
+          driverType: inHouseSession ? 'in_house' : 'platform_fleet',
           assignmentStatus: 'accepted',
-          driverVehicleType: vehicleType,
+          driverVehicleType: effectiveVehicle,
           driverPrefOption1: profile?.prefOption1 || false,
           driverPrefOption2: profile?.prefOption2 || false,
           driverPrefOption3: profile?.prefOption3 || false
@@ -465,10 +1040,12 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
     try {
       const orderToReject = orders.find(o => o.id === orderId);
       if (orderToReject) {
-        await updateDoc(doc(db, 'orders', orderId), {
-          assignmentStatus: 'rejected'
+        const rejectingDriverId =
+          orderToReject.assignmentCandidateId || activeLocationDocId || user?.uid || '';
+        await moveToNextDriver(db, orderToReject, {
+          reason: 'declined',
+          driverId: rejectingDriverId
         });
-        await moveToNextDriver(db, orderToReject);
       }
     } catch (error) {
       console.error('Error rejecting offer:', error);
@@ -482,117 +1059,96 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
     }
 
     const offerTime = new Date(activeOffer.assignmentOfferTime).getTime();
+    let timeoutTriggered = false;
     const updateCountdown = () => {
       const elapsed = Math.floor((Date.now() - offerTime) / 1000);
       const remaining = Math.max(0, 60 - elapsed);
       setOfferRemainingSeconds(remaining);
-      if (remaining <= 0) {
-        handleRejectOffer(activeOffer.id);
+      if (remaining <= 0 && !timeoutTriggered) {
+        timeoutTriggered = true;
+        void moveToNextDriver(db, activeOffer, { reason: 'timeout' });
       }
     };
 
     updateCountdown();
     const interval = setInterval(updateCountdown, 1000);
     return () => clearInterval(interval);
-  }, [activeOffer, orders]);
+  }, [activeOffer]);
 
   useEffect(() => {
     setIsMounted(true);
   }, []);
 
-  // Sync state to local storage
+  const trackingActiveRef = useRef(trackingActive);
   useEffect(() => {
-    localStorage.setItem('driver_tracking_active', trackingActive.toString());
-    window.dispatchEvent(new Event('driver_online_changed'));
+    trackingActiveRef.current = trackingActive;
   }, [trackingActive]);
 
+  // Synchronize state if toggled from another context
   useEffect(() => {
-    localStorage.setItem('driver_is_online', isOnline.toString());
-    window.dispatchEvent(new Event('driver_online_changed'));
-  }, [isOnline]);
-
-  // Sync availability status and Heartbeat
-  useEffect(() => {
-    if (!user) return;
-    
-    const updateStatus = async () => {
+    const handleSync = () => {
       try {
-        await setDoc(doc(db, 'driver_locations', user.uid), {
-          driverId: user.uid,
-          driverName: user.displayName || 'Driver',
-          status: isOnline ? 'online' : 'offline',
-          lastUpdated: serverTimestamp()
-        }, { merge: true });
-      } catch (error) {
-        console.error('Error updating availability:', error);
-      }
+        const onlineStored = localStorage.getItem('driver_is_online');
+        const onlineNow = onlineStored !== null ? onlineStored === 'true' : Boolean(window.__driverSessionState?.isOnline);
+        const trackStored = localStorage.getItem('driver_tracking_active');
+        const trackingNow = onlineNow && (trackStored !== null ? trackStored === 'true' : Boolean(window.__driverSessionState?.trackingActive));
+        setIsOnline(onlineNow);
+        setTrackingActive(trackingNow);
+      } catch {}
     };
 
-    updateStatus();
-
-    // Heartbeat every 2 minutes if online to prevent status from appearing stale
-    let heartbeat: any = null;
-    if (isOnline) {
-      heartbeat = setInterval(updateStatus, 120000);
-    }
-
+    window.addEventListener('driver_online_changed', handleSync);
     return () => {
-      if (heartbeat) clearInterval(heartbeat);
+      window.removeEventListener('driver_online_changed', handleSync);
     };
-  }, [user, isOnline]);
+  }, []);
 
-  // Real-time location tracking & Broadcasting
+  const handleToggleOnline = () => {
+    const nextOnline = !isOnline;
+    // When going online, automatically start tracking; when going offline, stop tracking
+    const nextTracking = nextOnline;
+    setIsOnline(nextOnline);
+    setTrackingActive(nextTracking);
+    if (!nextOnline) {
+      setCurrentPos(null);
+    }
+    try {
+      localStorage.setItem('driver_is_online', String(nextOnline));
+      localStorage.setItem('driver_tracking_active', String(nextTracking));
+    } catch {}
+    window.__driverSessionState = {
+      isOnline: nextOnline,
+      trackingActive: nextTracking
+    };
+    window.dispatchEvent(new Event('driver_online_changed'));
+  };
+
+  const handleToggleTracking = () => {
+    if (!isOnline) return;
+    const nextTracking = !trackingActive;
+    setTrackingActive(nextTracking);
+    if (!nextTracking) {
+      setCurrentPos(null);
+    }
+    try {
+      localStorage.setItem('driver_tracking_active', String(nextTracking));
+    } catch {}
+    window.__driverSessionState = {
+      isOnline,
+      trackingActive: nextTracking
+    };
+    window.dispatchEvent(new Event('driver_online_changed'));
+  };
+
+  // Screen Wake Lock when tracking is active
   useEffect(() => {
-    if (!user || !isOnline) return;
+    if (!trackingActive || !isOnline) return;
 
-    let lastUpdate = 0;
-    const UPDATE_INTERVAL = 5000; // Update Firestore every 5 seconds
-
-    const watchId = navigator.geolocation.watchPosition(
-      async (position) => {
-        const { latitude, longitude, heading, speed } = position.coords;
-        setCurrentPos([latitude, longitude]);
-        
-        const now = Date.now();
-        if (trackingActive && (now - lastUpdate >= UPDATE_INTERVAL)) {
-          try {
-            await setDoc(doc(db, 'driver_locations', user.uid), {
-              driverId: user.uid,
-              driverName: user.displayName || 'Driver',
-              lat: latitude,
-              lng: longitude,
-              heading: heading || 0,
-              speed: speed || 0,
-              status: 'online',
-              lastUpdated: serverTimestamp()
-            }, { merge: true });
-            lastUpdate = now;
-          } catch (error) {
-            console.error('Error updating driver location:', error);
-          }
-        }
-      },
-      (error) => {
-        console.error('Geolocation error:', error);
-        // Handle specific errors like permission denied
-        if (error.code === error.PERMISSION_DENIED) {
-          setTrackingActive(false);
-        }
-      },
-      { 
-        enableHighAccuracy: true, 
-        timeout: 10000, 
-        maximumAge: 0 
-      }
-    );
-
-    // Optional: Wake Lock to keep tracking active in background
     let wakeLock: any = null;
     const requestWakeLock = async () => {
       try {
-        if ('wakeLock' in navigator && trackingActive) {
+        if ('wakeLock' in navigator) {
           wakeLock = await (navigator as any).wakeLock.request('screen');
-          console.log('Wake Lock acquired');
         }
       } catch (err: any) {
         if (err.name === 'NotAllowedError') {
@@ -603,26 +1159,210 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
       }
     };
 
-    if (trackingActive) {
-      requestWakeLock();
-    }
+    requestWakeLock();
 
-    // Re-acquire wake lock when page becomes visible again
     const handleVisibilityChange = () => {
-      if (wakeLock !== null && document.visibilityState === 'visible' && trackingActive) {
+      if (wakeLock !== null && document.visibilityState === 'visible') {
         requestWakeLock();
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
-      navigator.geolocation.clearWatch(watchId);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (wakeLock) {
-        wakeLock.release();
+        try { wakeLock.release(); } catch (e) {}
       }
     };
-  }, [user, trackingActive, isOnline]);
+  }, [trackingActive, isOnline]);
+
+  // Sync availability status and Heartbeat
+  useEffect(() => {
+    if (!activeLocationDocId) return;
+
+    const resolvedName =
+      inHouseSession?.driverName ||
+      (profile?.firstName ? `${profile.firstName} ${profile.lastName || ''}`.trim() : user?.displayName) ||
+      'Driver';
+    const resolvedEmail = (inHouseSession?.driverEmail || user?.email || profile?.email || '').toLowerCase();
+
+    const updateStatus = async () => {
+      try {
+        const payload: any = {
+          driverId: activeLocationDocId,
+          driverName: resolvedName,
+          vehicleType: activeDriverVehicleType,
+          ...(resolvedEmail ? { driverEmail: resolvedEmail } : {}),
+          ...(inHouseSession ? {
+            inHouseRestaurantId: inHouseSession.restaurantId,
+            inHouseDriverId: inHouseSession.driverId || inHouseSession.driverEmail,
+            isInHouseDriver: true
+          } : {}),
+          status: isOnline ? 'online' : 'offline',
+          trackingActive: isOnline && trackingActive,
+          lastUpdated: serverTimestamp()
+        };
+        if (isOnline && trackingActive && currentPos && currentPos[0] !== 0 && currentPos[1] !== 0) {
+          payload.lat = currentPos[0];
+          payload.lng = currentPos[1];
+          payload.locationUpdatedAt = serverTimestamp();
+        }
+        await setDoc(doc(db, 'driver_locations', activeLocationDocId), payload, { merge: true });
+      } catch (error) {
+        console.error('Error updating availability:', error);
+      }
+    };
+
+    updateStatus();
+
+    // Heartbeat every 90 seconds if online to prevent status from appearing stale
+    let heartbeat: any = null;
+    if (isOnline) {
+      heartbeat = setInterval(updateStatus, 90000);
+    }
+
+    const handleResumeOrVisible = () => {
+      if (isOnline) {
+        updateStatus();
+      }
+    };
+    document.addEventListener('visibilitychange', handleResumeOrVisible);
+    window.addEventListener('nativeAppResume', handleResumeOrVisible);
+    window.addEventListener('focus', handleResumeOrVisible);
+
+    return () => {
+      if (heartbeat) clearInterval(heartbeat);
+      document.removeEventListener('visibilitychange', handleResumeOrVisible);
+      window.removeEventListener('nativeAppResume', handleResumeOrVisible);
+      window.removeEventListener('focus', handleResumeOrVisible);
+    };
+  }, [activeLocationDocId, isOnline, trackingActive, currentPos, activeDriverVehicleType, inHouseSession, user?.displayName, user?.email, profile?.firstName, profile?.lastName, profile?.email]);
+
+  // Real-time location tracking & Broadcasting ONLY when both Online and Tracking are explicitly toggled ON
+  useEffect(() => {
+    if (!activeLocationDocId || !isOnline || !trackingActive) return;
+
+    let lastUpdate = 0;
+    const UPDATE_INTERVAL = 5000; // Update Firestore every 5 seconds
+    const resolvedName =
+      inHouseSession?.driverName ||
+      (profile?.firstName ? `${profile.firstName} ${profile.lastName || ''}`.trim() : user?.displayName) ||
+      'Driver';
+    const resolvedEmail = (inHouseSession?.driverEmail || user?.email || profile?.email || '').toLowerCase();
+
+    // Immediate resilient location check once driver manually enables tracking
+    getCurrentDeviceLocation({ enableHighAccuracy: true, timeoutMs: 8000 })
+      .then(async (res) => {
+        if (!trackingActiveRef.current) return;
+        if (res.source !== 'default' && res.lat !== 0 && res.lng !== 0) {
+          setCurrentPos([res.lat, res.lng]);
+          await setDoc(doc(db, 'driver_locations', activeLocationDocId), {
+            driverId: activeLocationDocId,
+            driverName: resolvedName,
+            vehicleType: activeDriverVehicleType,
+            ...(resolvedEmail ? { driverEmail: resolvedEmail } : {}),
+            ...(inHouseSession ? {
+              inHouseRestaurantId: inHouseSession.restaurantId,
+              inHouseDriverId: inHouseSession.driverId || inHouseSession.driverEmail,
+              isInHouseDriver: true
+            } : {}),
+            lat: res.lat,
+            lng: res.lng,
+            heading: 0,
+            speed: 0,
+            status: 'online',
+            trackingActive: true,
+            locationUpdatedAt: serverTimestamp(),
+            lastUpdated: serverTimestamp()
+          }, { merge: true });
+        } else if (profile?.location?.lat && profile?.location?.lng && profile.location.lat !== 0 && profile.location.lng !== 0) {
+          setCurrentPos([profile.location.lat, profile.location.lng]);
+        }
+      })
+      .catch(() => {});
+
+    const handleNativeLocationMsg = (event: MessageEvent) => {
+      if (!trackingActiveRef.current) return;
+      try {
+        const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
+        if (
+          data &&
+          (data.type === 'NATIVE_LOCATION' || data.type === 'BACKGROUND_LOCATION') &&
+          typeof data.lat === 'number' &&
+          typeof data.lng === 'number'
+        ) {
+          setCurrentPos([data.lat, data.lng]);
+        }
+      } catch {}
+    };
+    window.addEventListener('message', handleNativeLocationMsg);
+
+    const handleDriverLocationUpdate = (event: any) => {
+      if (!trackingActiveRef.current) return;
+      if (event.detail && typeof event.detail.lat === 'number' && typeof event.detail.lng === 'number') {
+        setCurrentPos([event.detail.lat, event.detail.lng]);
+      }
+    };
+    window.addEventListener('driver_location_update', handleDriverLocationUpdate);
+
+    const watchId = navigator.geolocation.watchPosition(
+      async (position) => {
+        if (!trackingActiveRef.current) return;
+        const { latitude, longitude, heading, speed } = position.coords;
+        setCurrentPos([latitude, longitude]);
+        
+        const now = Date.now();
+        if (now - lastUpdate >= UPDATE_INTERVAL) {
+          try {
+            await setDoc(doc(db, 'driver_locations', activeLocationDocId), {
+              driverId: activeLocationDocId,
+              driverName: resolvedName,
+              vehicleType: activeDriverVehicleType,
+              ...(resolvedEmail ? { driverEmail: resolvedEmail } : {}),
+              ...(inHouseSession ? {
+                inHouseRestaurantId: inHouseSession.restaurantId,
+                inHouseDriverId: inHouseSession.driverId || inHouseSession.driverEmail,
+                isInHouseDriver: true
+              } : {}),
+              lat: latitude,
+              lng: longitude,
+              heading: heading || 0,
+              speed: speed || 0,
+              status: 'online',
+              trackingActive: true,
+              locationUpdatedAt: serverTimestamp(),
+              lastUpdated: serverTimestamp()
+            }, { merge: true });
+            lastUpdate = now;
+          } catch (error) {
+            console.error('Error updating driver location:', error);
+          }
+        }
+      },
+      (error) => {
+        console.warn('Geolocation watch notice:', error.message);
+        if (error.code === error.PERMISSION_DENIED) {
+          setTrackingActive(false);
+          try {
+            localStorage.setItem('driver_tracking_active', 'false');
+          } catch {}
+          window.__driverSessionState = { isOnline, trackingActive: false };
+          window.dispatchEvent(new Event('driver_online_changed'));
+        }
+      },
+      { 
+        enableHighAccuracy: true, 
+        timeout: 15000, 
+        maximumAge: 10000 
+      }
+    );
+
+    return () => {
+      window.removeEventListener('message', handleNativeLocationMsg);
+      window.removeEventListener('driver_location_update', handleDriverLocationUpdate);
+      navigator.geolocation.clearWatch(watchId);
+    };
+  }, [activeLocationDocId, isOnline, trackingActive, activeDriverVehicleType, inHouseSession]);
 
   useEffect(() => {
     const q = query(
@@ -699,10 +1439,37 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
 
   // Calculate unique restaurants to visit for pickup
   const pickUpPoints = useMemo(() => {
-    const ordersToPickUp = orders.filter(o => 
-      (o.status === 'ready_for_collection' || o.status === 'preparing') && 
-      o.driverId === user?.uid
-    );
+    const ordersToPickUp = orders.filter(o => {
+      if (o.isCollection || o.orderType === 'collection' || o.status === 'ready_for_pickup') {
+        return false;
+      }
+      const isPreparingOrReady = (o.status === 'ready_for_collection' || o.status === 'preparing');
+      if (inHouseSession) {
+        if (!isPreparingOrReady || o.restaurantId !== inHouseSession.restaurantId) return false;
+        const ihEmail = inHouseSession.driverEmail.toLowerCase();
+        if (o.driverEmail && o.driverEmail.toLowerCase() === ihEmail) return true;
+        if (o.driverId && (o.driverId === inHouseSession.driverId || o.driverId === inHouseSession.driverEmail || (user?.uid && o.driverId === user.uid))) {
+          return true;
+        }
+        if (o.driverId || o.driverEmail) return false;
+        if (o.dispatchedToPlatformDriver || o.driverType === 'platform_fleet') return false;
+        if (o.assignmentStatus === 'offered' && o.assignmentCandidateId) {
+          const matchesCandidate =
+            o.assignmentCandidateId === inHouseSession.driverId ||
+            o.assignmentCandidateId === inHouseSession.driverEmail ||
+            o.assignmentCandidateId === activeLocationDocId ||
+            o.assignmentCandidateEmail?.toLowerCase() === ihEmail;
+          if (!matchesCandidate) return false;
+        }
+        if (normalizeVehicleType(inHouseSession.vehicleType) === 'bicycle') {
+          const rest = restaurants.find(r => r.id === o.restaurantId);
+          const restLoc = o.pickupLocation || { lat: rest?.lat || 0, lng: rest?.lng || 0 };
+          if (getEffectiveDeliveryDistanceKm(o, restLoc) > 3) return false;
+        }
+        return true;
+      }
+      return isPreparingOrReady && o.driverId === user?.uid;
+    });
     if (ordersToPickUp.length === 0) return [];
     
     const restaurantIds = [...new Set(ordersToPickUp.map(o => o.restaurantId))].filter(Boolean);
@@ -729,12 +1496,26 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
         orders: ordersAtRest
       };
     });
-  }, [orders, restaurants, restaurantProfiles, user]);
+  }, [orders, restaurants, restaurantProfiles, user, inHouseSession]);
 
   // Active deliveries (already picked up)
   const activeDeliveries = useMemo(() => {
-    return orders.filter(o => o.status === 'out_for_delivery' && o.driverId === user?.uid);
-  }, [orders, user]);
+    return orders.filter(o => {
+      if (o.isCollection || o.orderType === 'collection') {
+        return false;
+      }
+      if (inHouseSession) {
+        if (o.status !== 'out_for_delivery' || o.restaurantId !== inHouseSession.restaurantId) return false;
+        const ihEmail = inHouseSession.driverEmail.toLowerCase();
+        if (o.driverEmail && o.driverEmail.toLowerCase() === ihEmail) return true;
+        if (o.driverId && (o.driverId === inHouseSession.driverId || o.driverId === inHouseSession.driverEmail || (user?.uid && o.driverId === user.uid))) {
+          return true;
+        }
+        return !o.driverId && !o.driverEmail;
+      }
+      return o.status === 'out_for_delivery' && o.driverId === user?.uid;
+    });
+  }, [orders, user, inHouseSession]);
 
   // Nearest Neighbor Route Optimization
   const optimizedOrders = useMemo(() => {
@@ -769,41 +1550,371 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
     return optimized;
   }, [activeDeliveries, currentPos]);
 
+  const currentLat = currentPos?.[0];
+  const currentLng = currentPos?.[1];
+  const firstOrderLat = orders[0]?.location?.lat;
+  const firstOrderLng = orders[0]?.location?.lng;
+  const hasRealMapCenter = Boolean(
+    (typeof currentLat === 'number' && !isNaN(currentLat) && typeof currentLng === 'number' && !isNaN(currentLng)) ||
+    (typeof firstOrderLat === 'number' && !isNaN(firstOrderLat) && typeof firstOrderLng === 'number' && !isNaN(firstOrderLng))
+  );
+
   const mapCenter: [number, number] = useMemo(() => {
-    if (currentPos && typeof currentPos[0] === 'number' && !isNaN(currentPos[0])) return currentPos;
-    if (orders.length > 0 && orders[0].location && typeof orders[0].location.lat === 'number' && !isNaN(orders[0].location.lat)) {
-      return [orders[0].location.lat, orders[0].location.lng];
+    if (typeof currentLat === 'number' && !isNaN(currentLat) && typeof currentLng === 'number' && !isNaN(currentLng)) {
+      return [currentLat, currentLng];
+    }
+    if (typeof firstOrderLat === 'number' && !isNaN(firstOrderLat) && typeof firstOrderLng === 'number' && !isNaN(firstOrderLng)) {
+      return [firstOrderLat, firstOrderLng];
     }
     return [-25.7479, 28.2293]; // Default to Pretoria/Gauteng region
-  }, [currentPos, orders]);
+  }, [currentLat, currentLng, firstOrderLat, firstOrderLng]);
+
+  const buildAndShowOsmGuide = async (
+    requestedMode: 'auto' | 'pickup' | 'delivery' | 'combined' = 'auto',
+    specificPickup?: { id: string; name: string; address?: string; lat: number; lng: number }
+  ) => {
+    setOsmGuideError(null);
+    setIsLoadingOsrmRoute(true);
+
+    // Unlock browser speechSynthesis synchronously on click gesture for iOS/Android Safari
+    if (voiceNavEnabledRef.current && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+        const primer = new SpeechSynthesisUtterance(' ');
+        primer.volume = 0;
+        window.speechSynthesis.speak(primer);
+      } catch {}
+    }
+
+    try {
+      // Gather valid pickup stops (ordered nearest-neighbor from start if available)
+      const rawPickupStops: OsmGuideStop[] = specificPickup
+        ? [{
+            id: specificPickup.id,
+            kind: 'pickup',
+            label: `Pickup: ${specificPickup.name}`,
+            sublabel: specificPickup.address || 'Restaurant pickup point',
+            lat: specificPickup.lat,
+            lng: specificPickup.lng
+          }]
+        : pickUpPoints
+            .filter(p => typeof p.lat === 'number' && !isNaN(p.lat) && typeof p.lng === 'number' && !isNaN(p.lng))
+            .map(p => ({
+              id: p.id,
+              kind: 'pickup' as const,
+              label: `Pickup: ${p.name}`,
+              sublabel: `${p.orderCount} order${p.orderCount > 1 ? 's' : ''} • ${p.address}`,
+              lat: p.lat!,
+              lng: p.lng!
+            }));
+
+      const rawDeliveryStops: OsmGuideStop[] = optimizedOrders
+        .filter(o => o.location && typeof o.location.lat === 'number' && !isNaN(o.location.lat) && typeof o.location.lng === 'number' && !isNaN(o.location.lng))
+        .map((o, idx) => ({
+          id: o.id,
+          kind: 'delivery' as const,
+          label: `Drop-off #${idx + 1}: ${o.customerName}`,
+          sublabel: o.location.address || o.location.postalCode || 'Customer destination',
+          lat: o.location.lat,
+          lng: o.location.lng
+        }));
+
+      let mode: 'pickup' | 'delivery' | 'combined' = 'delivery';
+      if (requestedMode === 'pickup') mode = 'pickup';
+      else if (requestedMode === 'delivery') mode = 'delivery';
+      else if (requestedMode === 'combined') mode = 'combined';
+      else {
+        if (rawPickupStops.length > 0 && rawDeliveryStops.length > 0) mode = 'combined';
+        else if (rawPickupStops.length > 0) mode = 'pickup';
+        else mode = 'delivery';
+      }
+
+      // Resolve driver start position (use currentPos if live, otherwise quick device fix, else fallback)
+      let startPos: [number, number] | null = currentPos && !isNaN(currentPos[0]) && !isNaN(currentPos[1]) ? currentPos : null;
+      if (!startPos) {
+        try {
+          const loc = await getCurrentDeviceLocation({ enableHighAccuracy: true, timeoutMs: 3500 });
+          if (loc && loc.source !== 'default' && loc.lat !== 0 && loc.lng !== 0) {
+            startPos = [loc.lat, loc.lng];
+            setCurrentPos(startPos);
+          }
+        } catch {}
+      }
+
+      // Sort pickup stops nearest-neighbor when > 1
+      let orderedPickups = [...rawPickupStops];
+      if (!specificPickup && orderedPickups.length > 1) {
+        const refLat = startPos?.[0] ?? mapCenter[0];
+        const refLng = startPos?.[1] ?? mapCenter[1];
+        const unvisited = [...orderedPickups];
+        orderedPickups = [];
+        let curLat = refLat;
+        let curLng = refLng;
+        while (unvisited.length > 0) {
+          let bestIdx = 0;
+          let bestDist = Infinity;
+          unvisited.forEach((s, i) => {
+            const d = Math.hypot(s.lat - curLat, s.lng - curLng);
+            if (d < bestDist) {
+              bestDist = d;
+              bestIdx = i;
+            }
+          });
+          const chosen = unvisited.splice(bestIdx, 1)[0];
+          orderedPickups.push(chosen);
+          curLat = chosen.lat;
+          curLng = chosen.lng;
+        }
+      }
+
+      let stops: OsmGuideStop[] = [];
+      if (mode === 'pickup') stops = orderedPickups;
+      else if (mode === 'delivery') stops = rawDeliveryStops;
+      else stops = [...orderedPickups, ...rawDeliveryStops];
+
+      if (stops.length === 0) {
+        setOsmGuideError('No pickup or delivery coordinates found for an active order yet.');
+        setViewMode('map');
+        return;
+      }
+
+      const originPoint: [number, number] = startPos || (hasRealMapCenter ? mapCenter : [stops[0].lat, stops[0].lng]);
+      const waypoints: [number, number][] = startPos
+        ? [originPoint, ...stops.map(s => [s.lat, s.lng] as [number, number])]
+        : stops.length >= 2
+          ? stops.map(s => [s.lat, s.lng] as [number, number])
+          : [originPoint, [stops[0].lat, stops[0].lng]];
+
+      // Deduplicate consecutive identical points so OSRM doesn't return 0-distance degenerate legs when start == stop
+      const dedupedWaypoints = waypoints.filter((pt, idx) => {
+        if (idx === 0) return true;
+        const prev = waypoints[idx - 1];
+        return Math.abs(pt[0] - prev[0]) > 0.00005 || Math.abs(pt[1] - prev[1]) > 0.00005;
+      });
+
+      const coordString = dedupedWaypoints.map(pt => `${pt[1]},${pt[0]}`).join(';');
+
+      let routeData: any = null;
+      if (dedupedWaypoints.length >= 2) {
+        const osrmUrls = [
+          `https://router.project-osrm.org/route/v1/driving/${coordString}?overview=full&geometries=geojson&steps=true`,
+          `https://routing.openstreetmap.de/routed-car/route/v1/driving/${coordString}?overview=full&geometries=geojson&steps=true`
+        ];
+        for (const url of osrmUrls) {
+          try {
+            const resp = await fetch(url);
+            if (!resp.ok) continue;
+            const json = await resp.json();
+            if (json?.routes?.[0]?.geometry?.coordinates?.length) {
+              routeData = json.routes[0];
+              break;
+            }
+          } catch {}
+        }
+      }
+
+      let coordinates: [number, number][] = [];
+      let distanceKm = 0;
+      let durationMins = 0;
+      let steps: OsmGuideStep[] = [];
+      let isStraightLineFallback = false;
+
+      if (routeData) {
+        coordinates = routeData.geometry.coordinates.map((pt: [number, number]) => [pt[1], pt[0]]);
+        distanceKm = +(routeData.distance / 1000).toFixed(2);
+        durationMins = Math.max(1, Math.round(routeData.duration / 60));
+
+        const legs = Array.isArray(routeData.legs) ? routeData.legs : [];
+        let stepCounter = 0;
+        legs.forEach((leg: any, legIdx: number) => {
+          const destStop = stops[startPos ? legIdx : Math.min(legIdx + 1, stops.length - 1)] || stops[stops.length - 1];
+          const rawSteps = Array.isArray(leg.steps) ? leg.steps : [];
+          rawSteps.forEach((s: any) => {
+            const loc = Array.isArray(s?.maneuver?.location)
+              ? ([s.maneuver.location[1], s.maneuver.location[0]] as [number, number])
+              : [destStop.lat, destStop.lng] as [number, number];
+            steps.push({
+              index: stepCounter++,
+              instruction: formatOsrmManeuver(s, destStop?.label),
+              streetName: s?.name || '',
+              distanceMeters: s?.distance || 0,
+              durationSeconds: s?.duration || 0,
+              maneuverType: s?.maneuver?.type || 'continue',
+              maneuverModifier: s?.maneuver?.modifier,
+              location: loc
+            });
+          });
+        });
+      } else {
+        // Resilient straight-line OSM guide fallback if OSRM server is temporarily unreachable
+        isStraightLineFallback = true;
+        coordinates = dedupedWaypoints.length >= 2 ? dedupedWaypoints : [[stops[0].lat, stops[0].lng]];
+        let totalMeters = 0;
+        const fallbackSteps: OsmGuideStep[] = [];
+        stops.forEach((s, idx) => {
+          const prev = idx === 0 ? originPoint : [stops[idx - 1].lat, stops[idx - 1].lng];
+          const segDistKm =
+            L.latLng(prev[0], prev[1]).distanceTo(L.latLng(s.lat, s.lng)) / 1000;
+          const segMeters = Math.round(segDistKm * 1000);
+          totalMeters += segMeters;
+          fallbackSteps.push({
+            index: idx,
+            instruction: `Head toward ${s.label}`,
+            streetName: s.sublabel,
+            distanceMeters: segMeters,
+            durationSeconds: Math.round((segDistKm / 35) * 3600),
+            maneuverType: idx === stops.length - 1 ? 'arrive' : 'continue',
+            location: [s.lat, s.lng]
+          });
+        });
+        distanceKm = +(totalMeters / 1000).toFixed(2);
+        durationMins = Math.max(1, Math.round((distanceKm / 35) * 60));
+        steps = fallbackSteps;
+      }
+
+      const title = specificPickup
+        ? `Pickup: ${specificPickup.name}`
+        : mode === 'pickup'
+          ? `OSM Pickup Guide (${stops.length} stop${stops.length > 1 ? 's' : ''})`
+          : mode === 'combined'
+            ? `OSM Full Trip (${orderedPickups.length} Pickup → ${rawDeliveryStops.length} Delivery)`
+            : `OSM Delivery Guide (${stops.length} stop${stops.length > 1 ? 's' : ''})`;
+
+      setActiveOsmGuide({
+        mode,
+        title,
+        coordinates,
+        distanceKm,
+        durationMins,
+        stops,
+        steps,
+        targetRestaurantId: specificPickup?.id || (mode === 'pickup' && stops[0]?.kind === 'pickup' ? stops[0].id : undefined),
+        isStraightLineFallback
+      });
+      setActiveGuideStepIdx(0);
+      setIsOsmGuideStepsOpen(true);
+      setViewMode('map');
+      spokenPreAlertStepRef.current = -1;
+      spokenTurnStepRef.current = 0;
+
+      if (voiceNavEnabledRef.current && steps.length > 0) {
+        const firstStopLabel = stops[0]?.label || 'your destination';
+        const firstInstruction = steps[0]?.instruction || '';
+        const nextInstruction = steps[1]?.instruction
+          ? ` In ${formatSpokenDistance(steps[0].distanceMeters)}, ${steps[1].instruction}.`
+          : '';
+        speakNavigationInstruction(
+          `Starting navigation to ${firstStopLabel}. ${distanceKm} kilometers, about ${durationMins} minutes. ${firstInstruction}.${nextInstruction}`,
+          true
+        );
+      }
+
+      const allFocusPts: [number, number][] = [
+        ...coordinates,
+        ...stops.map(s => [s.lat, s.lng] as [number, number])
+      ];
+      setRouteFocusState(prev => ({ version: prev.version + 1, points: allFocusPts }));
+    } catch (err) {
+      console.error('In-app OSM guide error:', err);
+      setOsmGuideError('Unable to build OSM route right now. Please check connection and try again.');
+    } finally {
+      setIsLoadingOsrmRoute(false);
+    }
+  };
+
+  // Live GPS Turn-by-Turn Voice Guidance Loop (auto-advances turns and calls out maneuvers)
+  useEffect(() => {
+    if (!activeOsmGuide || !currentPos || activeOsmGuide.steps.length === 0) return;
+
+    const steps = activeOsmGuide.steps;
+    const idx = Math.min(activeGuideStepIdx, steps.length - 1);
+    const currStep = steps[idx];
+    if (!currStep) return;
+
+    const driverLatLng = L.latLng(currentPos[0], currentPos[1]);
+
+    // Move off the initial "depart" step once the driver starts moving or nears step 1
+    if (idx === 0 && currStep.maneuverType === 'depart' && steps.length > 1) {
+      const distFromOrigin = driverLatLng.distanceTo(L.latLng(currStep.location[0], currStep.location[1]));
+      const distToTurn1 = driverLatLng.distanceTo(L.latLng(steps[1].location[0], steps[1].location[1]));
+      if (distFromOrigin > 30 || distToTurn1 <= 260) {
+        setActiveGuideStepIdx(1);
+        if (voiceNavEnabledRef.current && spokenPreAlertStepRef.current !== 1 && distToTurn1 > 55) {
+          spokenPreAlertStepRef.current = 1;
+          speakNavigationInstruction(
+            `In ${formatSpokenDistance(distToTurn1)}, ${steps[1].instruction}`,
+            true
+          );
+        }
+      }
+      return;
+    }
+
+    const distToStep = driverLatLng.distanceTo(L.latLng(currStep.location[0], currStep.location[1]));
+
+    // Pre-alert voice callout ~250m before upcoming turn
+    if (
+      distToStep <= 250 &&
+      distToStep > 60 &&
+      spokenPreAlertStepRef.current !== idx &&
+      currStep.maneuverType !== 'depart'
+    ) {
+      spokenPreAlertStepRef.current = idx;
+      if (voiceNavEnabledRef.current) {
+        speakNavigationInstruction(
+          `In ${formatSpokenDistance(distToStep)}, ${currStep.instruction}`,
+          true
+        );
+      }
+    }
+
+    // Immediate maneuver callout within ~55m of turn or arrival
+    if (distToStep <= 55 && spokenTurnStepRef.current !== idx) {
+      spokenTurnStepRef.current = idx;
+      if (voiceNavEnabledRef.current) {
+        const prompt = currStep.maneuverType === 'arrive'
+          ? currStep.instruction
+          : `${currStep.instruction} now`;
+        speakNavigationInstruction(prompt, true);
+      }
+    }
+
+    // Completed maneuver (<28m): advance to next step and announce distance to next turn
+    if (distToStep <= 28 && idx < steps.length - 1) {
+      const nextIdx = idx + 1;
+      const nextStep = steps[nextIdx];
+      setActiveGuideStepIdx(nextIdx);
+      if (voiceNavEnabledRef.current && nextStep) {
+        const distToNext = driverLatLng.distanceTo(L.latLng(nextStep.location[0], nextStep.location[1]));
+        if (distToNext > 70 && spokenPreAlertStepRef.current !== nextIdx) {
+          spokenPreAlertStepRef.current = nextIdx;
+          speakNavigationInstruction(
+            `In ${formatSpokenDistance(distToNext)}, ${nextStep.instruction}`,
+            true
+          );
+        }
+      }
+    }
+  }, [currentPos, activeOsmGuide, activeGuideStepIdx, voiceNavEnabled]);
 
   const handleOpenDirections = () => {
-    if (optimizedOrders.length === 0) return;
-    
-    // Create OSM routing URL
-    // Format: https://www.openstreetmap.org/directions?engine=fossgis_osrm_car&route=lat1,lon1;lat2,lon2;...
-    const points = [];
-    if (currentPos) {
-      points.push(`${currentPos[0]},${currentPos[1]}`);
-    }
-    
-    optimizedOrders.forEach(o => {
-      points.push(`${o.location.lat},${o.location.lng}`);
-    });
-
-    const route = points.join(';');
-    const url = `https://www.openstreetmap.org/directions?engine=fossgis_osrm_car&route=${route}`;
-    window.open(url, '_blank');
+    void buildAndShowOsmGuide('auto');
   };
 
   const handleOpenGoogleMaps = () => {
-    if (optimizedOrders.length === 0) return;
-    
+    const hasDeliveries = optimizedOrders.length > 0;
+    const hasPickups = pickUpPoints.some(p => p.lat && p.lng);
+    if (!hasDeliveries && !hasPickups) return;
+
     const origin = currentPos ? `${currentPos[0]},${currentPos[1]}` : '';
-    const lastOrder = optimizedOrders[optimizedOrders.length - 1];
-    const waypoints = optimizedOrders.slice(0, -1).map(o => `${o.location.lat},${o.location.lng}`).join('|');
-    
-    const url = `https://www.google.com/maps/dir/?api=1&origin=${origin}&destination=${lastOrder.location.lat},${lastOrder.location.lng}${waypoints ? `&waypoints=${waypoints}` : ''}&travelmode=driving`;
+    const targets = hasDeliveries
+      ? optimizedOrders.map(o => ({ lat: o.location.lat, lng: o.location.lng }))
+      : pickUpPoints.filter(p => p.lat && p.lng).map(p => ({ lat: p.lat!, lng: p.lng! }));
+
+    const lastTarget = targets[targets.length - 1];
+    const waypoints = targets.slice(0, -1).map(t => `${t.lat},${t.lng}`).join('|');
+
+    const url = `https://www.google.com/maps/dir/?api=1&origin=${origin}&destination=${lastTarget.lat},${lastTarget.lng}${waypoints ? `&waypoints=${waypoints}` : ''}&travelmode=driving`;
     window.open(url, '_blank');
   };
 
@@ -812,9 +1923,36 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
     window.open(url, '_blank');
   };
 
+  const handleFetchAndShowOsrmRoute = useCallback((restLat: number, restLng: number, restName: string, restId: string) => {
+    void buildAndShowOsmGuide('pickup', { id: restId, name: restName, lat: restLat, lng: restLng });
+  }, [currentPos, pickUpPoints, optimizedOrders, mapCenter, hasRealMapCenter]);
+
+  const handleStoreMarkerNavigateOsrm = useCallback((rest: Restaurant) => {
+    if (rest.lat && rest.lng) {
+      void buildAndShowOsmGuide('pickup', {
+        id: rest.id,
+        name: rest.name,
+        address: rest.address,
+        lat: rest.lat,
+        lng: rest.lng
+      });
+    }
+  }, [currentPos, pickUpPoints, optimizedOrders, mapCenter, hasRealMapCenter]);
+
   const handleMarkAsPickedUp = async (orderId: string) => {
     try {
       const orderToPickUp = orders.find(o => o.id === orderId);
+      const updateData: any = {
+        status: 'out_for_delivery'
+      };
+      if (inHouseSession) {
+        updateData.driverId = orderToPickUp?.driverId || inHouseSession.driverId || inHouseSession.driverEmail;
+        updateData.driverEmail = orderToPickUp?.driverEmail || inHouseSession.driverEmail;
+        updateData.driverName = orderToPickUp?.driverName || inHouseSession.driverName;
+        updateData.driverVehicleType = orderToPickUp?.driverVehicleType || activeDriverVehicleType;
+        updateData.driverType = 'in_house';
+      }
+
       if (orderToPickUp && orderToPickUp.splitFromThreeOrderBatchDueToNoCar === true && !orderToPickUp.batchId) {
         // Calculate the 3% discount return debt to the restaurant's ledger (no flat R5 clawback penalty)
         const subtotal = orderToPickUp.items.reduce((s, item) => s + (item.price * item.quantity), 0);
@@ -836,16 +1974,10 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
           console.error('Error updating restaurant penaltyDebt on pickup:', err);
         }
 
-        // Mark as processed so we don't apply it again
-        await updateDoc(doc(db, 'orders', orderId), {
-          status: 'out_for_delivery',
-          splitFromThreeOrderBatchDueToNoCar: false
-        });
-      } else {
-        await updateDoc(doc(db, 'orders', orderId), {
-          status: 'out_for_delivery'
-        });
+        updateData.splitFromThreeOrderBatchDueToNoCar = false;
       }
+
+      await updateDoc(doc(db, 'orders', orderId), updateData);
     } catch (error) {
       console.error('Error marking as picked up:', error);
     }
@@ -863,10 +1995,17 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
     }
 
     try {
-      await updateDoc(doc(db, 'orders', confirmingOrderId), {
-        status: 'delivered',
+      const deliveryUpdate: Record<string, any> = {
         deliveredAt: new Date().toISOString()
-      });
+      };
+      if (inHouseSession) {
+        deliveryUpdate.driverId = orderToConfirm?.driverId || inHouseSession.driverId || inHouseSession.driverEmail;
+        deliveryUpdate.driverEmail = orderToConfirm?.driverEmail || inHouseSession.driverEmail;
+        deliveryUpdate.driverName = orderToConfirm?.driverName || inHouseSession.driverName;
+        deliveryUpdate.driverVehicleType = orderToConfirm?.driverVehicleType || activeDriverVehicleType;
+        deliveryUpdate.driverType = 'in_house';
+      }
+      await completeOrderDeliveryWithCodSettlement(db, confirmingOrderId, deliveryUpdate);
 
       setConfirmingOrderId(null);
       setConfirmInput('');
@@ -892,18 +2031,72 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
     window.location.href = `tel:${phone}`;
   };
 
+  const handleDriverArrived = async (order: Order) => {
+    if (arrivedNotifyingIds.includes(order.id)) return;
+    setArrivedNotifyingIds(prev => [...prev, order.id]);
+
+    try {
+      const driverDisplayName = inHouseSession?.driverName || profile?.fullName || user?.displayName || 'Your Crave Driver';
+      const driverContact = inHouseSession?.driverPhone || profile?.phoneNumber || profile?.phone || '';
+      const nowIso = new Date().toISOString();
+
+      await updateDoc(doc(db, 'orders', order.id), {
+        driverArrivedAt: nowIso,
+        driverArrivedNotified: true,
+        driverArrivedCount: (order.driverArrivedCount || 0) + 1,
+        driverName: driverDisplayName,
+        ...(driverContact ? { driverPhone: driverContact } : {})
+      });
+
+      // Dispatch high-priority Expo push notification to the customer's lock screen
+      dispatchDriverArrivedPush({
+        orderId: order.id,
+        customerId: order.customerId,
+        customerName: order.customerName,
+        driverName: driverDisplayName,
+        deliveryPin: order.deliveryPin,
+        restaurantName: order.restaurantName
+      }).catch(err => console.warn('Driver arrival push notice:', err));
+
+      setArrivalSuccessBanner(`Arrival alert sent! Customer ${order.customerName} has been notified on their phone.`);
+      setTimeout(() => {
+        setArrivalSuccessBanner(null);
+      }, 6000);
+    } catch (error) {
+      console.error('Error notifying arrival:', error);
+      alert('Could not send arrival push notification. Please WhatsApp or call customer directly.');
+    } finally {
+      setArrivedNotifyingIds(prev => prev.filter(id => id !== order.id));
+    }
+  };
+
+  const sendArrivalWhatsApp = (phone: string, name: string, orderId: string, deliveryPin?: string) => {
+    let cleanPhone = phone.replace(/\D/g, '');
+    if (cleanPhone.startsWith('0')) {
+      cleanPhone = '27' + cleanPhone.substring(1);
+    } else if (!cleanPhone.startsWith('27') && cleanPhone.length === 9) {
+      cleanPhone = '27' + cleanPhone;
+    }
+    
+    const pinSnippet = deliveryPin ? `\n\n🔑 *Your 4-Digit Delivery PIN:* ${deliveryPin}` : '';
+    const message = encodeURIComponent(`🚗 *Hi ${name}! I'm outside with your Crave order #${orderId.slice(-6).toUpperCase()}!* 🍽️\n\nPlease come outside to meet me.${pinSnippet}`);
+    window.open(`https://wa.me/${cleanPhone}?text=${message}`, '_blank');
+  };
+
   if (loading) return <div className="flex justify-center items-center h-screen bg-[#0a0a0a] text-white"><Loader2 className="animate-spin text-primary" size={40} /></div>;
 
-  if (profile && !profile.driverAgreementAccepted) {
+  const isAgreementAccepted = Boolean(profile?.driverAgreementAccepted || hasLocallyAcceptedAgreement);
+
+  if (!inHouseSession && profile && !isAgreementAccepted) {
     return (
       <div className="relative min-h-screen text-white font-sans overflow-x-hidden bg-[#0a0a0a] flex flex-col justify-center py-12 px-4 sm:px-6 lg:px-8">
         {/* Background Layer */}
-        <div className="fixed inset-0 z-0 bg-[#0a0a0a]">
+        <div className="fixed inset-0 z-0 bg-[#0a0a0a] pointer-events-none">
           <div 
-            className="absolute inset-0 bg-cover bg-center bg-no-repeat opacity-20 mix-blend-overlay"
+            className="absolute inset-0 bg-cover bg-center bg-no-repeat opacity-25"
             style={{ backgroundImage: `url('https://images.unsplash.com/photo-1555396273-367ea4eb4db5?auto=format&fit=crop&q=80&w=2074')` }}
           />
-          <div className="absolute inset-0 bg-gradient-to-t from-black via-black/95 to-transparent" />
+          <div className="absolute inset-0 bg-gradient-to-b from-black/75 via-stone-950/85 to-black/95" />
         </div>
 
         <div className="relative z-10 sm:mx-auto sm:w-full sm:max-w-4xl">
@@ -960,10 +2153,10 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                 <div>
                   <h5 className="font-black text-white uppercase tracking-wider text-xs mb-2 border-b border-white/5 pb-1">2. COMPENSATION, PAYOUT STRUCTURE, AND LOGISTICS FEES</h5>
                   <ul className="list-disc pl-5 space-y-2">
-                    <li><strong className="text-white">Transparent Trip Fees:</strong> The Driver will be compensated per completed delivery based on the platform's transparent dynamic payout tiers. Base delivery fees range from R25.00 to R35.00 based on basket size, food volume, or delivery zone complexity.</li>
-                    <li><strong className="text-white">Extra Distance Surcharge:</strong> To compensate for long-distance deliveries fairly, for every kilometer traveled beyond a 3.0-kilometer baseline from the merchant's location to the delivery address, the Driver shall earn an extra distance rate of <span className="text-primary font-bold">R{(businessSettings?.deliveryPerKmRate || 6).toFixed(2)}/km</span> (calculated proportionally, e.g., an extra 1.5 km adds R{((businessSettings?.deliveryPerKmRate || 6) * 1.5).toFixed(2)}).</li>
-                    <li><strong className="text-white">100% Tips &amp; Zero Logistics Commission:</strong> The Platform operates on a pro-driver logistics philosophy. The Platform does not charge any commission or service fee on the Driver's delivery earnings. The Driver keeps 100% of the delivery fees charged to the customer and 100% of any digital or cash customer tips.</li>
-                    <li><strong className="text-white">Weekly Payout Frequency:</strong> The Platform processes all completed digital delivery earnings and digital tips once a week on Tuesdays. Payouts will be remitted directly via Electronic Funds Transfer (EFT) into the Driver's verified South African bank account or cellular digital wallet.</li>
+                    <li><strong className="text-white">Configured Trip Fees:</strong> The Driver is compensated per completed delivery based on the Platform's Owner Portal Delivery &amp; Logistical Pricing Configuration: a base fee of <span className="text-primary font-bold">R{effectiveDriverRates.baseFee.toFixed(2)}</span> for distances ≤ 3.0 km (or <span className="text-primary font-bold">R{effectiveDriverRates.fallbackFee.toFixed(2)}</span> fallback flat fee if distance cannot be loaded).</li>
+                    <li><strong className="text-white">Extra Distance Surcharge:</strong> For every kilometer traveled beyond a 3.0-kilometer baseline from the merchant's location to the delivery address, the Driver earns <span className="text-primary font-bold">R{effectiveDriverRates.perKmRate.toFixed(2)}/km</span> (calculated proportionally, e.g., an extra 1.5 km adds R{(effectiveDriverRates.perKmRate * 1.5).toFixed(2)}).</li>
+                    <li><strong className="text-white">95% Delivery Share (5% Platform Fee) &amp; 85% Tips:</strong> The Platform deducts a <span className="text-amber-400 font-bold">5% platform commission</span> from the Driver's configured delivery earnings (you keep <span className="text-emerald-400 font-bold">95%</span> of delivery fees) plus 85% of customer tips (subject to a 15% platform tip processing fee). For completed Cash on Delivery (COD) orders, the 5% platform fee is deducted from what the Platform owes the Driver for online deliveries.</li>
+                    <li><strong className="text-white">Payout Settlement:</strong> Completed digital delivery earnings and digital tips are settled weekly via the Thursday ERP/CSV bank EFT batch process.</li>
                     <li><strong className="text-white">Cash On Delivery (COD) Protocols:</strong> The Driver agrees to handle cash collections with absolute integrity. Collected cash balances owed to the platform or partner restaurants must be settled at designated cut-off times. Any outstanding cash balances exceeding the daily limit of R500.00 will result in temporary suspension of the Driver's portal access.</li>
                   </ul>
                 </div>
@@ -1150,84 +2343,163 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
   return (
     <div className="relative min-h-screen text-white font-sans overflow-x-hidden bg-[#0a0a0a]">
       {/* Background Layer */}
-      <div className="fixed inset-0 z-0 bg-[#0a0a0a]">
+      <div className="fixed inset-0 z-0 bg-[#0a0a0a] pointer-events-none">
         <div 
-          className="absolute inset-0 bg-cover bg-center bg-no-repeat opacity-20 mix-blend-overlay"
+          className="absolute inset-0 bg-cover bg-center bg-no-repeat opacity-25"
           style={{ backgroundImage: `url('https://images.unsplash.com/photo-1555396273-367ea4eb4db5?auto=format&fit=crop&q=80&w=2074')` }}
         />
-        <div className="absolute inset-0 bg-gradient-to-t from-black via-black/95 to-transparent" />
+        <div className="absolute inset-0 bg-gradient-to-b from-black/75 via-stone-950/85 to-black/95" />
       </div>
 
       <div className="relative z-10 max-w-6xl mx-auto px-4 py-8">
-        <div className="flex flex-col md:flex-row justify-between items-start md:items-center mb-10 gap-4">
+        {inHouseSession ? (
+          <div className="bg-amber-500/10 border border-amber-500/30 p-4 rounded-2xl mb-6 flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-3">
+              <div className="p-2.5 bg-amber-500 text-stone-950 rounded-xl font-black shrink-0">
+                <Bike size={22} />
+              </div>
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-extrabold text-white text-base">{inHouseSession.restaurantName}</span>
+                  <span className="px-2 py-0.5 bg-amber-500/20 text-amber-300 border border-amber-500/30 rounded text-[10px] font-black uppercase">
+                    In-House Driver
+                  </span>
+                  <span className="px-2 py-0.5 bg-white/10 text-white/70 rounded text-[10px] font-mono font-bold uppercase">
+                    {inHouseSession.vehicleType === 'bicycle' && '🚲 Bicycle'}
+                    {inHouseSession.vehicleType === 'scooter' && '🛵 Scooter'}
+                    {(inHouseSession.vehicleType === 'motorbike' || inHouseSession.vehicleType === 'motorcycle') && '🏍️ Motorbike'}
+                    {inHouseSession.vehicleType === 'car' && '🚗 Car'}
+                  </span>
+                </div>
+                <div className="text-xs text-white/60 font-medium mt-0.5">
+                  Logged in as <strong className="text-white">{inHouseSession.driverName}</strong> ({inHouseSession.driverEmail}) • Viewing store orders only
+                </div>
+              </div>
+            </div>
+
+            <button
+              onClick={handleInHouseLogout}
+              className="px-4 py-2 bg-white/10 hover:bg-red-500/20 hover:text-red-300 border border-white/10 rounded-xl text-xs font-bold text-white/80 transition-all cursor-pointer flex items-center gap-2"
+            >
+              <LogOut size={14} />
+              Exit Session
+            </button>
+          </div>
+        ) : (
+          <div className="flex justify-end mb-6">
+            <button
+              onClick={() => setShowInHouseLoginModal(true)}
+              className="px-4 py-2 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 rounded-xl text-xs font-black uppercase tracking-wider transition-all flex items-center gap-2 cursor-pointer shadow-sm"
+            >
+              <Bike size={16} />
+              In-House Driver Access Code Login
+            </button>
+          </div>
+        )}
+
+        <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center mb-10 gap-4">
           <div className="flex items-center gap-4">
-            <div className="p-3 bg-primary text-white rounded-xl shadow-lg shadow-primary/20">
+            <div className="p-3 bg-primary text-white rounded-xl shadow-lg shadow-primary/20 shrink-0">
               <Truck size={32} />
             </div>
             <div>
-              <h1 className="text-3xl font-black text-white uppercase italic tracking-tight">Driver Portal</h1>
+              <h1 className="text-2xl sm:text-3xl font-black text-white uppercase italic tracking-tight">Driver Portal</h1>
               <p className="text-white/40 text-[10px] font-bold uppercase tracking-widest mt-0.5">Active deliveries for today</p>
             </div>
           </div>
           
-          <div className="flex items-center gap-3">
-            <div className="flex bg-white/5 border border-white/10 p-1 rounded-xl shadow-sm mr-2">
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 w-full lg:w-auto">
+            <div className="flex bg-white/5 border border-white/10 p-1 rounded-xl shadow-sm justify-around sm:justify-start">
               <button 
                 onClick={() => setViewMode('list')}
-                className={`p-2 rounded-lg transition-all ${viewMode === 'list' ? 'bg-primary text-white shadow-md' : 'text-white/65 hover:text-white'}`}
+                className={`flex-1 sm:flex-none p-2 rounded-lg transition-all flex items-center justify-center ${viewMode === 'list' ? 'bg-primary text-white shadow-md' : 'text-white/65 hover:text-white'}`}
                 title="List View"
               >
                 <List size={20} />
               </button>
               <button 
                 onClick={() => setViewMode('map')}
-                className={`p-2 rounded-lg transition-all ${viewMode === 'map' ? 'bg-primary text-white shadow-md' : 'text-white/65 hover:text-white'}`}
+                className={`flex-1 sm:flex-none p-2 rounded-lg transition-all flex items-center justify-center ${viewMode === 'map' ? 'bg-primary text-white shadow-md' : 'text-white/65 hover:text-white'}`}
                 title="Map View"
               >
                 <MapIcon size={20} />
               </button>
-              <button 
-                onClick={() => setViewMode('earnings')}
-                className={`p-2 rounded-lg transition-all ${viewMode === 'earnings' ? 'bg-primary text-white shadow-md' : 'text-white/65 hover:text-white'}`}
-                title="Earnings & Payouts"
-              >
-                <CreditCard size={20} />
-              </button>
-              <button 
-                onClick={() => setViewMode('profile')}
-                className={`p-2 rounded-lg transition-all ${viewMode === 'profile' ? 'bg-primary text-white shadow-md' : 'text-white/65 hover:text-white'}`}
-                title="Banking & Profile Details"
-              >
-                <User size={20} />
-              </button>
+              {!inHouseSession && (
+                <>
+                  <button 
+                    onClick={() => setViewMode('earnings')}
+                    className={`flex-1 sm:flex-none p-2 rounded-lg transition-all flex items-center justify-center ${viewMode === 'earnings' ? 'bg-primary text-white shadow-md' : 'text-white/65 hover:text-white'}`}
+                    title="Earnings & Payouts"
+                  >
+                    <CreditCard size={20} />
+                  </button>
+                  <button 
+                    onClick={() => setViewMode('profile')}
+                    className={`flex-1 sm:flex-none p-2 rounded-lg transition-all flex items-center justify-center ${viewMode === 'profile' ? 'bg-primary text-white shadow-md' : 'text-white/65 hover:text-white'}`}
+                    title="Banking & Profile Details"
+                  >
+                    <User size={20} />
+                  </button>
+                </>
+              )}
             </div>
 
-            <button
-              onClick={() => setIsOnline(!isOnline)}
-              className={`flex items-center gap-2 px-6 py-3 rounded-xl font-bold text-sm transition-all shadow-lg ${
-                isOnline 
-                ? 'bg-green-600 text-white shadow-green-900/40' 
-                : 'bg-white/5 border border-white/10 text-white/60 hover:text-white'
-              }`}
-            >
-              <div className={`w-2 h-2 rounded-full ${isOnline ? 'bg-white animate-pulse' : 'bg-white/40'}`} />
-              {isOnline ? 'Online' : 'Offline'}
-            </button>
+            {/* Online/Offline Button and Start Tracking Button stacked vertically for mobile & desktop */}
+            <div className="flex flex-col gap-2 w-full sm:w-auto min-w-[170px]">
+              <button
+                onClick={handleToggleOnline}
+                className={`flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl font-bold text-sm transition-all shadow-lg w-full ${
+                  isOnline 
+                  ? 'bg-green-600 text-white shadow-green-900/40' 
+                  : 'bg-white/5 border border-white/10 text-white/60 hover:text-white'
+                }`}
+              >
+                <div className={`w-2 h-2 rounded-full ${isOnline ? 'bg-white animate-pulse' : 'bg-white/40'}`} />
+                <span>{isOnline ? 'Online' : 'Offline'}</span>
+              </button>
 
-            <button
-              onClick={() => setTrackingActive(!trackingActive)}
-              disabled={!isOnline}
-              className={`flex items-center gap-2 px-6 py-3 rounded-xl font-bold text-sm transition-all shadow-lg ${
-                trackingActive 
-                ? 'bg-secondary text-white shadow-secondary/20' 
-                : 'bg-white/5 border border-white/10 text-white/60 hover:text-white'
-              } ${!isOnline ? 'opacity-40 cursor-not-allowed' : ''}`}
-            >
-              <Navigation size={18} className={trackingActive ? 'animate-pulse' : ''} />
-              {trackingActive ? 'Tracking Active' : 'Start Tracking'}
-            </button>
+              <button
+                onClick={handleToggleTracking}
+                disabled={!isOnline}
+                className={`flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl font-bold text-sm transition-all shadow-lg w-full ${
+                  trackingActive 
+                  ? 'bg-secondary text-white shadow-secondary/20' 
+                  : 'bg-white/5 border border-white/10 text-white/60 hover:text-white'
+                } ${!isOnline ? 'opacity-40 cursor-not-allowed' : ''}`}
+              >
+                <Navigation size={16} className={trackingActive ? 'animate-pulse' : ''} />
+                <span>{trackingActive ? 'Tracking Active' : 'Start Tracking'}</span>
+              </button>
+            </div>
           </div>
         </div>
+
+        <AnimatePresence>
+          {arrivalSuccessBanner && (
+            <motion.div
+              initial={{ opacity: 0, y: -10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -10 }}
+              className="mb-6 bg-emerald-600/90 border border-emerald-400/40 text-white px-5 py-3.5 rounded-2xl flex items-center justify-between shadow-xl backdrop-blur-md"
+            >
+              <div className="flex items-center gap-3">
+                <div className="w-8 h-8 rounded-full bg-white/20 flex items-center justify-center shrink-0">
+                  <CheckCircle2 size={18} className="text-white" />
+                </div>
+                <div>
+                  <div className="font-extrabold text-sm">{arrivalSuccessBanner}</div>
+                  <div className="text-[11px] text-white/80 font-medium">Customer's device buzzed and received arrival notification with their delivery PIN.</div>
+                </div>
+              </div>
+              <button 
+                onClick={() => setArrivalSuccessBanner(null)} 
+                className="text-white/60 hover:text-white p-1 rounded-lg cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         <AnimatePresence>
           {activeOffer && (
@@ -1260,6 +2532,14 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="px-3 py-1 bg-amber-500 text-stone-950 text-[9px] font-black uppercase tracking-widest rounded-full animate-pulse flex items-center gap-1">
                             <Clock size={11} className="animate-spin" /> NEW BATCH REQUEST ({batchOrders.length} Orders)
+                          </span>
+                          <span className={cn(
+                            "px-2.5 py-0.5 text-[9px] font-black uppercase tracking-wider rounded-md border",
+                            activeOffer.status === 'preparing'
+                              ? "bg-orange-500/20 text-orange-300 border-orange-500/30"
+                              : "bg-emerald-500/20 text-emerald-300 border-emerald-500/30"
+                          )}>
+                            {activeOffer.status === 'preparing' ? 'Kitchen Preparing' : 'Ready for Collection'}
                           </span>
                           <span className="text-[10px] text-white/40 font-bold uppercase tracking-wider">
                             Expires in {offerRemainingSeconds ?? 60}s
@@ -1372,9 +2652,17 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                   return (
                     <>
                       <div className="space-y-3 flex-1">
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
                           <span className="px-3 py-1 bg-amber-500 text-stone-950 text-[9px] font-black uppercase tracking-widest rounded-full animate-pulse flex items-center gap-1">
                             <Clock size={11} className="animate-spin" /> NEW ORDER REQUEST
+                          </span>
+                          <span className={cn(
+                            "px-2.5 py-0.5 text-[9px] font-black uppercase tracking-wider rounded-md border",
+                            activeOffer.status === 'preparing'
+                              ? "bg-orange-500/20 text-orange-300 border-orange-500/30"
+                              : "bg-emerald-500/20 text-emerald-300 border-emerald-500/30"
+                          )}>
+                            {activeOffer.status === 'preparing' ? 'Kitchen Preparing' : 'Ready for Collection'}
                           </span>
                           <span className="text-[10px] text-white/40 font-bold uppercase tracking-wider">
                             Expires in {offerRemainingSeconds ?? 60}s
@@ -1436,143 +2724,596 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
         </AnimatePresence>
 
         {viewMode === 'map' ? (
-          <div className="space-y-6">
-            <div className="bg-white/5 border border-white/10 rounded-[2rem] p-0 overflow-hidden relative h-[600px]">
+          <div className="space-y-4">
+            <div className="bg-white/5 border border-white/10 rounded-[2rem] p-0 overflow-hidden relative h-[540px] sm:h-[620px]">
               {isMounted ? (
-                <MapContainer center={mapCenter} zoom={13} style={{ height: '100%', width: '100%' }}>
-                <TileLayer
-                  url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-                  attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-                />
-                {currentPos && (
-                  <Marker position={currentPos} icon={driverIcon}>
-                    <Popup>Your Current Location</Popup>
-                  </Marker>
-                )}
-                
-                {/* Pickup Markers */}
-                {pickUpPoints.map((point) => (
-                  point.lat && point.lng ? (
-                    <Marker 
-                      key={`pickup-${point.id}`} 
-                      position={[point.lat, point.lng]} 
-                      icon={pickupMarkerIcon}
-                    >
-                      <Popup>
-                        <div className="p-2 min-w-[150px] text-stone-900">
-                          <div className="font-extrabold text-xs text-stone-950 uppercase mb-1">{point.name}</div>
-                          <div className="text-[10px] text-stone-500 mb-3">{point.address}</div>
-                          <div className="flex flex-col gap-1">
-                            <div className="flex justify-between items-center text-[10px] font-bold">
-                              <span className="text-stone-500">TOTAL ORDERS:</span>
-                              <span className="text-stone-900">{point.orderCount}</span>
+                <MapContainer
+                  center={mapCenter}
+                  zoom={13}
+                  zoomSnap={0.25}
+                  zoomDelta={0.5}
+                  wheelPxPerZoomLevel={120}
+                  bounceAtZoomLimits={false}
+                  touchZoom={true}
+                  doubleClickZoom={true}
+                  scrollWheelZoom={true}
+                  style={{ height: '100%', width: '100%', touchAction: 'none' }}
+                >
+                  <TileLayer
+                    url={getMapTileConfig().url}
+                    attribution={getMapTileConfig().attribution}
+                    maxZoom={19}
+                  />
+                  {currentPos && (
+                    <Marker position={currentPos} icon={driverIcon}>
+                      <Popup>Your Current Location</Popup>
+                    </Marker>
+                  )}
+
+                  {/* All Signed Store Partners with Logo & Name Badges */}
+                  <SignedStoreMarkers
+                    restaurants={restaurants}
+                    highlightId={activeOsmGuide?.targetRestaurantId}
+                    onNavigateOsrm={handleStoreMarkerNavigateOsrm}
+                  />
+
+                  {/* Highlighted In-App OSM / OSRM Route Polyline */}
+                  {activeOsmGuide && activeOsmGuide.coordinates.length > 0 && (
+                    <>
+                      <Polyline
+                        positions={activeOsmGuide.coordinates}
+                        color="#022c22"
+                        weight={10}
+                        opacity={0.75}
+                      />
+                      <Polyline
+                        positions={activeOsmGuide.coordinates}
+                        color="#10b981"
+                        weight={5}
+                        opacity={1}
+                      />
+                      {activeOsmGuide.steps[activeGuideStepIdx] && (
+                        <Marker
+                          position={activeOsmGuide.steps[activeGuideStepIdx].location}
+                          icon={turnFocusIcon}
+                        >
+                          <Popup>
+                            <div className="p-1.5 text-stone-900 font-sans min-w-[160px]">
+                              <div className="text-[10px] font-black uppercase text-emerald-700 mb-0.5">
+                                Step {activeGuideStepIdx + 1} of {activeOsmGuide.steps.length}
+                              </div>
+                              <div className="text-xs font-bold leading-snug">
+                                {activeOsmGuide.steps[activeGuideStepIdx].instruction}
+                              </div>
+                              <div className="text-[10px] text-stone-500 mt-1">
+                                {formatStepDistance(activeOsmGuide.steps[activeGuideStepIdx].distanceMeters)}
+                              </div>
                             </div>
-                            <div className="flex justify-between items-center text-[10px] font-bold">
-                              <span className="text-stone-500">READY:</span>
-                              <span className="text-green-600">{point.readyCount}</span>
+                          </Popup>
+                        </Marker>
+                      )}
+                    </>
+                  )}
+
+                  {/* Pickup Point Markers */}
+                  {pickUpPoints.map((point) => (
+                    point.lat && point.lng ? (
+                      <Marker
+                        key={`pickup-${point.id}`}
+                        position={[point.lat, point.lng]}
+                        icon={pickupMarkerIcon}
+                      >
+                        <Popup>
+                          <div className="p-2.5 min-w-[180px] text-stone-900 font-sans">
+                            <div className="font-extrabold text-xs text-stone-950 uppercase mb-1">{point.name}</div>
+                            <div className="text-[10px] text-stone-500 mb-3">{point.address}</div>
+                            <div className="flex flex-col gap-1 mb-3 bg-stone-100 p-2 rounded-lg">
+                              <div className="flex justify-between items-center text-[10px] font-bold">
+                                <span className="text-stone-500">TOTAL ORDERS:</span>
+                                <span className="text-stone-900">{point.orderCount}</span>
+                              </div>
+                              <div className="flex justify-between items-center text-[10px] font-bold">
+                                <span className="text-stone-500">READY FOR PICKUP:</span>
+                                <span className="text-emerald-600 font-black">{point.readyCount}</span>
+                              </div>
+                            </div>
+                            <div className="flex flex-col gap-1.5">
+                              <button
+                                onClick={() => handleFetchAndShowOsrmRoute(point.lat!, point.lng!, point.name, point.id)}
+                                className="w-full py-2 bg-emerald-600 text-white rounded-lg text-[9px] font-black uppercase tracking-widest hover:bg-emerald-500 transition-all flex items-center justify-center gap-1.5 shadow-sm"
+                              >
+                                <Navigation size={10} />
+                                Show In-App OSM Guide
+                              </button>
+                              <button
+                                onClick={() => handleOpenSingleDestination(point.lat!, point.lng!)}
+                                className="w-full py-1.5 bg-stone-900 text-white rounded-lg text-[9px] font-bold uppercase tracking-widest hover:bg-stone-800 transition-all flex items-center justify-center gap-1.5"
+                              >
+                                <ExternalLink size={10} />
+                                Google Maps
+                              </button>
                             </div>
                           </div>
-                          <button 
-                            onClick={() => handleOpenSingleDestination(point.lat!, point.lng!)}
-                            className="w-full mt-3 py-2 bg-stone-950 text-white rounded-lg text-[9px] font-black uppercase tracking-widest hover:bg-stone-800 transition-all flex items-center justify-center gap-1.5"
+                        </Popup>
+                      </Marker>
+                    ) : null
+                  ))}
+
+                  {optimizedOrders.map((order, idx) => (
+                    <Marker
+                      key={order.id}
+                      position={[order.location.lat, order.location.lng]}
+                      icon={getOrderIcon(idx)}
+                    >
+                      <Popup>
+                        <div className="p-2 text-stone-900 min-w-[200px]">
+                          <div className="font-extrabold text-sm mb-0.5">{order.customerName}</div>
+                          <div className="text-[10px] text-stone-500 mb-2 leading-tight">{order.location.address}</div>
+
+                          <button
+                            onClick={() => handleDriverArrived(order)}
+                            disabled={arrivedNotifyingIds.includes(order.id)}
+                            className={`w-full py-1.5 px-2 rounded-lg text-[10px] font-black uppercase tracking-wider mb-2 flex items-center justify-center gap-1.5 shadow-sm transition-all cursor-pointer ${
+                              order.driverArrivedAt
+                                ? 'bg-emerald-600 text-white'
+                                : 'bg-amber-500 hover:bg-amber-600 text-white animate-pulse'
+                            }`}
                           >
-                            <Navigation size={10} />
-                            Navigate to Restaurant
+                            <BellRing size={12} />
+                            <span>{order.driverArrivedAt ? "✓ Outside (Notified)" : "📍 I'm Here (Notify Phone)"}</span>
                           </button>
+
+                          <div className="flex gap-2">
+                            <button
+                              onClick={() => sendArrivalWhatsApp(order.customerPhone, order.customerName, order.id, order.deliveryPin)}
+                              className="flex-1 py-1.5 bg-[#25D366] text-white rounded-lg text-[10px] font-bold flex items-center justify-center gap-1 hover:opacity-90"
+                              title="WhatsApp Chat"
+                            >
+                              <MessageSquare size={13} />
+                              WhatsApp
+                            </button>
+                            <button
+                              onClick={() => callCustomer(order.customerPhone)}
+                              className="flex-1 py-1.5 bg-primary text-white rounded-lg text-[10px] font-bold flex items-center justify-center gap-1 hover:opacity-90"
+                              title="Call Customer"
+                            >
+                              <Phone size={13} />
+                              Call
+                            </button>
+                          </div>
                         </div>
                       </Popup>
                     </Marker>
-                  ) : null
-                ))}
+                  ))}
 
-                {optimizedOrders.map((order, idx) => (
-                  <Marker 
-                    key={order.id} 
-                    position={[order.location.lat, order.location.lng]} 
-                    icon={orderIcon(idx)}
-                  >
-                    <Popup>
-                      <div className="p-2 text-stone-900">
-                        <div className="font-bold text-sm mb-1">{order.customerName}</div>
-                        <div className="text-xs text-stone-500 mb-2">{order.location.address}</div>
-                        <div className="flex gap-2">
-                          <button 
-                            onClick={() => openWhatsApp(order.customerPhone, order.customerName)}
-                            className="p-2 bg-[#25D366] text-white rounded-lg"
-                          >
-                            <MessageSquare size={14} />
-                          </button>
-                          <button 
-                            onClick={() => callCustomer(order.customerPhone)}
-                            className="p-2 bg-primary text-white rounded-lg"
-                          >
-                            <Phone size={14} />
-                          </button>
-                        </div>
-                      </div>
-                    </Popup>
-                  </Marker>
-                ))}
-                {currentPos && optimizedOrders.length > 0 && (
-                  <Polyline 
-                    positions={[currentPos, ...optimizedOrders.filter(o => o.location && typeof o.location.lat === 'number' && !isNaN(o.location.lat)).map(o => [o.location.lat, o.location.lng] as [number, number])].filter(p => p && typeof p[0] === 'number' && !isNaN(p[0]))} 
-                    color="#005f73"
-                    weight={3}
-                    dashArray="10, 10"
-                    opacity={0.6}
+                  {/* Dashed preview line for active deliveries when full OSM guide hasn't been opened yet */}
+                  {!activeOsmGuide && currentPos && optimizedOrders.length > 0 && (
+                    <Polyline
+                      positions={[
+                        currentPos,
+                        ...optimizedOrders
+                          .filter(o => o.location && typeof o.location.lat === 'number' && !isNaN(o.location.lat))
+                          .map(o => [o.location.lat, o.location.lng] as [number, number])
+                      ].filter(p => p && typeof p[0] === 'number' && !isNaN(p[0]))}
+                      color="#005f73"
+                      weight={3}
+                      dashArray="10, 10"
+                      opacity={0.6}
+                    />
+                  )}
+
+                  <MapStabilityController
+                    center={mapCenter}
+                    zoom={13}
+                    isDefaultCenter={!hasRealMapCenter}
+                    focusVersion={routeFocusState.version}
+                    focusPoints={routeFocusState.points}
+                    stepFocusTarget={stepFocusTarget}
                   />
-                )}
-                <ChangeView center={mapCenter} zoom={13} />
-              </MapContainer>
+                </MapContainer>
               ) : (
                 <div className="flex flex-col items-center justify-center h-full gap-2 text-white/40">
                   <Loader2 className="animate-spin text-primary" size={40} />
                   <span className="text-[10px] font-bold uppercase tracking-widest">Loading Map...</span>
                 </div>
               )}
-              
-              <div className="absolute bottom-6 right-6 z-[1000] flex flex-col gap-3">
-                <button
-                  onClick={handleOpenGoogleMaps}
-                  disabled={optimizedOrders.length === 0}
-                  className="bg-[#141414] border border-white/15 text-white flex items-center justify-center gap-2 px-6 py-4 rounded-2xl font-black text-xs uppercase tracking-wider shadow-2xl hover:bg-white/5 transition-all"
-                >
-                  <img src="https://www.google.com/s2/favicons?domain=maps.google.com&sz=32" className="w-5 h-5" alt="" />
-                  Google Maps Route
-                </button>
-                <button
-                  onClick={handleOpenDirections}
-                  disabled={optimizedOrders.length === 0}
-                  className="bg-primary text-white flex items-center gap-2 px-6 py-4 rounded-2xl font-black text-xs uppercase tracking-wider shadow-2xl hover:opacity-95 transition-all"
-                >
-                  <RouteIcon size={20} />
-                  OSM Optimized Route
-                </button>
-              </div>
 
-              <div className="absolute top-6 left-12 z-[1000] bg-[#141414]/90 backdrop-blur-md p-4 rounded-2xl shadow-xl border border-white/10 max-w-xs text-white">
-                <h3 className="text-sm font-extrabold text-white mb-3 flex items-center gap-2">
-                  <RouteIcon size={16} className="text-primary" />
-                  Fuel-Efficient Route
-                </h3>
-                <div className="space-y-2 max-h-48 overflow-y-auto pr-2 custom-scrollbar">
-                  {optimizedOrders.map((order, idx) => (
-                    <div key={order.id} className="flex items-center gap-3 p-2 bg-white/5 rounded-lg border border-white/10">
-                      <div className="w-5 h-5 bg-primary text-white rounded-full flex items-center justify-center text-[10px] font-bold">
-                        {idx + 1}
+              {/* Compact Next-Turn OSM HUD Banner when an In-App OSM Guide is active */}
+              {activeOsmGuide && (
+                <div
+                  onTouchStart={(e) => e.stopPropagation()}
+                  onWheel={(e) => e.stopPropagation()}
+                  className="absolute top-3 left-14 right-3 sm:left-14 sm:right-auto sm:max-w-md z-[1000] bg-stone-950/95 text-white border border-emerald-500/50 px-3.5 py-2.5 rounded-2xl shadow-2xl backdrop-blur-md"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const stepText = activeOsmGuide.steps[activeGuideStepIdx]?.instruction || activeOsmGuide.title;
+                        speakNavigationInstruction(stepText, true);
+                      }}
+                      className="flex items-center gap-2 min-w-0 flex-1 text-left"
+                      title="Tap to speak direction aloud"
+                    >
+                      <div className="w-7 h-7 rounded-xl bg-emerald-500 text-stone-950 flex items-center justify-center shrink-0">
+                        {activeOsmGuide.steps[activeGuideStepIdx]?.maneuverModifier?.includes('left') ? (
+                          <CornerUpLeft size={16} />
+                        ) : activeOsmGuide.steps[activeGuideStepIdx]?.maneuverModifier?.includes('right') ? (
+                          <CornerUpRight size={16} />
+                        ) : activeOsmGuide.steps[activeGuideStepIdx]?.maneuverType === 'arrive' ? (
+                          <Flag size={15} />
+                        ) : (
+                          <ArrowUp size={16} />
+                        )}
                       </div>
-                      <div className="flex-1 min-w-0">
-                        <div id={`driver-seq-name-${order.id}`} className="text-[11px] font-bold text-white truncate">#{order.id.slice(-6).toUpperCase()} - {order.customerName}</div>
-                        <div className="text-[9px] text-white/40 truncate">{order.location.postalCode}</div>
+                      <div className="min-w-0">
+                        <div className="text-[10px] font-black uppercase tracking-wider text-emerald-400 truncate">
+                          {activeOsmGuide.distanceKm} km • ~{activeOsmGuide.durationMins} mins
+                        </div>
+                        <div className="text-xs font-extrabold text-white truncate">
+                          {activeOsmGuide.steps[activeGuideStepIdx]?.instruction || activeOsmGuide.title}
+                        </div>
                       </div>
+                    </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = !voiceNavEnabled;
+                          setVoiceNavEnabled(next);
+                          if (next && activeOsmGuide.steps[activeGuideStepIdx]) {
+                            speakNavigationInstruction(activeOsmGuide.steps[activeGuideStepIdx].instruction, true);
+                          }
+                        }}
+                        className={`p-1.5 rounded-lg transition-all ${
+                          voiceNavEnabled
+                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/40'
+                            : 'bg-white/10 text-white/50 hover:text-white'
+                        }`}
+                        title={voiceNavEnabled ? 'Mute Voice Guidance' : 'Enable Voice Guidance'}
+                      >
+                        {voiceNavEnabled ? <Volume2 size={14} /> : <VolumeX size={14} />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const pts: [number, number][] = [
+                            ...activeOsmGuide.coordinates,
+                            ...activeOsmGuide.stops.map(s => [s.lat, s.lng] as [number, number])
+                          ];
+                          setRouteFocusState(prev => ({ version: prev.version + 1, points: pts }));
+                        }}
+                        className="p-1.5 bg-white/10 hover:bg-white/20 rounded-lg text-emerald-300 transition-all"
+                        title="Fit Full Route"
+                      >
+                        <Crosshair size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          stopVoiceGuidance();
+                          setActiveOsmGuide(null);
+                        }}
+                        className="p-1.5 bg-white/10 hover:bg-white/20 rounded-lg text-white/70 hover:text-white transition-all"
+                        title="Clear OSM Guide"
+                      >
+                        <X size={14} />
+                      </button>
                     </div>
-                  ))}
+                  </div>
                 </div>
-                <p className="mt-3 text-[9px] text-white/30 font-bold uppercase tracking-widest text-center">
-                  Sorted by nearest neighbor
-                </p>
+              )}
+
+              {isLoadingOsrmRoute && (
+                <div className="absolute top-3 right-3 z-[1000] bg-stone-950/90 text-white border border-emerald-500/30 px-4 py-2.5 rounded-2xl shadow-xl backdrop-blur-md flex items-center gap-2.5">
+                  <Loader2 className="animate-spin text-emerald-400" size={16} />
+                  <span className="text-[11px] font-bold text-stone-200 uppercase tracking-wider">Building OSM Guide...</span>
+                </div>
+              )}
+
+              {osmGuideError && (
+                <div className="absolute top-16 right-3 z-[1000] bg-rose-950/95 text-rose-100 border border-rose-500/40 px-3.5 py-2.5 rounded-xl shadow-xl max-w-xs text-xs font-semibold flex items-center gap-2">
+                  <AlertCircle size={15} className="text-rose-400 shrink-0" />
+                  <span className="flex-1">{osmGuideError}</span>
+                  <button type="button" onClick={() => setOsmGuideError(null)} className="text-rose-300 hover:text-white">
+                    <X size={14} />
+                  </button>
+                </div>
+              )}
+
+              {/* Fuel-Efficient Route Overlay Card (positioned cleanly away from mobile pinch/zoom controls & collapsible) */}
+              {!activeOsmGuide && (
+                <div
+                  onTouchStart={(e) => e.stopPropagation()}
+                  onWheel={(e) => e.stopPropagation()}
+                  className="absolute top-3 right-3 z-[1000] bg-[#141414]/92 backdrop-blur-md p-3 sm:p-4 rounded-2xl shadow-xl border border-white/10 w-56 sm:w-72 text-white"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setIsRoutePanelCollapsed(prev => !prev)}
+                    className="w-full flex items-center justify-between gap-2 text-left"
+                  >
+                    <span className="text-xs sm:text-sm font-extrabold text-white flex items-center gap-1.5">
+                      <RouteIcon size={15} className="text-primary shrink-0" />
+                      <span className="truncate">Fuel-Efficient Route</span>
+                    </span>
+                    <span className="text-white/60 shrink-0">
+                      {isRoutePanelCollapsed ? <ChevronDown size={15} /> : <ChevronUp size={15} />}
+                    </span>
+                  </button>
+
+                  {!isRoutePanelCollapsed && (
+                    <div className="mt-2.5">
+                      <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1 custom-scrollbar">
+                        {pickUpPoints.map((point) => (
+                          <div key={`hud-pickup-${point.id}`} className="flex items-center gap-2 p-2 bg-amber-500/10 rounded-lg border border-amber-500/25">
+                            <div className="w-5 h-5 bg-amber-600 text-white rounded-full flex items-center justify-center text-[9px] font-black shrink-0">
+                              P
+                            </div>
+                            <div className="flex-1 min-w-0">
+                              <div className="text-[10px] font-bold text-amber-200 truncate">{point.name}</div>
+                              <div className="text-[9px] text-white/50 truncate">{point.orderCount} pickup order{point.orderCount > 1 ? 's' : ''}</div>
+                            </div>
+                          </div>
+                        ))}
+                        {optimizedOrders.map((order, idx) => (
+                          <div key={order.id} className="flex items-center gap-2 p-2 bg-white/5 rounded-lg border border-white/10">
+                            <div className="w-5 h-5 bg-primary text-white rounded-full flex items-center justify-center text-[10px] font-bold shrink-0">
+                              {idx + 1}
+                            </div>
+                            <div className="flex-1 min-w-0">
+                              <div id={`driver-seq-name-${order.id}`} className="text-[10px] sm:text-[11px] font-bold text-white truncate">#{order.id.slice(-6).toUpperCase()} - {order.customerName}</div>
+                              <div className="text-[9px] text-white/40 truncate">{order.location.postalCode}</div>
+                            </div>
+                          </div>
+                        ))}
+                        {pickUpPoints.length === 0 && optimizedOrders.length === 0 && (
+                          <p className="text-[10px] text-white/45 py-1">No active pickup or delivery stops yet.</p>
+                        )}
+                      </div>
+                      <p className="mt-2 text-[9px] text-white/35 font-bold uppercase tracking-widest text-center">
+                        Sorted by nearest neighbor
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Bottom Map Action Buttons */}
+              <div
+                onTouchStart={(e) => e.stopPropagation()}
+                onWheel={(e) => e.stopPropagation()}
+                className="absolute bottom-3 left-3 right-3 sm:left-auto sm:bottom-5 sm:right-5 z-[1000] flex flex-row sm:flex-col gap-2"
+              >
+                <button
+                  type="button"
+                  onClick={handleOpenGoogleMaps}
+                  disabled={optimizedOrders.length === 0 && pickUpPoints.length === 0}
+                  className="flex-1 sm:flex-none bg-[#141414]/95 border border-white/15 text-white flex items-center justify-center gap-2 px-3 sm:px-5 py-3 rounded-xl sm:rounded-2xl font-black text-[11px] sm:text-xs uppercase tracking-wider shadow-2xl hover:bg-white/10 disabled:opacity-40 transition-all"
+                >
+                  <img src="https://www.google.com/s2/favicons?domain=maps.google.com&sz=32" className="w-4 h-4 sm:w-5 sm:h-5 shrink-0" alt="" />
+                  <span className="truncate">Google Maps</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleOpenDirections}
+                  disabled={(optimizedOrders.length === 0 && pickUpPoints.length === 0) || isLoadingOsrmRoute}
+                  className="flex-1 sm:flex-none bg-emerald-600 hover:bg-emerald-500 text-white flex items-center justify-center gap-2 px-3 sm:px-5 py-3 rounded-xl sm:rounded-2xl font-black text-[11px] sm:text-xs uppercase tracking-wider shadow-2xl shadow-emerald-950/50 disabled:opacity-40 transition-all"
+                >
+                  {isLoadingOsrmRoute ? <Loader2 size={16} className="animate-spin shrink-0" /> : <RouteIcon size={16} className="shrink-0" />}
+                  <span className="truncate">OSM Optimized Route</span>
+                </button>
               </div>
             </div>
+
+            {/* Interactive In-App OSM Route Guide Panel (Turn-by-Turn Steps & Mode Switcher) */}
+            {activeOsmGuide && (
+              <div className="bg-[#141414] border border-emerald-500/30 rounded-[2rem] p-5 text-white shadow-2xl">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-white/10">
+                  <div>
+                    <div className="flex items-center gap-2 text-emerald-400 text-[10px] font-black uppercase tracking-widest mb-1">
+                      <Navigation size={13} />
+                      <span>In-App OSM Optimized Directions</span>
+                      {activeOsmGuide.isStraightLineFallback && (
+                        <span className="px-2 py-0.5 bg-amber-500/20 text-amber-300 rounded text-[9px]">Direct Bearing</span>
+                      )}
+                    </div>
+                    <h3 className="text-base sm:text-lg font-black text-white">{activeOsmGuide.title}</h3>
+                    <div className="flex flex-wrap items-center gap-3 text-xs text-white/70 font-bold mt-1">
+                      <span className="text-emerald-400">{activeOsmGuide.distanceKm} km total</span>
+                      <span className="text-white/30">•</span>
+                      <span>~{activeOsmGuide.durationMins} mins drive</span>
+                      <span className="text-white/30">•</span>
+                      <span>{activeOsmGuide.stops.length} stop{activeOsmGuide.stops.length > 1 ? 's' : ''}</span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !voiceNavEnabled;
+                        setVoiceNavEnabled(next);
+                        if (next && activeOsmGuide.steps[activeGuideStepIdx]) {
+                          speakNavigationInstruction(activeOsmGuide.steps[activeGuideStepIdx].instruction, true);
+                        }
+                      }}
+                      className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider border flex items-center gap-1.5 transition-all ${
+                        voiceNavEnabled
+                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50'
+                          : 'bg-white/5 text-white/60 border-white/10 hover:bg-white/10'
+                      }`}
+                    >
+                      {voiceNavEnabled ? <Volume2 size={13} /> : <VolumeX size={13} />}
+                      <span>{voiceNavEnabled ? 'Voice On' : 'Voice Muted'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const prevIdx = Math.max(0, activeGuideStepIdx - 1);
+                        const step = activeOsmGuide.steps[prevIdx];
+                        if (!step) return;
+                        setActiveGuideStepIdx(prevIdx);
+                        setStepFocusTarget({ lat: step.location[0], lng: step.location[1], seq: Date.now() });
+                        if (voiceNavEnabled) speakNavigationInstruction(step.instruction, true);
+                      }}
+                      disabled={activeGuideStepIdx <= 0}
+                      className="p-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-white disabled:opacity-30 transition-all"
+                      title="Previous Turn"
+                    >
+                      <SkipBack size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const step = activeOsmGuide.steps[activeGuideStepIdx];
+                        if (step) speakNavigationInstruction(step.instruction, true);
+                      }}
+                      className="px-2.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-[10px] font-black uppercase tracking-wider text-emerald-300 flex items-center gap-1 transition-all"
+                      title="Speak Current Step"
+                    >
+                      <Volume2 size={12} />
+                      <span>Speak</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextIdx = Math.min(activeOsmGuide.steps.length - 1, activeGuideStepIdx + 1);
+                        const step = activeOsmGuide.steps[nextIdx];
+                        if (!step) return;
+                        setActiveGuideStepIdx(nextIdx);
+                        setStepFocusTarget({ lat: step.location[0], lng: step.location[1], seq: Date.now() });
+                        if (voiceNavEnabled) speakNavigationInstruction(step.instruction, true);
+                      }}
+                      disabled={activeGuideStepIdx >= activeOsmGuide.steps.length - 1}
+                      className="p-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-white disabled:opacity-30 transition-all"
+                      title="Next Turn"
+                    >
+                      <SkipForward size={13} />
+                    </button>
+                    {pickUpPoints.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void buildAndShowOsmGuide('pickup')}
+                        className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider border transition-all ${
+                          activeOsmGuide.mode === 'pickup'
+                            ? 'bg-amber-500 text-stone-950 border-amber-400'
+                            : 'bg-white/5 text-white/75 border-white/10 hover:bg-white/10'
+                        }`}
+                      >
+                        Pickup Route
+                      </button>
+                    )}
+                    {optimizedOrders.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void buildAndShowOsmGuide('delivery')}
+                        className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider border transition-all ${
+                          activeOsmGuide.mode === 'delivery'
+                            ? 'bg-emerald-500 text-stone-950 border-emerald-400'
+                            : 'bg-white/5 text-white/75 border-white/10 hover:bg-white/10'
+                        }`}
+                      >
+                        Delivery Route
+                      </button>
+                    )}
+                    {pickUpPoints.length > 0 && optimizedOrders.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void buildAndShowOsmGuide('combined')}
+                        className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider border transition-all ${
+                          activeOsmGuide.mode === 'combined'
+                            ? 'bg-primary text-white border-primary'
+                            : 'bg-white/5 text-white/75 border-white/10 hover:bg-white/10'
+                        }`}
+                      >
+                        Full Trip
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setIsOsmGuideStepsOpen(prev => !prev)}
+                      className="px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider bg-white/10 hover:bg-white/15 text-white flex items-center gap-1"
+                    >
+                      {isOsmGuideStepsOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                      <span>{isOsmGuideStepsOpen ? 'Hide Steps' : 'Show Steps'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Ordered Stops Summary */}
+                <div className="flex flex-wrap gap-2 py-3 border-b border-white/10">
+                  {activeOsmGuide.stops.map((stop, idx) => (
+                    <button
+                      key={`${stop.kind}-${stop.id}`}
+                      type="button"
+                      onClick={() => setStepFocusTarget({ lat: stop.lat, lng: stop.lng, seq: Date.now() })}
+                      className={`px-3 py-1.5 rounded-xl text-left border text-[11px] flex items-center gap-2 transition-all ${
+                        stop.kind === 'pickup'
+                          ? 'bg-amber-500/10 border-amber-500/30 text-amber-200 hover:bg-amber-500/20'
+                          : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200 hover:bg-emerald-500/20'
+                      }`}
+                    >
+                      <span className="font-black">{idx + 1}.</span>
+                      <span className="font-bold truncate max-w-[180px]">{stop.label}</span>
+                    </button>
+                  ))}
+                </div>
+
+                {/* Scrollable Step-by-Step Turn-by-Turn Instructions */}
+                {isOsmGuideStepsOpen && (
+                  <div className="mt-3 space-y-2 max-h-72 overflow-y-auto pr-1 custom-scrollbar">
+                    {activeOsmGuide.steps.map((step, idx) => {
+                      const isSelected = idx === activeGuideStepIdx;
+                      return (
+                        <button
+                          key={`osm-step-${idx}`}
+                          type="button"
+                          onClick={() => {
+                            setActiveGuideStepIdx(idx);
+                            setStepFocusTarget({ lat: step.location[0], lng: step.location[1], seq: Date.now() + idx });
+                            if (voiceNavEnabled) {
+                              speakNavigationInstruction(step.instruction, true);
+                            }
+                          }}
+                          className={`w-full text-left p-3 rounded-xl border transition-all flex items-center gap-3 ${
+                            isSelected
+                              ? 'bg-emerald-500/20 border-emerald-400/60 text-white'
+                              : 'bg-white/5 border-white/10 text-white/80 hover:bg-white/10'
+                          }`}
+                        >
+                          <div className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+                            isSelected ? 'bg-emerald-500 text-stone-950' : 'bg-white/10 text-emerald-400'
+                          }`}>
+                            {step.maneuverModifier?.includes('left') ? (
+                              <CornerUpLeft size={16} />
+                            ) : step.maneuverModifier?.includes('right') ? (
+                              <CornerUpRight size={16} />
+                            ) : step.maneuverType === 'arrive' ? (
+                              <Flag size={15} />
+                            ) : (
+                              <ArrowUp size={16} />
+                            )}
+                          </div>
+                          <div className="flex-1 min-w-0">
+                            <div className="text-xs font-extrabold leading-snug">{step.instruction}</div>
+                            {step.streetName && (
+                              <div className="text-[10px] text-white/45 truncate mt-0.5">{step.streetName}</div>
+                            )}
+                          </div>
+                          <div className="text-right shrink-0">
+                            <div className="text-xs font-black text-emerald-400">{formatStepDistance(step.distanceMeters)}</div>
+                            {step.durationSeconds > 0 && (
+                              <div className="text-[10px] text-white/40">{Math.max(1, Math.round(step.durationSeconds / 60))}m</div>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         ) : viewMode === 'earnings' ? (
           <motion.div
@@ -1589,8 +3330,16 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                   {formatCurrency(earningsInfo.totalDue)}
                 </h2>
                 <p className="text-white/40 text-[10px] font-bold uppercase tracking-wider">
-                  Will be wired directly to your banking app
+                  Payout Method: Thursday Weekly ERP / CSV EFT Batch
                 </p>
+                {earningsInfo.totalCodDeductionDue > 0 && (
+                  <p className="text-amber-300 text-[10px] font-bold mt-1.5">
+                    Includes -{formatCurrency(earningsInfo.totalCodDeductionDue)} COD 5% platform fee offset
+                    {earningsInfo.carriedCodDebtBalance > 0
+                      ? ` (${formatCurrency(earningsInfo.carriedCodDebtBalance)} carried to next online payouts)`
+                      : ''}
+                  </p>
+                )}
               </div>
 
               <div className="bg-white/5 border border-white/10 p-8 rounded-[2rem] relative overflow-hidden">
@@ -1606,21 +3355,25 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
               <div className="bg-white/5 border border-white/10 p-8 rounded-[2rem] flex flex-col justify-between">
                 <div>
                   <h3 className="text-xs font-black text-white uppercase tracking-wider mb-2 flex items-center gap-1.5">
-                    <Info size={13} className="text-primary" /> Payout Structure
+                    <Info size={13} className="text-primary" /> Payout Structure (Pricing Config)
                   </h3>
                   <ul className="space-y-1 text-[11px] font-semibold text-white/60">
                     <li className="flex justify-between">
-                      <span>Base Delivery Fee:</span>
-                      <span className="text-white font-bold">R30 / delivery</span>
+                      <span>OSM Base (≤ 3 km):</span>
+                      <span className="text-white font-bold">{formatCurrency(effectiveDriverRates.baseFee)} / order</span>
                     </li>
                     <li className="flex justify-between">
-                      <span>Multi-order Incentive:</span>
-                      <span className="text-white font-bold">+R15 / order (for N &gt; 1)</span>
+                      <span>Per KM Rate (&gt; 3 km):</span>
+                      <span className="text-white font-bold">+{formatCurrency(effectiveDriverRates.perKmRate)} / km</span>
+                    </li>
+                    <li className="flex justify-between">
+                      <span>Platform Share:</span>
+                      <span className="text-amber-400 font-bold">5% (You keep 95% + 85% tips)</span>
                     </li>
                   </ul>
                 </div>
                 <div className="pt-4 border-t border-white/5 text-[9px] text-white/30 font-bold uppercase tracking-wider">
-                  Automated batching applies
+                  Fallback flat fee: {formatCurrency(effectiveDriverRates.fallbackFee)} (when GPS distance unavailable)
                 </div>
               </div>
             </div>
@@ -1665,20 +3418,26 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                           </span>
                         </div>
                         <div className="text-right">
-                          <span className="text-2xl font-black text-white block">{formatCurrency(run.payout)}</span>
+                          <span className={cn(
+                            'text-2xl font-black block',
+                            run.payout < 0 ? 'text-amber-400' : 'text-white'
+                          )}>
+                            {run.payout < 0 ? `-${formatCurrency(Math.abs(run.payout))}` : formatCurrency(run.payout)}
+                          </span>
                           <span className="text-[9px] text-white/40 font-bold uppercase tracking-widest block">
                             {run.orders.length} order{run.orders.length > 1 ? 's' : ''} in batch
                           </span>
-                          {run.orders.some(o => (o as any).driverVehicleType === 'car') ? (
+                          {run.codOrdersCount > 0 && run.onlineOrdersCount === 0 ? (
+                            <span className="text-[9px] text-amber-400 font-extrabold uppercase tracking-widest block mt-0.5">
+                              💵 COD Delivery • 5% Platform Offset
+                            </span>
+                          ) : run.orders.some(o => (o as any).driverVehicleType === 'car') ? (
                             <div className="text-[9px] text-emerald-400 font-extrabold uppercase mt-0.5">
-                              🚗 Car Rate • 
-                              {run.orders.some(o => (o as any).driverPrefOption1) ? " Option 1 (R25 base + fuel rate)" :
-                               run.orders.some(o => (o as any).driverPrefOption2) ? " Option 2 (R30 base + fuel rate)" :
-                               run.orders.some(o => (o as any).driverPrefOption3) ? " Option 3 (Batch)" : " Custom Car"}
+                              🚗 Car Delivery • Pricing Config (95% net)
                             </div>
                           ) : (
                             <span className="text-[9px] text-white/30 font-bold uppercase tracking-widest block mt-0.5">
-                              🏍️ Motorcycle rate (R30 base)
+                              🛵 Delivery Pricing Config (95% net)
                             </span>
                           )}
                         </div>
@@ -1689,34 +3448,40 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                         <div className="space-y-1.5">
                           <span className="text-[9px] font-black uppercase text-white/40 tracking-widest block mb-1">Fee Breakdown</span>
                           <div className="flex justify-between">
-                            <span className="text-white/50">Base fee (First 3km):</span>
+                            <span className="text-white/50">OSM Base Fee (First 3km):</span>
                             <span className="text-white font-bold">{formatCurrency(run.basePayout)}</span>
                           </div>
-                          {run.smallOrderDeduction > 0 && (
-                            <div className="flex justify-between text-red-400">
-                              <span>Small order deduction (&lt;R150):</span>
-                              <span className="font-bold">-{formatCurrency(run.smallOrderDeduction)}</span>
-                            </div>
-                          )}
-                          {run.smallOrderBonus !== undefined && run.smallOrderBonus > 0 && (
-                            <div className="flex justify-between text-emerald-400">
-                              <span>Small-Order Recovery Bonus:</span>
-                              <span className="font-bold">+{formatCurrency(run.smallOrderBonus)}</span>
-                            </div>
-                          )}
-                          {run.premiumBonus !== undefined && run.premiumBonus > 0 && (
-                            <div className="flex justify-between text-emerald-400">
-                              <span>Premium High-Volume Bonus:</span>
-                              <span className="font-bold">+{formatCurrency(run.premiumBonus)}</span>
-                            </div>
-                          )}
                           <div className="flex justify-between">
-                            <span className="text-white/50">Extra distance payout:</span>
+                            <span className="text-white/50">Extra Distance (&gt; 3km):</span>
                             <span className="text-emerald-400 font-bold">+{formatCurrency(run.extraDistancePayout)}</span>
                           </div>
+                          <div className="flex justify-between border-t border-white/5 pt-1">
+                            <span className="text-white/60">Gross Delivery Earnings:</span>
+                            <span className="text-white font-bold">{formatCurrency(run.grossDeliveryEarnings)}</span>
+                          </div>
+                          <div className="flex justify-between text-amber-400">
+                            <span>Platform Share (5%):</span>
+                            <span className="font-bold">-{formatCurrency(run.platformFee)}</span>
+                          </div>
+                          <div className="flex justify-between text-emerald-400">
+                            <span>Your Net Delivery Share (95%):</span>
+                            <span className="font-bold">{formatCurrency(run.netDeliveryEarnings)}</span>
+                          </div>
+                          {run.customerTips !== undefined && run.customerTips > 0 && (
+                            <div className="flex justify-between text-amber-400">
+                              <span>Customer Tip (85% Driver Share):</span>
+                              <span className="font-bold">+{formatCurrency(run.customerTips)}</span>
+                            </div>
+                          )}
+                          {run.codPlatformDeduction > 0 && (
+                            <div className="flex justify-between text-amber-400 border-t border-white/5 pt-1">
+                              <span>COD 5% Platform Deduction ({run.codOrdersCount} COD):</span>
+                              <span className="font-bold">-{formatCurrency(run.codPlatformDeduction)}</span>
+                            </div>
+                          )}
                         </div>
                         <div className="space-y-1.5 border-t sm:border-t-0 sm:border-l border-white/5 pt-3 sm:pt-0 sm:pl-4">
-                          <span className="text-[9px] font-black uppercase text-white/40 tracking-widest block mb-1">Route & Paystack Share</span>
+                          <span className="text-[9px] font-black uppercase text-white/40 tracking-widest block mb-1">Route &amp; Paystack Share</span>
                           <div className="flex justify-between">
                             <span className="text-white/50">Total OSM route:</span>
                             <span className="text-white font-bold">{run.totalDistance} km</span>
@@ -1728,7 +3493,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                                 <span className="font-bold">{formatCurrency(run.paystackFeeTotal)}</span>
                               </div>
                               <div className="flex justify-between text-emerald-400">
-                                <span>Your share of fee:</span>
+                                <span>Your share of Paystack fee:</span>
                                 <span className="font-extrabold">R0.00 (Excluded)</span>
                               </div>
                             </>
@@ -1793,20 +3558,26 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                           </span>
                         </div>
                         <div className="text-right sm:text-right">
-                          <span className="text-lg font-black text-emerald-400 block">{formatCurrency(run.payout)}</span>
+                          <span className={cn(
+                            'text-lg font-black block',
+                            run.payout < 0 ? 'text-amber-400' : 'text-emerald-400'
+                          )}>
+                            {run.payout < 0 ? `-${formatCurrency(Math.abs(run.payout))}` : formatCurrency(run.payout)}
+                          </span>
                           <span className="text-[9px] text-white/30 font-bold uppercase tracking-widest block">
                             {run.orders.length} order{run.orders.length > 1 ? 's' : ''} batched
                           </span>
-                          {run.orders.some(o => (o as any).driverVehicleType === 'car') ? (
+                          {run.codOrdersCount > 0 && run.onlineOrdersCount === 0 ? (
+                            <span className="text-[9px] text-amber-400 font-extrabold uppercase tracking-widest block mt-0.5">
+                              💵 COD Delivery • 5% Settled
+                            </span>
+                          ) : run.orders.some(o => (o as any).driverVehicleType === 'car') ? (
                             <div className="text-[9px] text-emerald-400 font-extrabold uppercase mt-0.5">
-                              🚗 Car Rate • 
-                              {run.orders.some(o => (o as any).driverPrefOption1) ? " Option 1 (R25 base + fuel rate)" :
-                               run.orders.some(o => (o as any).driverPrefOption2) ? " Option 2 (R30 base + fuel rate)" :
-                               run.orders.some(o => (o as any).driverPrefOption3) ? " Option 3 (Batch)" : " Custom Car"}
+                              🚗 Car Delivery • Pricing Config (95% net)
                             </div>
                           ) : (
                             <span className="text-[9px] text-white/30 font-bold uppercase tracking-widest block mt-0.5">
-                              🏍️ Motorcycle rate (R30 base)
+                              🛵 Delivery Pricing Config (95% net)
                             </span>
                           )}
                         </div>
@@ -1817,34 +3588,40 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                         <div className="space-y-1.5">
                           <span className="text-[9px] font-black uppercase text-white/30 tracking-widest block mb-1">Fee Breakdown</span>
                           <div className="flex justify-between">
-                            <span>Base fee (First 3km):</span>
+                            <span>OSM Base Fee (First 3km):</span>
                             <span className="text-white/70 font-bold">{formatCurrency(run.basePayout)}</span>
                           </div>
-                          {run.smallOrderDeduction > 0 && (
-                            <div className="flex justify-between text-red-400/80">
-                              <span>Small order deduction (&lt;R150):</span>
-                              <span className="font-bold">-{formatCurrency(run.smallOrderDeduction)}</span>
-                            </div>
-                          )}
-                          {run.smallOrderBonus !== undefined && run.smallOrderBonus > 0 && (
-                            <div className="flex justify-between text-emerald-400/80">
-                              <span>Small-Order Recovery Bonus:</span>
-                              <span className="font-bold">+{formatCurrency(run.smallOrderBonus)}</span>
-                            </div>
-                          )}
-                          {run.premiumBonus !== undefined && run.premiumBonus > 0 && (
-                            <div className="flex justify-between text-emerald-400/80">
-                              <span>Premium High-Volume Bonus:</span>
-                              <span className="font-bold">+{formatCurrency(run.premiumBonus)}</span>
-                            </div>
-                          )}
                           <div className="flex justify-between">
-                            <span>Extra distance payout:</span>
+                            <span>Extra Distance (&gt; 3km):</span>
                             <span className="text-emerald-400/80 font-bold">+{formatCurrency(run.extraDistancePayout)}</span>
                           </div>
+                          <div className="flex justify-between border-t border-white/5 pt-1">
+                            <span>Gross Delivery Earnings:</span>
+                            <span className="text-white/70 font-bold">{formatCurrency(run.grossDeliveryEarnings)}</span>
+                          </div>
+                          <div className="flex justify-between text-amber-400/80">
+                            <span>Platform Share (5%):</span>
+                            <span className="font-bold">-{formatCurrency(run.platformFee)}</span>
+                          </div>
+                          <div className="flex justify-between text-emerald-400/80">
+                            <span>Your Net Delivery Share (95%):</span>
+                            <span className="font-bold">{formatCurrency(run.netDeliveryEarnings)}</span>
+                          </div>
+                          {run.customerTips !== undefined && run.customerTips > 0 && (
+                            <div className="flex justify-between text-amber-400/80">
+                              <span>Customer Tip (85% Driver Share):</span>
+                              <span className="font-bold">+{formatCurrency(run.customerTips)}</span>
+                            </div>
+                          )}
+                          {run.codPlatformDeduction > 0 && (
+                            <div className="flex justify-between text-amber-400/80 border-t border-white/5 pt-1">
+                              <span>COD 5% Platform Deduction ({run.codOrdersCount} COD):</span>
+                              <span className="font-bold">-{formatCurrency(run.codPlatformDeduction)}</span>
+                            </div>
+                          )}
                         </div>
                         <div className="space-y-1.5 border-t sm:border-t-0 sm:border-l border-white/5 pt-3 sm:pt-0 sm:pl-4">
-                          <span className="text-[9px] font-black uppercase text-white/30 tracking-widest block mb-1">Route & Paystack Share</span>
+                          <span className="text-[9px] font-black uppercase text-white/30 tracking-widest block mb-1">Route &amp; Paystack Share</span>
                           <div className="flex justify-between">
                             <span>Total OSM route:</span>
                             <span className="text-white/70 font-bold">{run.totalDistance} km</span>
@@ -1856,7 +3633,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                                 <span className="font-bold">{formatCurrency(run.paystackFeeTotal)}</span>
                               </div>
                               <div className="flex justify-between text-emerald-400/80">
-                                <span>Your share of fee:</span>
+                                <span>Your share of Paystack fee:</span>
                                 <span className="font-extrabold">R0.00 (Excluded)</span>
                               </div>
                             </>
@@ -1925,12 +3702,34 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                   <label className="text-[10px] font-black uppercase tracking-widest text-white/40 block mb-3">
                     What type of vehicle do you use for deliveries?
                   </label>
-                  <div className="grid grid-cols-2 gap-4">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    <button
+                      type="button"
+                      onClick={() => handleVehicleTypeChange('bicycle')}
+                      className={`px-3 py-3.5 rounded-xl border font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer ${
+                        vehicleType === 'bicycle'
+                          ? 'bg-primary/20 border-primary text-primary shadow-lg shadow-primary/5'
+                          : 'bg-white/5 border-white/10 text-white/60 hover:text-white hover:bg-white/10'
+                      }`}
+                    >
+                      🚲 Bicycle
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleVehicleTypeChange('scooter')}
+                      className={`px-3 py-3.5 rounded-xl border font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer ${
+                        vehicleType === 'scooter'
+                          ? 'bg-primary/20 border-primary text-primary shadow-lg shadow-primary/5'
+                          : 'bg-white/5 border-white/10 text-white/60 hover:text-white hover:bg-white/10'
+                      }`}
+                    >
+                      🛵 Scooter
+                    </button>
                     <button
                       type="button"
                       onClick={() => handleVehicleTypeChange('motorcycle')}
-                      className={`px-4 py-3.5 rounded-xl border font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer ${
-                        vehicleType === 'motorcycle'
+                      className={`px-3 py-3.5 rounded-xl border font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer ${
+                        (vehicleType === 'motorcycle' || vehicleType === 'motorbike')
                           ? 'bg-primary/20 border-primary text-primary shadow-lg shadow-primary/5'
                           : 'bg-white/5 border-white/10 text-white/60 hover:text-white hover:bg-white/10'
                       }`}
@@ -1940,7 +3739,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                     <button
                       type="button"
                       onClick={() => handleVehicleTypeChange('car')}
-                      className={`px-4 py-3.5 rounded-xl border font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer ${
+                      className={`px-3 py-3.5 rounded-xl border font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer ${
                         vehicleType === 'car'
                           ? 'bg-primary/20 border-primary text-primary shadow-lg shadow-primary/5'
                           : 'bg-white/5 border-white/10 text-white/60 hover:text-white hover:bg-white/10'
@@ -1973,7 +3772,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                         <div className="text-xs">
                           <span className="font-extrabold text-white block uppercase tracking-wide text-[10px] text-primary">Option 1 (Receive All Delivery Types)</span>
                           <span className="text-white/70 font-semibold mt-1 block leading-normal">
-                            I am fine with delivering the small order packages which have a <span className="text-primary font-bold">R25 base fee</span> + km rates, and eligible for <span className="text-emerald-400 font-bold">R5.00 Small-Order Recovery Bonus</span> or <span className="text-emerald-400 font-bold">R5.00 Premium High-Volume Bonus</span> (when any single order in the batch is R242.00 or more).
+                            I accept all package sizes paid using the configured Owner Portal rate (<span className="text-primary font-bold">R{effectiveDriverRates.baseFee.toFixed(2)} base ≤ 3km</span> + <span className="text-primary font-bold">R{effectiveDriverRates.perKmRate.toFixed(2)}/km</span> extra, 95% net driver payout after 5% platform fee).
                           </span>
                         </div>
                       </label>
@@ -1989,10 +3788,10 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                         <div className="text-xs">
                           <span className="font-extrabold text-white block uppercase tracking-wide text-[10px] text-primary">Option 2 (Normal Delivery Packages)</span>
                           <span className="text-white/70 font-semibold mt-1 block leading-normal">
-                            I am fine with delivering the normal order packages which have a <span className="text-primary font-bold">R30 base fee</span> + km rates to cover my fuel.
+                            I prefer standard packages paid from the Owner Portal delivery rate (<span className="text-primary font-bold">R{effectiveDriverRates.baseFee.toFixed(2)} base ≤ 3km</span> + <span className="text-primary font-bold">R{effectiveDriverRates.perKmRate.toFixed(2)}/km</span> extra, less 5% platform share).
                           </span>
                           <span className="text-white/40 text-[9px] font-medium block mt-1">
-                            * Note: Only eligible for single orders with subtotal 150+ or batched orders where the orders R150.
+                            * Note: Eligible for single orders with subtotal R150+ or batched orders where orders are R150+.
                           </span>
                         </div>
                       </label>
@@ -2008,10 +3807,10 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                         <div className="text-xs">
                           <span className="font-extrabold text-white block uppercase tracking-wide text-[10px] text-primary">Option 3 (Batch Deliveries Only)</span>
                           <span className="text-white/70 font-semibold mt-1 block leading-normal">
-                            I only prefer batch deliveries that pay a <span className="text-primary font-bold">R30 base fee + R15 per additional batch order</span> + km rates to cover my fuel and heading to the same direction.
+                            I prefer batched deliveries paid per order from the Owner Portal delivery pricing (<span className="text-primary font-bold">R{effectiveDriverRates.baseFee.toFixed(2)} base + R{effectiveDriverRates.perKmRate.toFixed(2)}/km</span>, 95% net driver payout after 5% platform fee).
                           </span>
                           <span className="text-white/40 text-[9px] font-medium block mt-1">
-                            * Note: The drop-off (customer destination) locations of the orders within the batch must be at least a OSM 2.5 km or less away from each other to prevent overlapping drops.
+                            * Note: The drop-off (customer destination) locations of the orders within the batch must be within OSM 2.5 km of each other to prevent overlapping drops.
                           </span>
                         </div>
                       </label>
@@ -2025,6 +3824,17 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                 <h3 className="text-xs font-black text-white uppercase tracking-wider border-b border-white/5 pb-2 flex items-center gap-2">
                   <Landmark size={14} className="text-primary" /> Payout Banking Details
                 </h3>
+
+                <div className="p-3.5 rounded-xl border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-amber-500/10 border-amber-500/30 text-amber-200">
+                  <div>
+                    <span className="text-[10px] font-black uppercase tracking-wider block">
+                      Payout Mode: Thursday ERP / CSV Weekly Payout
+                    </span>
+                    <span className="text-[11px] opacity-80">
+                      Compiled every Thursday at 23:59 CAT into the weekly EFT payout batch (less 5% platform fee on online &amp; COD deliveries).
+                    </span>
+                  </div>
+                </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
@@ -2193,19 +4003,34 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                           ))}
                         </div>
                       </div>
-                      <button
-                        onClick={() => {
-                          if (point.lat && point.lng) {
-                             handleOpenSingleDestination(point.lat, point.lng);
-                          } else {
-                             window.open(`https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(point.address)}&travelmode=driving`, '_blank');
-                          }
-                        }}
-                        className="w-full py-2 bg-white/5 border border-white/10 text-white rounded-xl text-[10px] font-black uppercase tracking-widest hover:bg-white/10 transition-all flex items-center justify-center gap-2"
-                      >
-                        <Navigation size={12} />
-                        Navigate to Restaurant
-                      </button>
+                      <div className="grid grid-cols-2 gap-2 mt-2">
+                        <button
+                          onClick={() => {
+                            if (point.lat && point.lng) {
+                              handleFetchAndShowOsrmRoute(point.lat, point.lng, point.name, point.id);
+                            } else {
+                              alert("Store GPS coordinates missing for OSRM route calculation.");
+                            }
+                          }}
+                          className="py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-[10px] font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 shadow-md shadow-emerald-600/20"
+                        >
+                          <Navigation size={12} />
+                          OSRM Route
+                        </button>
+                        <button
+                          onClick={() => {
+                            if (point.lat && point.lng) {
+                               handleOpenSingleDestination(point.lat, point.lng);
+                            } else {
+                               window.open(`https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(point.address)}&travelmode=driving`, '_blank');
+                            }
+                          }}
+                          className="py-2.5 bg-white/10 hover:bg-white/20 text-white rounded-xl text-[10px] font-bold uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 border border-white/10"
+                        >
+                          <ExternalLink size={12} />
+                          Google Maps
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -2291,41 +4116,179 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                             </div>
                           ))}
                         </div>
+
+                        {/* Cash on Delivery (COD) Collection & Restaurant Handover Panel for Driver */}
+                        {(order.paymentMethod === 'cod' || order.isCod) && (
+                          <div className="bg-emerald-500/10 border border-emerald-500/30 p-4 rounded-2xl space-y-3 my-3">
+                            <div className="flex items-center justify-between border-b border-emerald-500/20 pb-2">
+                              <div className="flex items-center gap-2">
+                                <Banknote className="text-emerald-400" size={20} />
+                                <span className="text-xs font-black uppercase text-emerald-300 tracking-wider">
+                                  Cash on Delivery Order
+                                </span>
+                              </div>
+                              <span className="text-sm font-black text-emerald-300 font-mono">
+                                Collect R{order.totalAmount.toFixed(2)}
+                              </span>
+                            </div>
+
+                            {/* Fleet Driver Financial Breakdown */}
+                            <div className="grid grid-cols-2 gap-2 text-xs bg-black/40 p-3 rounded-xl border border-white/5">
+                              {(() => {
+                                const isInHouse = order.driverType === 'in_house';
+                                const fallbackDelShare = Number(order.deliveryFee || 0);
+                                const computedDriverKeep =
+                                  order.driverPayShare ??
+                                  Math.round((fallbackDelShare + calculateDriverTipShare(order.tipAmount || 0)) * 100) / 100;
+                                const computedHandover =
+                                  order.restaurantCashCollectShare ??
+                                  Math.round((Number(order.totalAmount || 0) - computedDriverKeep) * 100) / 100;
+                                return (
+                                  <>
+                                    <div>
+                                      <span className="text-[9px] font-black uppercase text-white/40 tracking-widest block">Driver Pay Kept</span>
+                                      <span className="text-sm font-black text-amber-400 font-mono">
+                                        R{computedDriverKeep.toFixed(2)}
+                                      </span>
+                                      <span className="text-[8px] text-white/40 block mt-0.5">
+                                        {isInHouse
+                                          ? 'Delivery fee + 85% tips'
+                                          : 'Delivery fee + 85% tips (5% offset on Thu EFT)'}
+                                      </span>
+                                    </div>
+
+                                    <div>
+                                      <span className="text-[9px] font-black uppercase text-white/40 tracking-widest block">Hand Over To Store</span>
+                                      <span className="text-sm font-black text-emerald-400 font-mono">
+                                        R{computedHandover.toFixed(2)}
+                                      </span>
+                                      <span className="text-[8px] text-white/40 block mt-0.5">Turn in to restaurant</span>
+                                    </div>
+                                  </>
+                                );
+                              })()}
+                            </div>
+
+                            {/* Restaurant Handover PIN Verification */}
+                            <div className="pt-2">
+                              {order.cashHandedOver ? (
+                                <div className="p-3 bg-emerald-500/20 border border-emerald-500/40 rounded-xl text-center flex items-center justify-center gap-2 text-emerald-300 text-xs font-black uppercase tracking-wider">
+                                  <CheckCircle size={16} />
+                                  <span>✓ Cash Handover Confirmed with Restaurant</span>
+                                </div>
+                              ) : (
+                                <div className="bg-black/30 p-3 rounded-xl border border-white/10 space-y-2">
+                                  <div className="flex justify-between items-center text-xs">
+                                    <span className="font-bold text-white flex items-center gap-1.5">
+                                      <Key size={14} className="text-amber-400" /> Enter Restaurant Handover PIN
+                                    </span>
+                                    <span className="text-[9px] text-white/50">Ask store staff for 4-digit PIN</span>
+                                  </div>
+                                  <div className="flex gap-2">
+                                    <input
+                                      type="text"
+                                      pattern="[0-9]*"
+                                      maxLength={4}
+                                      value={codHandoverPins[order.id] || ''}
+                                      onChange={e => setCodHandoverPins(prev => ({ ...prev, [order.id]: e.target.value.replace(/\D/g, '') }))}
+                                      placeholder="e.g. 4829"
+                                      className="w-28 px-3 py-2 bg-black border border-white/20 rounded-xl text-center font-mono font-black text-sm text-amber-300 outline-none focus:border-amber-400"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => handleConfirmCashHandover(order)}
+                                      disabled={verifyingCodOrderId === order.id}
+                                      className="flex-1 px-4 py-2 bg-amber-500 hover:bg-amber-400 text-stone-950 font-black text-xs uppercase rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5"
+                                    >
+                                      {verifyingCodOrderId === order.id ? <Loader2 size={14} className="animate-spin" /> : 'Confirm Handover'}
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        )}
                       </div>
 
                       <div className="flex flex-row md:flex-col gap-3 w-full md:w-auto">
-                        <div className="grid grid-cols-2 gap-2 flex-1 md:w-48">
+                        <div className="grid grid-cols-2 gap-2 flex-1 md:w-56">
+                          {/* "I'm Here" Customer Notification Button */}
+                          <div className="col-span-2">
+                            <button
+                              onClick={() => handleDriverArrived(order)}
+                              disabled={arrivedNotifyingIds.includes(order.id)}
+                              className={`w-full py-3 px-3 rounded-xl font-black text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 shadow-lg cursor-pointer ${
+                                order.driverArrivedAt
+                                  ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-emerald-950/40 border border-emerald-400/30'
+                                  : 'bg-gradient-to-r from-amber-500 via-[#f58220] to-amber-600 hover:brightness-110 text-white shadow-[#f58220]/30 animate-pulse'
+                              }`}
+                            >
+                              {arrivedNotifyingIds.includes(order.id) ? (
+                                <>
+                                  <Loader2 size={16} className="animate-spin text-white" />
+                                  <span>Sending Alert...</span>
+                                </>
+                              ) : order.driverArrivedAt ? (
+                                <>
+                                  <CheckCircle2 size={16} className="text-white shrink-0" />
+                                  <span>
+                                    {order.driverArrivedCount && order.driverArrivedCount > 1 
+                                      ? `Arrived (${order.driverArrivedCount}x Sent)` 
+                                      : 'Outside • Notified'}
+                                  </span>
+                                </>
+                              ) : (
+                                <>
+                                  <BellRing size={16} className="text-white shrink-0" />
+                                  <span>📍 I'M HERE (Notify Phone)</span>
+                                </>
+                              )}
+                            </button>
+                            {order.driverArrivedAt && (
+                              <div className="flex items-center justify-between mt-1 px-1 text-[10px] text-white/50">
+                                <span className="font-semibold text-emerald-400">✓ Customer alerted outside</span>
+                                <button
+                                  onClick={() => handleDriverArrived(order)}
+                                  disabled={arrivedNotifyingIds.includes(order.id)}
+                                  className="text-primary hover:underline font-bold cursor-pointer"
+                                >
+                                  Ping Again
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
                           <button
                             onClick={() => handleOpenSingleDestination(order.location.lat, order.location.lng)}
-                            className="flex items-center justify-center gap-1.5 py-3 bg-white/5 border border-white/10 text-white rounded-xl font-bold text-[11px] hover:bg-white/10 transition-all"
+                            className="flex items-center justify-center gap-1.5 py-2.5 bg-white/5 border border-white/10 text-white rounded-xl font-bold text-[11px] hover:bg-white/10 transition-all cursor-pointer"
                             title="Open in Google Maps"
                           >
                             <img src="https://www.google.com/s2/favicons?domain=maps.google.com&sz=32" className="w-3.5 h-3.5" alt="" />
                             Maps
                           </button>
                           <button
-                            onClick={() => openWhatsApp(order.customerPhone, order.customerName)}
-                            className="flex items-center justify-center gap-1.5 py-3 bg-[#25D366] text-white rounded-xl font-bold text-[11px] hover:opacity-90 transition-all shadow-sm"
-                            title="WhatsApp Chat"
+                            onClick={() => sendArrivalWhatsApp(order.customerPhone, order.customerName, order.id, order.deliveryPin)}
+                            className="flex items-center justify-center gap-1.5 py-2.5 bg-[#25D366] text-white rounded-xl font-bold text-[11px] hover:opacity-90 transition-all shadow-sm cursor-pointer"
+                            title="WhatsApp Arrival Alert"
                           >
                             <MessageSquare size={15} />
-                            Chat
+                            WhatsApp
                           </button>
                           <button
                             onClick={() => callCustomer(order.customerPhone)}
-                            className="col-span-2 flex items-center justify-center gap-2 py-3 bg-primary text-white rounded-xl font-bold text-xs hover:opacity-90 transition-all shadow-lg shadow-primary/20"
+                            className="col-span-2 flex items-center justify-center gap-2 py-2.5 bg-white/10 hover:bg-white/15 border border-white/10 text-white rounded-xl font-bold text-xs transition-all cursor-pointer"
                             title="Direct Call"
                           >
-                            <Phone size={16} />
+                            <Phone size={15} className="text-primary" />
                             Call Customer
                           </button>
                         </div>
                         <button
                           onClick={() => setConfirmingOrderId(order.id)}
-                          className="flex-1 md:w-48 bg-white/5 border-2 border-dashed border-white/15 text-white/80 hover:text-white rounded-xl hover:border-white/30 py-4 text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2"
+                          className="flex-1 md:w-56 bg-primary/10 hover:bg-primary/20 border-2 border-primary/40 text-primary hover:text-white rounded-xl py-3.5 text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer shadow-md"
                         >
                           <CheckCircle size={18} className="text-primary" />
-                          Confirm Delivery
+                          Confirm PIN & Deliver
                         </button>
                       </div>
                     </motion.div>
@@ -2382,6 +4345,84 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                   Complete Order
                 </button>
               </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {showInHouseLoginModal && (
+          <div className="fixed inset-0 z-[2000] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95, y: 20 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, y: 20 }}
+              className="max-w-md w-full bg-[#141414] border border-white/10 rounded-3xl p-8 shadow-2xl text-white relative"
+            >
+              <button
+                type="button"
+                onClick={() => setShowInHouseLoginModal(false)}
+                className="absolute top-4 right-4 p-2 text-white/40 hover:text-white rounded-full hover:bg-white/10 cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+
+              <div className="w-14 h-14 bg-amber-500/20 border border-amber-500/30 text-amber-400 rounded-2xl flex items-center justify-center mx-auto mb-4">
+                <Bike size={28} />
+              </div>
+
+              <h3 className="text-xl font-black text-white text-center mb-1 uppercase italic tracking-tight">
+                In-House Driver Sign In
+              </h3>
+              <p className="text-white/50 text-center text-xs mb-6 font-medium">
+                Enter your assigned email address and access code provided by your restaurant manager.
+              </p>
+
+              <form onSubmit={handleInHouseLogin} className="space-y-4">
+                <div>
+                  <label className="block text-[10px] font-black uppercase text-white/40 tracking-widest mb-1">
+                    Driver Email
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    placeholder="e.g. driver@spot.co.za"
+                    value={inHouseLoginEmail}
+                    onChange={(e) => setInHouseLoginEmail(e.target.value)}
+                    className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-xs text-white placeholder-white/20 focus:outline-none focus:border-amber-400 font-medium"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-black uppercase text-white/40 tracking-widest mb-1">
+                    Access Code
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="e.g. 582104"
+                    value={inHouseLoginCode}
+                    onChange={(e) => setInHouseLoginCode(e.target.value)}
+                    className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 font-mono text-center text-lg tracking-widest font-black text-amber-300 focus:outline-none focus:border-amber-400"
+                  />
+                </div>
+
+                {inHouseLoginError && (
+                  <div className="p-3 bg-red-500/10 border border-red-500/20 rounded-xl text-red-400 text-xs font-bold flex items-center gap-2">
+                    <Info size={14} />
+                    <span>{inHouseLoginError}</span>
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={isLoggingInInHouse}
+                  className="w-full py-3.5 bg-amber-500 hover:bg-amber-400 text-stone-950 rounded-xl font-black text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 shadow-lg shadow-amber-500/20 cursor-pointer"
+                >
+                  {isLoggingInInHouse ? <Loader2 size={16} className="animate-spin" /> : <Key size={16} />}
+                  Log In to Restaurant Driver Portal
+                </button>
+              </form>
             </motion.div>
           </div>
         )}

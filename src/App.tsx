@@ -3,30 +3,123 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect } from 'react';
- import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
- import { AuthProvider, useAuth, handleFirestoreError, OperationType } from './firebase';
+import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
+import { BrowserRouter as Router, Routes, Route, Navigate, useLocation, useNavigate, Link } from 'react-router-dom';
+import { AuthProvider, useAuth, handleFirestoreError, OperationType, hasPreviousLoginSession, getRoleLandingRoute } from './firebase';
 import { CartProvider } from './context/CartContext';
+import { ParentalControlProvider } from './context/ParentalControlContext';
 import Navbar from './components/Navbar';
 import Login from './components/Login';
 import Profile from './components/Profile';
+import Footer from './components/Footer';
+import Menu from './components/Menu';
+import { motion, AnimatePresence } from 'motion/react';
+import { Loader2, ShieldAlert, ArrowLeft, Key, CheckCircle2 } from 'lucide-react';
+import GlobalDriverListener from './components/GlobalDriverListener';
+import GlobalRestaurantListener from './components/GlobalRestaurantListener';
+import GlobalCustomerArrivalListener from './components/GlobalCustomerArrivalListener';
+import GlobalExpoBridgeListener from './components/GlobalExpoBridgeListener';
+import OfflineIndicator from './components/OfflineIndicator';
+import FloatingTeamChatWidget from './components/FloatingTeamChatWidget';
+import OwnerContractArchiveBanner from './components/OwnerContractArchiveBanner';
+import craveLogo from './assets/images/the_crave_logo_1779111721398.png';
+
+/**
+ * Tracks and persists the current active route in localStorage so when a user
+ * leaves the app without closing it, their active page is restored when they return.
+ */
+function ActiveRouteTracker() {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const { profile, isOwner } = useAuth();
+  const prevRoleRef = useRef<string | undefined>(undefined);
+
+  // If background authorized_users sync promotes a signed-in user from customer to restaurant/driver on startup,
+  // forward them directly to their portal.
+  useEffect(() => {
+    const currentRole = profile?.role;
+    if (
+      prevRoleRef.current === 'customer' &&
+      (currentRole === 'restaurant' || currentRole === 'driver' || currentRole === 'rental_contractor') &&
+      (location.pathname === '/order' || location.pathname === '/' || location.pathname === '/landing')
+    ) {
+      const target = getRoleLandingRoute(profile, isOwner);
+      if (target) {
+        navigate(target, { replace: true });
+      }
+    }
+    prevRoleRef.current = currentRole;
+  }, [profile, isOwner, location.pathname, navigate]);
+
+  // Expose seamless React Router navigation bridge to global listeners & notification click callbacks
+  useEffect(() => {
+    (window as any).__craveNavigate = (targetPath: string) => {
+      if (typeof targetPath === 'string' && targetPath.trim()) {
+        const clean = targetPath.trim();
+        navigate(clean.startsWith('/') ? clean : `/${clean}`);
+      }
+    };
+    return () => {
+      delete (window as any).__craveNavigate;
+    };
+  }, [navigate]);
+
+  useEffect(() => {
+    const fullPath = location.pathname + location.search + location.hash;
+
+    const saveRoute = () => {
+      if (
+        location.pathname &&
+        location.pathname !== '/' &&
+        location.pathname !== '/login' &&
+        location.pathname !== '/landing'
+      ) {
+        try {
+          localStorage.setItem('crave_last_active_route', fullPath);
+        } catch {}
+      }
+    };
+
+    saveRoute();
+
+    // Persist when user switches to another app or minimizes the browser/app
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        saveRoute();
+      }
+    };
+
+    const handleBeforeUnload = () => {
+      saveRoute();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('pagehide', handleBeforeUnload);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('pagehide', handleBeforeUnload);
+    };
+  }, [location]);
+
+  return null;
+}
+
+// Direct static imports to eliminate WebView dynamic chunk fetching delays
 import Order from './components/Order';
 import AdminDashboard from './components/AdminDashboard';
 import DriverPortal from './components/DriverPortal';
 import RestaurantPortal from './components/RestaurantPortal';
 import FranchisePortal from './components/FranchisePortal';
+import TransportRentalPortal from './components/TransportRentalPortal';
 import FormulaCalculator from './components/FormulaCalculator';
 import SupportPortal from './components/SupportPortal';
 import Policies from './components/Policies';
-import Footer from './components/Footer';
-import Menu from './components/Menu';
-import { motion, AnimatePresence } from 'motion/react';
-import { Loader2, ShieldAlert, ArrowLeft, Key, CheckCircle2 } from 'lucide-react';
-import { Link, useNavigate } from 'react-router-dom';
 import TrackOrder from './components/TrackOrder';
 import JoinUsPortal from './components/JoinUsPortal';
-import GlobalDriverListener from './components/GlobalDriverListener';
-import GlobalRestaurantListener from './components/GlobalRestaurantListener';
+import SeniorAdminContractModal from './components/SeniorAdminContractModal';
 
 import { collection, query, onSnapshot, doc, setDoc, getDoc } from 'firebase/firestore';
 import { db } from './firebase';
@@ -131,8 +224,40 @@ const VerificationRequired = () => {
   );
 };
 
-const ProtectedRoute = ({ children, role }: { children: React.ReactNode, role?: 'admin' | 'driver' | 'restaurant' | 'franchise' }) => {
-  const { user, loading, isAdmin, isDriver, isRestaurant, isFranchise, needsVerification } = useAuth();
+const AppLoadingScreen = ({ 
+  title = "The Crave", 
+  message = "Checking your session...",
+  fullScreen = false,
+}: { 
+  title?: string; 
+  message?: string;
+  fullScreen?: boolean;
+}) => (
+  <div
+    className={
+      fullScreen
+        ? "min-h-screen w-full flex flex-col items-center justify-center bg-[#fafaf9] px-6 py-12 text-center select-none"
+        : "flex-1 flex flex-col items-center justify-center min-h-[60vh] bg-[#fafaf9] py-20 px-6 text-center select-none"
+    }
+  >
+    <img
+      src={craveLogo}
+      alt="The Crave"
+      className="h-[76px] w-[76px] object-contain rounded-[18px] mb-5"
+      referrerPolicy="no-referrer"
+    />
+    <div className="w-8 h-8 border-[3px] border-[#e7e5e4] border-t-[#f58220] rounded-full animate-spin mb-4" />
+    <h3 className="text-lg font-extrabold tracking-tight text-stone-900 mb-1">
+      {title}
+    </h3>
+    <p className="text-xs font-semibold text-stone-500 max-w-xs leading-relaxed">
+      {message}
+    </p>
+  </div>
+);
+
+const ProtectedRoute = ({ children, role }: { children: React.ReactNode, role?: 'admin' | 'driver' | 'restaurant' | 'franchise' | 'rental_contractor' }) => {
+  const { user, loading, isAdmin, isAccountant, isDriver, isRestaurant, isFranchise, isRentalContractor, needsVerification } = useAuth();
   const navigate = useNavigate();
 
   useEffect(() => {
@@ -141,58 +266,121 @@ const ProtectedRoute = ({ children, role }: { children: React.ReactNode, role?: 
     }
   }, [user, loading, navigate]);
 
-  if (loading) return <div className="flex justify-center items-center h-screen"><Loader2 className="animate-spin" /></div>;
+  if (loading) {
+    return (
+      <AppLoadingScreen 
+        title="Authenticating" 
+        message="Verifying security credentials..." 
+      />
+    );
+  }
   if (!user) return null;
   
   if (needsVerification) return <VerificationRequired />;
   
-  if (role === 'admin' && !isAdmin) return <AccessDenied />;
+  if (role === 'admin' && !isAdmin && !isAccountant) return <AccessDenied />;
   if (role === 'driver' && !isDriver) return <AccessDenied />;
   if (role === 'restaurant' && !isRestaurant) return <AccessDenied />;
   if (role === 'franchise' && !isFranchise) return <AccessDenied />;
+  if (role === 'rental_contractor' && !isRentalContractor) return <AccessDenied />;
 
   return <>{children}</>;
 };
 
 const Home = () => {
-  const { user, isAdmin, isDriver, isRestaurant, isFranchise, loading, needsVerification } = useAuth();
+  const { user, profile, isOwner, loading, authChecking } = useAuth();
   const navigate = useNavigate();
 
+  // Synchronously detect on initial render if this client was previously signed in
+  const [hadPreviousSession, setHadPreviousSession] = useState<boolean>(() => {
+    return hasPreviousLoginSession();
+  });
+
+  const isResolvingAuth = loading || authChecking;
+
+  // If auth check completes and confirms there is no active session, clear the flag
   useEffect(() => {
-    if (!loading && user && !needsVerification) {
-      if (isAdmin) {
-        navigate('/admin', { replace: true });
-      } else if (isDriver) {
-        navigate('/driver', { replace: true });
-      } else if (isFranchise) {
-        navigate('/franchise', { replace: true });
-      } else if (isRestaurant) {
-        navigate('/restaurant', { replace: true });
+    if (!isResolvingAuth && !user) {
+      setHadPreviousSession(false);
+    }
+  }, [isResolvingAuth, user]);
+
+  useEffect(() => {
+    if (isResolvingAuth) return;
+
+    if (user) {
+      // Preserve explicit push-notification deep-link route if launched from a notification tap
+      try {
+        const params = new URLSearchParams(window.location.search);
+        if (params.get('openRoute') || params.get('targetRoute') || params.get('notificationUrl')) {
+          return;
+        }
+      } catch {}
+
+      // Accounts assigned with a restaurant or driver role always land directly on their portal upon opening
+      const roleLandingRoute = getRoleLandingRoute(profile, isOwner);
+      if (roleLandingRoute) {
+        navigate(roleLandingRoute, { replace: true });
+        return;
+      }
+
+      // User is authenticated! Check if there is a saved active route from prior session
+      let savedRoute: string | null = null;
+      try {
+        savedRoute = localStorage.getItem('crave_last_active_route');
+      } catch {}
+
+      if (
+        savedRoute &&
+        savedRoute !== '/' &&
+        savedRoute !== '/login' &&
+        savedRoute !== '/landing'
+      ) {
+        navigate(savedRoute, { replace: true });
+      } else {
+        navigate('/order', { replace: true });
       }
     }
-  }, [loading, user, isAdmin, isDriver, isFranchise, isRestaurant, needsVerification, navigate]);
-  
-  if (loading) return (
-    <div className="flex justify-center items-center h-[60vh]">
-      <Loader2 className="animate-spin text-primary" size={32} />
-    </div>
-  );
-  
-  if (!user) return <Landing />;
-  
-  // Check verification first for all accounts with sensitive roles
-  if (needsVerification) return <VerificationRequired />;
-  
-  if (isAdmin || isDriver || isRestaurant || isFranchise) {
-    return null;
+  }, [user, profile, isOwner, isResolvingAuth, navigate]);
+
+  // Never show the landing page while auth is still resolving or when user is signed in
+  if (user || (hadPreviousSession && isResolvingAuth)) {
+    return (
+      <AppLoadingScreen 
+        fullScreen
+        title="Welcome Back" 
+        message="Resuming your Crave session..." 
+      />
+    );
   }
-  
-  // Custom signed-in landing/menu view or direct redirect
-  return <Order />;
+
+  if (isResolvingAuth) {
+    return (
+      <AppLoadingScreen 
+        fullScreen
+        title="The Crave" 
+        message="Checking your session..." 
+      />
+    );
+  }
+
+  // Only show the landing page to customers who are verified as NOT signed in
+  return <Landing />;
 };
 
 const Landing = () => {
+  const { user, profile, isOwner, loading, authChecking } = useAuth();
+  const navigate = useNavigate();
   const [settings, setSettings] = React.useState<BusinessSettings | null>(null);
+  const isResolvingAuth = loading || authChecking;
+
+  // If an already signed-in user visits /landing, immediately forward them to their role portal or /order
+  React.useEffect(() => {
+    if (!isResolvingAuth && user) {
+      const roleLandingRoute = getRoleLandingRoute(profile, isOwner);
+      navigate(roleLandingRoute || '/order', { replace: true });
+    }
+  }, [user, profile, isOwner, isResolvingAuth, navigate]);
 
   React.useEffect(() => {
     const path = 'settings/business';
@@ -205,6 +393,18 @@ const Landing = () => {
     });
     return () => unsub();
   }, []);
+
+  // Wait until authentication state is definitively known before ever displaying Sign In / Register
+  if (isResolvingAuth || user) {
+    const returning = Boolean(user) || hasPreviousLoginSession();
+    return (
+      <AppLoadingScreen 
+        fullScreen
+        title={returning ? "Welcome Back" : "The Crave"} 
+        message={returning ? "Opening your Crave account..." : "Checking your session..."} 
+      />
+    );
+  }
 
   const waNumber = settings?.whatsappNumber || '27123456789';
 
@@ -231,18 +431,24 @@ const Landing = () => {
         <p className="text-lg md:text-2xl text-white/80 mb-10 leading-relaxed max-w-lg mx-auto">
           Fast, reliable food delivery to your doorstep. Precision tracking, secure payments, and professional service.
         </p>
-        <div className="flex flex-col sm:flex-row gap-4 justify-center">
+        <div className="flex flex-col sm:flex-row flex-wrap gap-4 justify-center items-center">
+          <Link 
+            to="/login"
+            className="w-full sm:w-auto px-8 py-4 bg-white text-stone-900 rounded-xl font-bold text-lg hover:bg-stone-100 transition-all shadow-xl flex items-center justify-center gap-2"
+          >
+            <span>Sign In / Register</span>
+          </Link>
           <a 
             href={`https://wa.me/${waNumber}?text=Hi! I'd like to chat.`}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center justify-center px-8 py-4 bg-transparent text-white border-2 border-white/30 rounded-xl font-bold text-lg hover:bg-white/10 transition-all"
+            className="w-full sm:w-auto inline-flex items-center justify-center px-8 py-4 bg-transparent text-white border-2 border-white/30 rounded-xl font-bold text-lg hover:bg-white/10 transition-all"
           >
             Chat on WhatsApp
           </a>
           <Link 
             to="/order"
-            className="px-8 py-4 bg-[#f58220] text-white rounded-xl font-bold text-lg hover:opacity-90 transition-all shadow-lg"
+            className="w-full sm:w-auto px-8 py-4 bg-[#f58220] text-white rounded-xl font-bold text-lg hover:opacity-90 transition-all shadow-lg flex items-center justify-center"
           >
             View Menu & Prices
           </Link>
@@ -274,49 +480,97 @@ const Landing = () => {
   );
 };
 
+const PageFallback = () => (
+  <AppLoadingScreen 
+    title="Loading The Crave" 
+    message="Preparing page components..." 
+  />
+);
+
 const SupportView = () => {
   const navigate = useNavigate();
   return <SupportPortal onBack={() => navigate(-1)} />;
 };
 
+const PUBLIC_POLICY_PATHS = ['/terms', '/privacy', '/shipping', '/refund-policy'];
+
+const AppShell = () => {
+  const { authChecking, user } = useAuth();
+  const location = useLocation();
+  const isPolicyRoute = PUBLIC_POLICY_PATHS.includes(location.pathname);
+
+  if (authChecking && !isPolicyRoute) {
+    const returning = Boolean(user) || hasPreviousLoginSession();
+    return (
+      <AppLoadingScreen
+        fullScreen
+        title={returning ? "Welcome Back" : "The Crave"}
+        message={returning ? "Signing you back in..." : "Checking your session..."}
+      />
+    );
+  }
+
+  return (
+    <div className="min-h-screen flex flex-col bg-stone-50 font-sans text-stone-900 selection:bg-stone-900 selection:text-white overflow-x-hidden">
+      <Navbar />
+      <main className="flex-1 flex flex-col">
+        <Suspense fallback={<PageFallback />}>
+          <Routes>
+            <Route path="/" element={<Home />} />
+            <Route path="/landing" element={<Landing />} />
+            <Route path="/login" element={<Login />} />
+            <Route path="/profile" element={<ProtectedRoute><Profile /></ProtectedRoute>} />
+            <Route path="/order" element={<Order />} />
+            <Route path="/track" element={<ProtectedRoute><TrackOrder /></ProtectedRoute>} />
+            <Route path="/track/:orderId" element={<ProtectedRoute><TrackOrder /></ProtectedRoute>} />
+            <Route path="/track-order" element={<ProtectedRoute><TrackOrder /></ProtectedRoute>} />
+            <Route path="/track-order/:orderId" element={<ProtectedRoute><TrackOrder /></ProtectedRoute>} />
+            <Route path="/support" element={<ProtectedRoute><SupportView /></ProtectedRoute>} />
+            <Route path="/join-us" element={<ProtectedRoute><JoinUsPortal /></ProtectedRoute>} />
+            <Route path="/admin" element={<ProtectedRoute role="admin"><AdminDashboard /></ProtectedRoute>} />
+            <Route path="/calculator" element={<ProtectedRoute role="admin"><FormulaCalculator /></ProtectedRoute>} />
+            <Route path="/driver" element={<ProtectedRoute role="driver"><DriverPortal /></ProtectedRoute>} />
+            <Route path="/restaurant" element={<ProtectedRoute role="restaurant"><RestaurantPortal /></ProtectedRoute>} />
+            <Route path="/franchise" element={<ProtectedRoute role="franchise"><FranchisePortal /></ProtectedRoute>} />
+            <Route path="/rental-portal" element={<ProtectedRoute role="rental_contractor"><TransportRentalPortal /></ProtectedRoute>} />
+            
+            {/* Policy Routes */}
+            <Route path="/terms" element={<Policies type="terms" />} />
+            <Route path="/privacy" element={<Policies type="privacy" />} />
+            <Route path="/shipping" element={<Policies type="shipping" />} />
+            <Route path="/refund-policy" element={<Policies type="refund" />} />
+            
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        </Suspense>
+      </main>
+      <Footer />
+      <OfflineIndicator />
+      <FloatingTeamChatWidget />
+    </div>
+  );
+};
+
 export default function App() {
   return (
-    <AuthProvider>
-      <GlobalDriverListener />
-      <GlobalRestaurantListener />
-      <CartProvider>
-        <Router>
-        <div className="min-h-screen bg-stone-50 font-sans text-stone-900 selection:bg-stone-900 selection:text-white overflow-x-hidden">
-          <Navbar />
-          <main>
-            <Routes>
-              <Route path="/" element={<Home />} />
-              <Route path="/login" element={<Login />} />
-              <Route path="/profile" element={<ProtectedRoute><Profile /></ProtectedRoute>} />
-              <Route path="/order" element={<ProtectedRoute><Order /></ProtectedRoute>} />
-              <Route path="/track" element={<ProtectedRoute><TrackOrder /></ProtectedRoute>} />
-              <Route path="/support" element={<ProtectedRoute><SupportView /></ProtectedRoute>} />
-              <Route path="/join-us" element={<ProtectedRoute><JoinUsPortal /></ProtectedRoute>} />
-              <Route path="/admin" element={<ProtectedRoute role="admin"><AdminDashboard /></ProtectedRoute>} />
-              <Route path="/calculator" element={<ProtectedRoute role="admin"><FormulaCalculator /></ProtectedRoute>} />
-              <Route path="/driver" element={<ProtectedRoute role="driver"><DriverPortal /></ProtectedRoute>} />
-              <Route path="/restaurant" element={<ProtectedRoute role="restaurant"><RestaurantPortal /></ProtectedRoute>} />
-              <Route path="/franchise" element={<ProtectedRoute role="franchise"><FranchisePortal /></ProtectedRoute>} />
-              
-              {/* Policy Routes */}
-              <Route path="/terms" element={<Policies type="terms" />} />
-              <Route path="/privacy" element={<Policies type="privacy" />} />
-              <Route path="/shipping" element={<Policies type="shipping" />} />
-              <Route path="/refund-policy" element={<Policies type="refund" />} />
-              
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
-          </main>
-          <Footer />
-        </div>
-      </Router>
-      </CartProvider>
-    </AuthProvider>
+    <Router>
+      <AuthProvider>
+        <CartProvider>
+          <ParentalControlProvider>
+            <ActiveRouteTracker />
+            <GlobalExpoBridgeListener />
+            <GlobalDriverListener />
+            <GlobalRestaurantListener />
+            <GlobalCustomerArrivalListener />
+            <Suspense fallback={null}>
+              <SeniorAdminContractModal />
+            </Suspense>
+            <OwnerContractArchiveBanner />
+            <AppShell />
+          </ParentalControlProvider>
+        </CartProvider>
+      </AuthProvider>
+    </Router>
   );
 }
 

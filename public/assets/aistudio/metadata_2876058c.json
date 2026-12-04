@@ -1,0 +1,12 @@
+{
+  "name": "The Crave",
+  "description": "South Africa's #1 food and delivery application, featuring real-time tracking, secure payments, and professional service.",
+  "requestFramePermissions": [
+    "geolocation",
+    "screen-wake-lock",
+    "wake-lock"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

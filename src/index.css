@@ -1,6 +1,80 @@
 @import "tailwindcss";
 @import "leaflet/dist/leaflet.css";
 
+html, body {
+  background-color: #fafaf9;
+  color: #1c1917;
+  overscroll-behavior-y: none;
+  overscroll-behavior-x: none;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-overflow-scrolling: touch;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Eliminate gray touch box highlights on Android button clicks */
+button, a, input, select, textarea, [role="button"] {
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+
+/* Prevent Android Chrome / WebView auto-zoom viewport jump on focus */
+@media screen and (max-width: 768px) {
+  input, select, textarea {
+    font-size: 16px !important;
+  }
+}
+
+/* Keep mobile pinch-zoom locked to Leaflet maps without page/viewport snap-back */
+.leaflet-container {
+  touch-action: none !important;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.leaflet-control-container,
+.leaflet-control-zoom a,
+.leaflet-popup-content button,
+.leaflet-popup-content a {
+  touch-action: manipulation;
+}
+
+/* Smooth Android scrollbar styling */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(0, 0, 0, 0.15) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.15);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 0, 0, 0.3);
+}
+
+/* Hardware acceleration for fixed elements on Android */
+.fixed {
+  -webkit-backface-visibility: hidden;
+  backface-visibility: hidden;
+}
+
+:root {
+  --admin-top-padding: max(env(safe-area-inset-top, 0px), 0px);
+}
+
 @theme {
   --color-primary: #005f73;
   --color-secondary: #0a9396;
@@ -219,4 +293,29 @@
   border-radius: 40px !important;
   border-style: none !important;
 }
+
+/* Mobile React Native WebView Admin Status Bar Clearance */
+.admin-dashboard-header-wrapper,
+.admin-header-wrapper {
+  padding-top: var(--admin-top-padding, 0px);
+  box-sizing: border-box;
+}
+
+.admin-body-container,
+.admin-dashboard-root {
+  padding-top: var(--admin-top-padding, 0px);
+  box-sizing: border-box;
+}
+
+.in-react-native-webview .admin-dashboard-header-wrapper,
+.in-react-native-webview .admin-header-wrapper,
+.in-react-native-webview .admin-body-container,
+.in-react-native-webview .admin-dashboard-root,
+[data-webview="true"] .admin-dashboard-header-wrapper,
+[data-webview="true"] .admin-header-wrapper,
+[data-webview="true"] .admin-body-container,
+[data-webview="true"] .admin-dashboard-root {
+  padding-top: var(--admin-top-padding, 0px);
+}
+
 

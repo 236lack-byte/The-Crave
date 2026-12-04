@@ -46,7 +46,20 @@ export default function Menu() {
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
-        {restaurants.map((restaurant) => {
+        {restaurants.filter(restaurant => {
+          if ((restaurant as any).isDeleted || (restaurant as any).status === 'deleted' || (restaurant as any).isActive === false) {
+            return false;
+          }
+          if (restaurant.franchiseId) {
+            const parentHq = restaurants.find(r => r.id === restaurant.franchiseId);
+            if (!parentHq || (parentHq as any).isDeleted || (parentHq as any).status === 'deleted' || (parentHq as any).isActive === false) {
+              return false;
+            }
+          }
+          // Exclude franchise HQs (only show standard independent restaurants and franchise outlets)
+          const isFranchiseHQ = (restaurant.isFranchise && !restaurant.franchiseId) || restaurants.some(r => r.franchiseId === restaurant.id);
+          return !isFranchiseHQ;
+        }).map((restaurant) => {
           const isOpen = isRestaurantOpen(restaurant);
           
           return (
@@ -55,12 +68,12 @@ export default function Menu() {
               initial={{ opacity: 0, scale: 0.95 }}
               whileInView={{ opacity: 1, scale: 1 }}
               viewport={{ once: true }}
-              whileHover={isOpen ? { y: -10 } : {}}
+              whileHover={{ y: -10 }}
               className={cn(
-                "group bg-white/5 border border-white/10 rounded-[2.5rem] overflow-hidden transition-all flex flex-col h-[400px] relative",
-                isOpen ? "hover:bg-white/[0.08] cursor-pointer" : "cursor-not-allowed opacity-80"
+                "group bg-white/5 border border-white/10 rounded-[2.5rem] overflow-hidden transition-all flex flex-col h-[400px] relative hover:bg-white/[0.08] cursor-pointer",
+                !isOpen && "opacity-85"
               )}
-              onClick={() => isOpen && navigate(`/order?restaurantId=${restaurant.id}`)}
+              onClick={() => navigate(`/order?restaurantId=${restaurant.id}`)}
             >
               <div className={cn(
                 "relative h-56 overflow-hidden",
@@ -115,8 +128,8 @@ export default function Menu() {
                     isOpen ? "text-primary" : "text-white/20"
                   )}>{restaurant.category}</span>
                   <div className={cn(
-                    "p-3 rounded-2xl transition-all",
-                    isOpen ? "bg-white/10 text-white group-hover:bg-primary" : "bg-white/5 text-white/10"
+                    "p-3 rounded-2xl transition-all group-hover:bg-primary group-hover:text-white",
+                    isOpen ? "bg-white/10 text-white" : "bg-white/5 text-white/40"
                   )}>
                     <ArrowRight size={20} />
                   </div>

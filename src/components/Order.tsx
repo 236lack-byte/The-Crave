@@ -1,16 +1,79 @@
-import { useState, useEffect, useMemo, memo, useRef } from 'react';
-import { useAuth, handleFirestoreError, OperationType } from '../firebase';
+import React, { useState, useEffect, useMemo, memo, useRef } from 'react';
+import { useAuth, handleFirestoreError, OperationType, isSystemOwnerEmail } from '../firebase';
 import { db } from '../firebase';
-import { collection, addDoc, serverTimestamp, query, orderBy, onSnapshot, doc, updateDoc, where, getDoc, getDocs } from 'firebase/firestore';
+import { collection, addDoc, setDoc, serverTimestamp, query, orderBy, onSnapshot, doc, updateDoc, runTransaction, where, getDoc, getDocs, arrayUnion } from 'firebase/firestore';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { FOOD_PRODUCTS } from '../constants';
-import { formatCurrency, isRestaurantOpen, cn, getDistance, getSaleInfo } from '../lib/utils';
-import { ShoppingCart, Check, CreditCard, Banknote, Loader2, AlertCircle, Landmark, LogIn, UserPlus, ChevronDown, ChevronUp, Package, Lock, ArrowRight, ShieldCheck, Utensils, ArrowLeft, Plus, Minus, Trash2, Store, ShoppingBag, StoreIcon, Search, Coins, Sparkles, Gift, Wallet, X, Info, Star, MapPin, Sliders, ArrowDown, ArrowUp, Navigation, Compass, RefreshCw, CheckCircle2, Tag, Flame, Clock, Zap } from 'lucide-react';
+import { formatCurrency, isRestaurantOpen, getRestaurantOperatingStatus, cn, getDistance, getSaleInfo, formatRestaurantRating, getMenuPageAvailability, getExtraPricingWithTenPercentFee, getEffectiveCommissionPercentage, getNormalizedProductPricing } from '../lib/utils';
+import { ShoppingCart, Check, CreditCard, Banknote, Loader2, AlertCircle, Landmark, LogIn, UserPlus, UserCheck, ChevronDown, ChevronUp, Package, Lock, ArrowRight, ShieldCheck, Utensils, ArrowLeft, Plus, Minus, Trash2, Store, ShoppingBag, StoreIcon, Search, Coins, Sparkles, Gift, Wallet, X, Info, Star, MapPin, Sliders, ArrowDown, ArrowUp, Navigation, Compass, RefreshCw, CheckCircle2, Tag, Flame, Clock, Zap, Heart, Bell, Globe, CloudRain, Car } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { FoodProduct, BusinessSettings, Restaurant, CartItem, CuisineOption, type Order as IOrder, MenuAddOnGroup, MenuExtraGroup } from '../types';
+import { FoodProduct, BusinessSettings, Restaurant, RestaurantMenu, CartItem, CuisineOption, type Order as IOrder, MenuAddOnGroup, MenuExtraGroup, MenuPopUpExtra } from '../types';
 import { sendOrderReceipt } from '../services/emailService';
 import { usePaystackPayment } from 'react-paystack';
 import { useCart } from '../context/CartContext';
+import { useParentalControl, isProductAdultOnly } from '../context/ParentalControlContext';
+import { 
+  getMapTileConfig, 
+  DEFAULT_OPERATIONAL_LOCATION, 
+  getCurrentDeviceLocation,
+  getCachedReverseGeocode,
+  getAreaNameFromCoords,
+  reverseGeocodeFast,
+  searchSouthAfricanPlaces,
+  isNativeWebView,
+  isValidCoordinates,
+  type StructuredAddressDetails,
+  type PlaceSearchResult
+} from '../utils/mapConfig';
+import { determineWelcomeCredits } from '../utils/fingerprint';
+import { getEffectiveVisibilityCommission, getServiceFeeForRestaurant, isIndependentWithInHouseDrivers, hasOnlyInHouseBicycleDrivers } from '../utils/restaurantUtils';
+import {
+  calculateRestaurantPaystackFeeShare,
+  calculateDriverTipShare,
+  calculatePlatformTipFee,
+  calculatePlatformDriverDeliveryFee,
+  calculateNetDriverDeliveryPayout,
+  calculateInHousePlatformDeliveryFee,
+  calculateNetInHouseDeliveryPayout
+} from '../lib/payouts';
+import { MapContainer, TileLayer, Marker, useMap, useMapEvents } from 'react-leaflet';
+import { SignedStoreMarkers } from './StoreMapMarkers';
+import { VisaLogo, MastercardLogo, PaystackLogo, PciDssBadge } from './PaymentLogos';
+import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
+
+// Fix for default marker icons in Leaflet when used with build tools
+delete (L.Icon.Default.prototype as any)._getIconUrl;
+L.Icon.Default.mergeOptions({
+  iconRetinaUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-icon-2x.png',
+  iconUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-icon.png',
+  shadowUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png',
+});
+
+function RecenterOrderMap({ lat, lng }: { lat: number; lng: number }) {
+  const map = useMap();
+  useEffect(() => {
+    if (typeof lat === 'number' && typeof lng === 'number' && !isNaN(lat) && !isNaN(lng) && lat !== 0 && lng !== 0) {
+      map.setView([lat, lng], Math.max(map.getZoom(), 16), { animate: true });
+      setTimeout(() => map.invalidateSize(), 100);
+    }
+  }, [lat, lng, map]);
+  return null;
+}
+
+function OrderMapClickHandler({ onSelectLocation }: { onSelectLocation: (lat: number, lng: number) => void }) {
+  const map = useMapEvents({
+    click(e) {
+      onSelectLocation(e.latlng.lat, e.latlng.lng);
+    },
+  });
+
+  useEffect(() => {
+    setTimeout(() => map.invalidateSize(), 150);
+  }, [map]);
+
+  return null;
+}
 
 const DEFAULT_CUISINES: CuisineOption[] = [
   { id: 'burgers', name: 'Burgers & Grills', emoji: '🍔', keywords: ['burger', 'grill', 'ribs', 'steak', 'meat', 'bbq', 'chicken', 'flame', 't-bone', 'beef', 'patty'] },
@@ -19,6 +82,77 @@ const DEFAULT_CUISINES: CuisineOption[] = [
   { id: 'snacks', name: 'Desserts & Sides', emoji: '🍰', keywords: ['snack', 'wings', 'dessert', 'sweet', 'fry', 'chips', 'waffle', 'ice cream', 'cake', 'side', 'extra', 'sauce', 'onion', 'appetizer', 'starter'] },
   { id: 'drinks', name: 'Chilled Drinks', emoji: '🥤', keywords: ['drink', 'beverage', 'soda', 'milkshake', 'juice', 'beer', 'coke', 'fanta', 'water', 'appletiser', 'sprite', 'creme soda'] }
 ];
+
+async function notifyRestaurantOfNewOrder(orderId: string, firebaseUser: any) {
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const idToken = firebaseUser
+        ? await firebaseUser.getIdToken(attempt > 0).catch(() => '')
+        : '';
+      if (!idToken) {
+        console.warn('[Order Push] Missing Firebase ID token on attempt', attempt + 1);
+        if (attempt < 2) {
+          await sleep(400);
+          continue;
+        }
+        return false;
+      }
+
+      const response = await fetch('/api/notify-restaurant-new-order', {
+        method: 'POST',
+        keepalive: true,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Firebase-Auth': idToken,
+        },
+        body: JSON.stringify({ orderId, firebaseIdToken: idToken }),
+      });
+
+      if (response.status === 401 && attempt < 2) {
+        console.warn('[Order Push] Auth token expired/rejected (401), refreshing token and retrying...');
+        await sleep(300);
+        continue;
+      }
+
+      const rawText = await response.text().catch(() => '');
+      let result: any = {};
+      try {
+        result = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        result = { rawBody: rawText.slice(0, 200) };
+      }
+
+      if (result?.noTokensRegistered) {
+        console.warn('[Order Push] Restaurant has no registered Expo push token yet:', JSON.stringify(result));
+        return false;
+      }
+      if (result?.fcmCredentialsMissing) {
+        console.warn('[Order Push] Expo FCM V1 server key not configured in expo.dev for Android push; real-time portal & email alerts remain active.');
+        return false;
+      }
+      if (response.status >= 500 && attempt < 2) {
+        console.warn(`[Order Push] Server returned ${response.status}; retrying attempt ${attempt + 2}/3...`);
+        await sleep(attempt === 0 ? 500 : 1200);
+        continue;
+      }
+      if (!response.ok || !result.success) {
+        console.warn('[Order Push] Restaurant push notification notice:', response.status, JSON.stringify(result));
+        return false;
+      }
+      console.log('[Order Push] Restaurant notification accepted by Expo:', result.acceptedCount);
+      return true;
+    } catch (error) {
+      if (attempt < 2) {
+        await sleep(attempt === 0 ? 500 : 1200);
+        continue;
+      }
+      console.warn('[Order Push] Could not request restaurant notification:', error);
+      return false;
+    }
+  }
+  return false;
+}
 
 function ProductPriceBadge({ product, size = 'sm' }: { product: FoodProduct; size?: 'sm' | 'lg' }) {
   const saleInfo = getSaleInfo(product);
@@ -73,47 +207,189 @@ function ProductSaleBanner({ product }: { product: FoodProduct }) {
   );
 }
 
+const CACHED_RESTAURANTS_KEY = 'crave_cached_restaurants_v1';
+const CACHED_PRODUCTS_KEY = 'crave_cached_products_v1';
+const CACHED_SETTINGS_KEY = 'crave_cached_business_settings_v1';
+const RESTAURANTS_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const PRODUCTS_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
+function loadCachedRestaurants(): Restaurant[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(CACHED_RESTAURANTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!parsed || !Array.isArray(parsed.items)) return [];
+    if (typeof parsed.cachedAt === 'number' && Date.now() - parsed.cachedAt > RESTAURANTS_CACHE_TTL_MS) {
+      return [];
+    }
+    return parsed.items as Restaurant[];
+  } catch {
+    return [];
+  }
+}
+
+function saveCachedRestaurants(items: Restaurant[]) {
+  if (typeof window === 'undefined' || !Array.isArray(items)) return;
+  try {
+    const fullPayload = JSON.stringify({ cachedAt: Date.now(), items });
+    if (fullPayload.length <= 2_500_000) {
+      localStorage.setItem(CACHED_RESTAURANTS_KEY, fullPayload);
+      return;
+    }
+  } catch {
+    // Fall through to compact payload below
+  }
+  try {
+    const compactItems = items.map((r) => {
+      const copy: any = { ...r };
+      if (typeof copy.imageUrl === 'string' && copy.imageUrl.startsWith('data:') && copy.imageUrl.length > 40_000) {
+        delete copy.imageUrl;
+      }
+      return copy;
+    });
+    localStorage.setItem(CACHED_RESTAURANTS_KEY, JSON.stringify({ cachedAt: Date.now(), items: compactItems }));
+  } catch {
+    // Ignore storage quota errors cleanly
+  }
+}
+
+function loadCachedProducts(): FoodProduct[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(CACHED_PRODUCTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!parsed || !Array.isArray(parsed.items)) return [];
+    if (typeof parsed.cachedAt === 'number' && Date.now() - parsed.cachedAt > PRODUCTS_CACHE_TTL_MS) {
+      return [];
+    }
+    return parsed.items as FoodProduct[];
+  } catch {
+    return [];
+  }
+}
+
+function saveCachedProducts(items: FoodProduct[]) {
+  if (typeof window === 'undefined' || !Array.isArray(items)) return;
+  try {
+    const fullPayload = JSON.stringify({ cachedAt: Date.now(), items });
+    if (fullPayload.length <= 2_500_000) {
+      localStorage.setItem(CACHED_PRODUCTS_KEY, fullPayload);
+      return;
+    }
+  } catch {
+    // Fall through to compact payload below
+  }
+  try {
+    const compactItems = items.map((p) => {
+      const copy: any = { ...p };
+      if (typeof copy.imageUrl === 'string' && copy.imageUrl.startsWith('data:') && copy.imageUrl.length > 40_000) {
+        delete copy.imageUrl;
+      }
+      return copy;
+    });
+    localStorage.setItem(CACHED_PRODUCTS_KEY, JSON.stringify({ cachedAt: Date.now(), items: compactItems }));
+  } catch {
+    // Ignore storage quota errors cleanly
+  }
+}
+
+function sortProductsByOrder(items: FoodProduct[]): FoodProduct[] {
+  return [...items].sort((a, b) => ((a.order ?? 0) - (b.order ?? 0)));
+}
+
+function loadCachedBusinessSettings(): BusinessSettings | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(CACHED_SETTINGS_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return (parsed && typeof parsed === 'object') ? (parsed as BusinessSettings) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveCachedBusinessSettings(settingsData: BusinessSettings) {
+  if (typeof window === 'undefined' || !settingsData) return;
+  try {
+    localStorage.setItem(CACHED_SETTINGS_KEY, JSON.stringify(settingsData));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 export default function Order() {
   const { user, profile, loading: authLoading } = useAuth();
-  const { cart, addToCart, removeFromCart, updateQuantity, clearCart, cartTotal } = useCart();
+  const { cart, addToCart, removeFromCart, updateQuantity, replaceCart, clearCart, cartTotal } = useCart();
+  const { isAdultLocked } = useParentalControl();
+  const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const productIdParam = searchParams.get('productId');
   const restaurantIdParam = searchParams.get('restaurantId');
+  const menuIdParam = searchParams.get('menuId');
   
-  const [view, setView] = useState<'restaurants' | 'menu' | 'cart'>(searchParams.get('restaurantId') ? 'menu' : 'restaurants');
-  const [creditsApplied, setCreditsApplied] = useState(false);
+  const [view, setView] = useState<'restaurants' | 'menu' | 'cart'>(
+    searchParams.get('restaurantId') ? 'menu' : 'restaurants'
+  );
   const [showTutorialModal, setShowTutorialModal] = useState(false);
   const [dontShowAgain, setDontShowAgain] = useState(false);
 
   useEffect(() => {
-    const dontShow = localStorage.getItem('crave_credits_dont_show_again') === 'true';
-    const sessionShown = sessionStorage.getItem('crave_credits_session_shown') === 'true';
+    const dontShow = localStorage.getItem('crave_benefits_dont_show_again') === 'true';
     if (dontShow) {
       setDontShowAgain(true);
-    }
-    if (!dontShow && !sessionShown) {
-      setShowTutorialModal(true);
-      sessionStorage.setItem('crave_credits_session_shown', 'true');
     }
   }, []);
 
   const handleCloseTutorial = () => {
     if (dontShowAgain) {
-      localStorage.setItem('crave_credits_dont_show_again', 'true');
+      localStorage.setItem('crave_benefits_dont_show_again', 'true');
     } else {
-      localStorage.removeItem('crave_credits_dont_show_again');
+      localStorage.removeItem('crave_benefits_dont_show_again');
     }
     setShowTutorialModal(false);
   };
 
-  const [products, setProducts] = useState<FoodProduct[]>([]);
-  const [restaurants, setRestaurants] = useState<Restaurant[]>([]);
+  const [initialCachedRestaurants] = useState<Restaurant[]>(() => loadCachedRestaurants());
+  const [initialCachedProducts] = useState<FoodProduct[]>(() => loadCachedProducts());
+  const [products, setProducts] = useState<FoodProduct[]>(initialCachedProducts);
+  const [restaurants, setRestaurants] = useState<Restaurant[]>(initialCachedRestaurants);
   const [adImages, setAdImages] = useState<any[]>([]);
   const [selectedRestaurant, setSelectedRestaurant] = useState<Restaurant | null>(null);
-  const [settings, setSettings] = useState<BusinessSettings | null>(null);
-  const [paymentMethod, setPaymentMethod] = useState<'online'>('online');
+  const [selectedMenuId, setSelectedMenuId] = useState<string | null>(menuIdParam || null);
+  const [, setScheduleTick] = useState(0);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setScheduleTick(t => t + 1);
+    }, 30000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const openRestaurantMenu = (rest: Restaurant, targetMenuId: string | null = null) => {
+    setSelectedRestaurant(rest);
+    setSelectedMenuId(targetMenuId ?? null);
+    setView('menu');
+  };
+  const [settings, setSettings] = useState<BusinessSettings | null>(() => loadCachedBusinessSettings());
+  const hideCustomerBenefits = Boolean(settings?.hideCustomerBenefits);
+
+  useEffect(() => {
+    if (hideCustomerBenefits && showTutorialModal) {
+      setShowTutorialModal(false);
+    }
+  }, [hideCustomerBenefits, showTutorialModal]);
+  const [paymentMethod, setPaymentMethod] = useState<'online' | 'cod'>('online');
+  const [paymentErrorNotice, setPaymentErrorNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [initialLoading, setInitialLoading] = useState(true);
+  const [initialLoading, setInitialLoading] = useState<boolean>(() => Boolean(productIdParam || restaurantIdParam) && initialCachedRestaurants.length === 0);
+  const [hasLoadedRestaurants, setHasLoadedRestaurants] = useState<boolean>(() => initialCachedRestaurants.length > 0);
+  const [hasLiveProductsLoaded, setHasLiveProductsLoaded] = useState<boolean>(false);
+  const [loadedSelectedRestaurantKeys, setLoadedSelectedRestaurantKeys] = useState<Record<string, boolean>>({});
+  const [isSlowRestaurantLoad, setIsSlowRestaurantLoad] = useState(false);
+  const [restaurantRetryNonce, setRestaurantRetryNonce] = useState(0);
   const [activeTab, setActiveTab] = useState<'dishes' | 'restaurants'>('restaurants');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCuisine, setSelectedCuisine] = useState('all');
@@ -122,8 +398,71 @@ export default function Order() {
   const [isCalculatingFee, setIsCalculatingFee] = useState(false);
   const [isMobileCartExpanded, setIsMobileCartExpanded] = useState(false);
   const [specialInstructions, setSpecialInstructions] = useState('');
+  const [fulfillmentChoice, setFulfillmentChoice] = useState<'delivery' | 'pickup' | null>(null);
+  const [pickupDeliveryValidationError, setPickupDeliveryValidationError] = useState<string | null>(null);
+  const [tipAmount, setTipAmount] = useState<number>(0);
+  const [customTipInput, setCustomTipInput] = useState<string>('');
+  const [isCustomTip, setIsCustomTip] = useState<boolean>(false);
   const [postOrderModal, setPostOrderModal] = useState<{ id: string; restaurantName: string; text: string } | null>(null);
   const [isSavingPostOrderNotes, setIsSavingPostOrderNotes] = useState(false);
+
+  // Lock Screen Push Notification Popup state for promotional ad banners
+  const [activeAdNotificationIndex, setActiveAdNotificationIndex] = useState<number>(0);
+  const [isAdNotificationOpen, setIsAdNotificationOpen] = useState<boolean>(true);
+  const [hasDismissedAdNotification, setHasDismissedAdNotification] = useState<boolean>(false);
+
+  // Permanently dismissed ad notification IDs state (persisted locally & synced to profile)
+  // Note: Only the push notification popup closes permanently; the ad banner itself does NOT disappear and appears until expiration
+  const [dismissedNotificationAdIds, setDismissedNotificationAdIds] = useState<string[]>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const savedNew = localStorage.getItem('dismissed_ad_notification_ids');
+        if (savedNew) return JSON.parse(savedNew);
+        const savedOld = localStorage.getItem('dismissed_ad_banner_ids');
+        return savedOld ? JSON.parse(savedOld) : [];
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  });
+
+  useEffect(() => {
+    const profileDismissed = (profile as any)?.dismissedAdNotificationIds || (profile as any)?.dismissedAdBannerIds;
+    if (profileDismissed && Array.isArray(profileDismissed)) {
+      setDismissedNotificationAdIds(prev => Array.from(new Set([...prev, ...profileDismissed])));
+    }
+  }, [(profile as any)?.dismissedAdNotificationIds, (profile as any)?.dismissedAdBannerIds]);
+
+  const handleDismissNotification = (adId?: string) => {
+    setIsAdNotificationOpen(false);
+
+    if (!adId) {
+      setHasDismissedAdNotification(true);
+      return;
+    }
+
+    setDismissedNotificationAdIds(prev => {
+      const updated = Array.from(new Set([...prev, adId]));
+      if (typeof window !== 'undefined') {
+        try {
+          localStorage.setItem('dismissed_ad_notification_ids', JSON.stringify(updated));
+        } catch (e) {
+          console.warn('Error saving dismissed_ad_notification_ids:', e);
+        }
+      }
+      return updated;
+    });
+
+    if (user?.uid) {
+      try {
+        const userRef = doc(db, 'users', user.uid);
+        updateDoc(userRef, {
+          dismissedAdNotificationIds: arrayUnion(adId)
+        }).catch(err => console.warn('Error syncing dismissedAdNotificationIds to user document:', err));
+      } catch (err) {}
+    }
+  };
 
   // Active Delivery Location State (supports temporary current GPS location or profile location)
   const [effectiveDeliveryLocation, setEffectiveDeliveryLocation] = useState<{
@@ -131,132 +470,782 @@ export default function Order() {
     lat: number;
     lng: number;
     isTemporary?: boolean;
+    isAutoFallback?: boolean;
+    structured?: StructuredAddressDetails;
+    origin?: 'gps' | 'map';
   } | null>(() => {
     if (typeof window !== 'undefined') {
+      const choice = sessionStorage.getItem('crave_location_choice');
       const savedTemp = sessionStorage.getItem('crave_active_temp_location');
       if (savedTemp) {
         try {
-          return JSON.parse(savedTemp);
+          const parsed = JSON.parse(savedTemp);
+          if (parsed && isValidCoordinates(parsed.lat, parsed.lng)) {
+            return parsed;
+          }
         } catch (e) {}
+      }
+      if (choice !== 'profile') {
+        const cachedGpsRaw = sessionStorage.getItem('crave_last_gps_location');
+        if (cachedGpsRaw) {
+          try {
+            const parsedGps = JSON.parse(cachedGpsRaw);
+            if (
+              parsedGps &&
+              isValidCoordinates(parsedGps.lat, parsedGps.lng) &&
+              typeof parsedGps.timestamp === 'number' &&
+              Date.now() - parsedGps.timestamp < 15 * 60 * 1000
+            ) {
+              return {
+                address: parsedGps.address || getAreaNameFromCoords(parsedGps.lat, parsedGps.lng),
+                lat: parsedGps.lat,
+                lng: parsedGps.lng,
+                structured: parsedGps.structured,
+                origin: 'gps' as const,
+                isTemporary: true,
+              };
+            }
+          } catch (e) {}
+        }
       }
     }
     return null;
   });
 
   const [showLocationModal, setShowLocationModal] = useState(false);
-  const [detectedGpsLocation, setDetectedGpsLocation] = useState<{ address: string; lat: number; lng: number } | null>(null);
-  const [isAnalyzingLocation, setIsAnalyzingLocation] = useState(false);
-  const [locationDistanceKm, setLocationDistanceKm] = useState<number | null>(null);
-
-  // Scan & analyze current GPS position vs profile location
-  const redetectGpsLocation = () => {
-    if (typeof window === 'undefined' || !navigator.geolocation) return;
-    setIsAnalyzingLocation(true);
-
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        const lat = pos.coords.latitude;
-        const lng = pos.coords.longitude;
-        let formattedAddress = `Current GPS (${lat.toFixed(4)}, ${lng.toFixed(4)})`;
-
+  const [showFullScreenMapModal, setShowFullScreenMapModal] = useState(false);
+  const [activeLocationMode, setActiveLocationMode] = useState<'current' | 'profile' | 'map'>(() => {
+    if (typeof window !== 'undefined') {
+      const choice = sessionStorage.getItem('crave_location_choice');
+      if (choice === 'profile') return 'profile';
+      const savedTemp = sessionStorage.getItem('crave_active_temp_location');
+      if (savedTemp) {
         try {
-          const res = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}`, {
-            headers: { 'User-Agent': 'TheCraveApp/1.0' }
-          });
-          if (res.ok) {
-            const data = await res.json();
-            if (data.display_name) {
-              formattedAddress = data.display_name;
-            }
-          }
-        } catch (err) {
-          // fallback
-        }
+          const parsed = JSON.parse(savedTemp);
+          if (parsed?.origin === 'map') return 'map';
+        } catch {}
+      }
+    }
+    return 'current';
+  });
 
-        const gpsLoc = { address: formattedAddress, lat, lng };
-        setDetectedGpsLocation(gpsLoc);
-        setIsAnalyzingLocation(false);
+  // Pin state for the closable full-screen Google Maps confirmation
+  const [fullScreenPin, setFullScreenPin] = useState<{ lat: number; lng: number; address: string }>(() => {
+    return {
+      lat: DEFAULT_OPERATIONAL_LOCATION.lat,
+      lng: DEFAULT_OPERATIONAL_LOCATION.lng,
+      address: DEFAULT_OPERATIONAL_LOCATION.address || 'Selected Map Location',
+    };
+  });
+  const [isGeocodingFullScreenPin, setIsGeocodingFullScreenPin] = useState(false);
+  const [fullScreenMapSearch, setFullScreenMapSearch] = useState('');
+  const [fullScreenSearchResults, setFullScreenSearchResults] = useState<PlaceSearchResult[]>([]);
+  const [isSearchingFullScreenMap, setIsSearchingFullScreenMap] = useState(false);
 
-        const profileLoc = profile?.location;
-        if (profileLoc && profileLoc.lat && profileLoc.lng) {
-          const distKm = getDistance(lat, lng, profileLoc.lat, profileLoc.lng);
-          setLocationDistanceKm(distKm);
-
-          const choiceMade = sessionStorage.getItem('crave_location_choice_made');
-          if (distKm > 0.3 && !choiceMade) {
-            setShowLocationModal(true);
-          } else if (!effectiveDeliveryLocation) {
-            const isTempChoice = sessionStorage.getItem('crave_location_choice') === 'temporary';
-            const savedTemp = sessionStorage.getItem('crave_active_temp_location');
-            if (isTempChoice && savedTemp) {
-              try {
-                setEffectiveDeliveryLocation(JSON.parse(savedTemp));
-              } catch (e) {
-                setEffectiveDeliveryLocation({ address: profileLoc.address, lat: profileLoc.lat, lng: profileLoc.lng, isTemporary: false });
-              }
-            } else {
-              setEffectiveDeliveryLocation({ address: profileLoc.address, lat: profileLoc.lat, lng: profileLoc.lng, isTemporary: false });
-            }
-          }
-        } else {
-          if (!effectiveDeliveryLocation) {
-            setEffectiveDeliveryLocation({ ...gpsLoc, isTemporary: true });
-          }
-        }
-      },
-      (err) => {
-        const errorMsg = err?.message || (err?.code === 1 ? 'Permission denied' : err?.code === 2 ? 'Position unavailable' : err?.code === 3 ? 'Timeout' : 'Unknown error');
-        console.warn('GPS location scan error:', errorMsg);
-        setIsAnalyzingLocation(false);
-        if (profile?.location && !effectiveDeliveryLocation) {
-          setEffectiveDeliveryLocation({
-            address: profile.location.address,
-            lat: profile.location.lat,
-            lng: profile.location.lng,
-            isTemporary: false
-          });
-        }
-      },
-      { enableHighAccuracy: false, timeout: 10000, maximumAge: 30000 }
-    );
+  const openFullScreenMap = () => {
+    const activeLat = effectiveDeliveryLocation?.lat ?? detectedGpsLocation?.lat ?? profile?.location?.lat ?? DEFAULT_OPERATIONAL_LOCATION.lat;
+    const activeLng = effectiveDeliveryLocation?.lng ?? detectedGpsLocation?.lng ?? profile?.location?.lng ?? DEFAULT_OPERATIONAL_LOCATION.lng;
+    const activeAddress = effectiveDeliveryLocation?.address ?? detectedGpsLocation?.address ?? profile?.location?.address ?? 'Selected Pin Location';
+    setFullScreenPin({ lat: activeLat, lng: activeLng, address: activeAddress });
+    setFullScreenMapSearch('');
+    setFullScreenSearchResults([]);
+    setShowFullScreenMapModal(true);
+    setShowLocationModal(false);
   };
 
-  useEffect(() => {
-    redetectGpsLocation();
-  }, [profile?.location]);
+  const handleFullScreenPinChange = async (lat: number, lng: number, preferredAddress?: string) => {
+    setGpsDetectionError('');
+    const cleanPreferred = preferredAddress?.trim();
+    if (cleanPreferred) {
+      setFullScreenPin({ lat, lng, address: cleanPreferred });
+      setIsGeocodingFullScreenPin(false);
+      return;
+    }
+    setFullScreenPin(prev => ({ ...prev, lat, lng }));
+    setIsGeocodingFullScreenPin(true);
+    try {
+      const geo = await reverseGeocodeFast(lat, lng, 4500);
+      setFullScreenPin(prev => ({
+        lat,
+        lng,
+        address: geo.address || prev.address || `Lat ${lat.toFixed(5)}, Lng ${lng.toFixed(5)}`,
+      }));
+    } catch (err) {
+      console.error('Geocoding failed on map pin:', err);
+      setFullScreenPin(prev => ({
+        ...prev,
+        address: prev.address || `Lat ${lat.toFixed(5)}, Lng ${lng.toFixed(5)}`,
+      }));
+    } finally {
+      setIsGeocodingFullScreenPin(false);
+    }
+  };
 
-  useEffect(() => {
-    if (profile?.location && !effectiveDeliveryLocation) {
-      const isTempChoice = sessionStorage.getItem('crave_location_choice') === 'temporary';
-      const savedTemp = sessionStorage.getItem('crave_active_temp_location');
-      if (isTempChoice && savedTemp) {
+  const [detectedGpsLocation, setDetectedGpsLocation] = useState<{ address: string; lat: number; lng: number; structured?: StructuredAddressDetails; origin?: 'gps' | 'map' } | null>(() => {
+    if (typeof window !== 'undefined') {
+      const cachedGpsRaw = sessionStorage.getItem('crave_last_gps_location');
+      if (cachedGpsRaw) {
         try {
-          setEffectiveDeliveryLocation(JSON.parse(savedTemp));
-          return;
-        } catch (e) {}
+          const parsed = JSON.parse(cachedGpsRaw);
+          if (
+            parsed &&
+            isValidCoordinates(parsed.lat, parsed.lng) &&
+            typeof parsed.timestamp === 'number' &&
+            Date.now() - parsed.timestamp < 15 * 60 * 1000
+          ) {
+            return {
+              address: parsed.address || getAreaNameFromCoords(parsed.lat, parsed.lng),
+              lat: parsed.lat,
+              lng: parsed.lng,
+              structured: parsed.structured,
+              origin: 'gps' as const,
+            };
+          }
+        } catch {}
       }
-      setEffectiveDeliveryLocation({
+      const savedTempRaw = sessionStorage.getItem('crave_active_temp_location');
+      if (savedTempRaw) {
+        try {
+          const parsed = JSON.parse(savedTempRaw);
+          if (parsed && isValidCoordinates(parsed.lat, parsed.lng) && parsed.origin === 'gps') {
+            return {
+              address: parsed.address || getAreaNameFromCoords(parsed.lat, parsed.lng),
+              lat: parsed.lat,
+              lng: parsed.lng,
+              structured: parsed.structured,
+              origin: 'gps' as const,
+            };
+          }
+        } catch {}
+      }
+    }
+    return null;
+  });
+  const [gpsDetectionError, setGpsDetectionError] = useState('');
+  const gpsRequestIdRef = useRef(0);
+  const externalLocationUpdateIdRef = useRef(0);
+  const pinLocationRequestIdRef = useRef(0);
+  const hasAutoTriggeredLocationRef = useRef(false);
+  const [isAnalyzingLocation, setIsAnalyzingLocation] = useState(false);
+  const [, setLocationDistanceKm] = useState<number | null>(null);
+  const [isUsingFallbackLocation, setIsUsingFallbackLocation] = useState<boolean>(false);
+  const [manualAddressSearch, setManualAddressSearch] = useState('');
+  const [isSearchingAddress, setIsSearchingAddress] = useState(false);
+  const [addressSearchResults, setAddressSearchResults] = useState<PlaceSearchResult[]>([]);
+
+  // Delivery Eligibility & Auth Verification Modals for promotional links & QR code visitors
+  const [authRequiredModal, setAuthRequiredModal] = useState<{ show: boolean; restaurantName?: string; restaurantId?: string } | null>(null);
+  const [outOfRangeModal, setOutOfRangeModal] = useState<{ show: boolean; restaurantName?: string; distanceKm?: number; maxRadiusKm?: number } | null>(null);
+
+  // Place the customer's saved profile location and show restaurants nearby
+  const handleUseProfileLocation = () => {
+    if (!user) {
+      navigate(`/login?redirect=${encodeURIComponent('/order')}`);
+      return;
+    }
+
+    if (profile?.location?.address && profile?.location?.lat && profile?.location?.lng) {
+      const profLoc = {
         address: profile.location.address,
         lat: profile.location.lat,
         lng: profile.location.lng,
         isTemporary: false
-      });
+      };
+      setEffectiveDeliveryLocation(profLoc);
+      setIsUsingFallbackLocation(false);
+      setGpsDetectionError('');
+
+      sessionStorage.removeItem('crave_active_temp_location');
+      sessionStorage.setItem('crave_location_choice', 'profile');
+      sessionStorage.setItem('crave_location_choice_made', 'true');
+      setActiveLocationMode('profile');
+      setShowLocationModal(false);
+      setShowFullScreenMapModal(false);
+    } else {
+      navigate('/profile');
     }
-  }, [profile?.location, effectiveDeliveryLocation]);
+  };
+
+  // Customer Profile Creation Modal before payment
+  const [showProfileRequiredModal, setShowProfileRequiredModal] = useState<boolean>(false);
+  const [profileForm, setProfileForm] = useState<{
+    firstName: string;
+    lastName: string;
+    phone: string;
+    address: string;
+    lat: number;
+    lng: number;
+  }>({
+    firstName: '',
+    lastName: '',
+    phone: '',
+    address: '',
+    lat: 0,
+    lng: 0
+  });
+  const [isSavingProfileBeforePayment, setIsSavingProfileBeforePayment] = useState<boolean>(false);
+
+  // Sync profile form values whenever profile or user updates
+  useEffect(() => {
+    if (profile || user) {
+      setProfileForm(prev => ({
+        ...prev,
+        firstName: profile?.firstName || user?.displayName?.split(' ')[0] || prev.firstName,
+        lastName: profile?.lastName || user?.displayName?.split(' ').slice(1).join(' ') || prev.lastName,
+        phone: profile?.phone || prev.phone,
+        address: profile?.location?.address || effectiveDeliveryLocation?.address || prev.address,
+        lat: profile?.location?.lat || effectiveDeliveryLocation?.lat || prev.lat,
+        lng: profile?.location?.lng || effectiveDeliveryLocation?.lng || prev.lng
+      }));
+    }
+  }, [profile, user, effectiveDeliveryLocation?.address]);
+
+  // Reset Location function: clears cached temporary location and re-scans GPS
+  const handleResetLocation = () => {
+    sessionStorage.removeItem('crave_active_temp_location');
+    sessionStorage.removeItem('crave_location_choice');
+    sessionStorage.removeItem('crave_location_choice_made');
+    sessionStorage.removeItem('crave_locked_street_anchor');
+    setEffectiveDeliveryLocation(null);
+    setDetectedGpsLocation(null);
+    setIsUsingFallbackLocation(false);
+    setActiveLocationMode('current');
+    redetectGpsLocation(false);
+  };
+
+  // Profile completeness check is computed below once pickup vs delivery mode is resolved.
+
+  // Save profile before payment handler
+  const handleSaveProfileAndProceed = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!profileForm.firstName.trim() || !profileForm.lastName.trim() || !profileForm.phone.trim()) {
+      alert("Please enter your First Name, Last Name, and Phone Number.");
+      return;
+    }
+
+    if (!user) {
+      navigate(`/login?redirect=${encodeURIComponent('/order')}`);
+      return;
+    }
+
+    setIsSavingProfileBeforePayment(true);
+    try {
+      const activeAddr = profileForm.address.trim() || effectiveDeliveryLocation?.address || detectedGpsLocation?.address || '';
+      const activeLat = profileForm.lat || effectiveDeliveryLocation?.lat || detectedGpsLocation?.lat || 0;
+      const activeLng = profileForm.lng || effectiveDeliveryLocation?.lng || detectedGpsLocation?.lng || 0;
+
+      const userRef = doc(db, 'users', user.uid);
+      const updatedProfile = {
+        firstName: profileForm.firstName.trim(),
+        lastName: profileForm.lastName.trim(),
+        phone: profileForm.phone.trim(),
+        email: user.email || profile?.email || '',
+        location: {
+          address: activeAddr,
+          lat: activeLat,
+          lng: activeLng,
+          postalCode: profile?.location?.postalCode || ''
+        },
+        updatedAt: new Date().toISOString()
+      };
+
+      await setDoc(userRef, updatedProfile, { merge: true });
+
+      const newLoc = {
+        address: activeAddr,
+        lat: activeLat,
+        lng: activeLng,
+        isTemporary: false
+      };
+      setEffectiveDeliveryLocation(newLoc);
+      sessionStorage.setItem('crave_active_temp_location', JSON.stringify(newLoc));
+
+      setShowProfileRequiredModal(false);
+    } catch (err) {
+      console.error("Error saving customer profile before payment:", err);
+      alert("Failed to save profile. Please try again.");
+    } finally {
+      setIsSavingProfileBeforePayment(false);
+    }
+  };
+
+  // Helper to verify if user is signed in & location is liable/eligible for delivery from target restaurant
+  const verifyDeliveryEligibility = (targetRestaurant: Restaurant): { 
+    canOrder: boolean; 
+    reason?: 'unauthenticated' | 'no_location' | 'out_of_range'; 
+    distanceKm?: number; 
+    maxRadiusKm?: number;
+    isGlobalCollection?: boolean;
+  } => {
+    // 1. Auth check
+    if (!user) {
+      return { canOrder: false, reason: 'unauthenticated' };
+    }
+
+    const maxRadius = targetRestaurant.visibilityPerimeter ?? 6;
+    const isGlobal = maxRadius >= 99999;
+
+    // 2. Active delivery location check
+    const activeLoc = effectiveDeliveryLocation || profile?.location;
+    if (!activeLoc || !activeLoc.lat || !activeLoc.lng) {
+      if (isGlobal) {
+        // Global restaurant allows viewing and ordering for in-store collection from anywhere in the world
+        return { canOrder: true, isGlobalCollection: true, maxRadiusKm: maxRadius };
+      }
+      return { canOrder: false, reason: 'no_location' };
+    }
+
+    // 3. Distance check vs maximum visibilityPerimeter / delivery radius
+    if (targetRestaurant.lat && targetRestaurant.lng) {
+      const dist = getDistance(activeLoc.lat, activeLoc.lng, targetRestaurant.lat, targetRestaurant.lng);
+      if (isGlobal) {
+        // Global: open and order from anywhere in the world. If dist > 6, it is collection only
+        return { 
+          canOrder: true, 
+          distanceKm: dist, 
+          maxRadiusKm: maxRadius,
+          isGlobalCollection: dist > 6 
+        };
+      }
+
+      if (dist > maxRadius) {
+        return { 
+          canOrder: false, 
+          reason: 'out_of_range', 
+          distanceKm: dist, 
+          maxRadiusKm: maxRadius 
+        };
+      }
+      return { canOrder: true, distanceKm: dist, maxRadiusKm: maxRadius };
+    }
+
+    return { canOrder: true, isGlobalCollection: isGlobal };
+  };
+
+  // Acquire the fresh device location identically to Profile.tsx (useLiveLocation),
+  // using result.address directly with no street-anchor lock or address overrides.
+  const redetectGpsLocation = async (
+    _forceModalOpen = false,
+    options?: { preserveExistingChoice?: boolean }
+  ) => {
+    const preserveExistingChoice = Boolean(options?.preserveExistingChoice);
+    const requestId = ++gpsRequestIdRef.current;
+    setGpsDetectionError('');
+    setIsAnalyzingLocation(true);
+
+    const hasLockedChoice = () => {
+      if (!preserveExistingChoice || typeof window === 'undefined') return false;
+      const savedChoice = sessionStorage.getItem('crave_location_choice');
+      if (savedChoice === 'profile') return true;
+      const savedTempRaw = sessionStorage.getItem('crave_active_temp_location');
+      if (savedTempRaw) {
+        try {
+          const parsedTemp = JSON.parse(savedTempRaw);
+          if (parsedTemp?.lat && parsedTemp?.lng && parsedTemp?.origin === 'map') {
+            return true;
+          }
+        } catch {}
+      }
+      return false;
+    };
+
+    try {
+      const result = await getCurrentDeviceLocation({
+        enableHighAccuracy: true,
+        timeoutMs: 8000
+      });
+
+      if (requestId !== gpsRequestIdRef.current) return null;
+
+      if (result.source !== 'default' && result.lat !== 0 && result.lng !== 0) {
+        const directAddress = result.address || `Lat ${result.lat.toFixed(5)}, Lng ${result.lng.toFixed(5)}`;
+        const gpsLoc = {
+          address: directAddress,
+          lat: result.lat,
+          lng: result.lng,
+          structured: result.structured,
+          origin: 'gps' as const,
+          isTemporary: true
+        };
+        setDetectedGpsLocation(gpsLoc);
+        setIsUsingFallbackLocation(false);
+
+        const profileLoc = profile?.location;
+        if (profileLoc && profileLoc.lat && profileLoc.lng && profileLoc.address) {
+          const distKm = getDistance(gpsLoc.lat, gpsLoc.lng, profileLoc.lat, profileLoc.lng);
+          setLocationDistanceKm(distKm);
+        }
+
+        if (hasLockedChoice()) {
+          return gpsLoc;
+        }
+
+        setEffectiveDeliveryLocation(gpsLoc);
+        sessionStorage.setItem('crave_active_temp_location', JSON.stringify(gpsLoc));
+        if (!preserveExistingChoice) {
+          sessionStorage.setItem('crave_location_choice', 'temporary');
+          sessionStorage.setItem('crave_location_choice_made', 'true');
+        }
+        setActiveLocationMode('current');
+        return gpsLoc;
+      } else {
+        setGpsDetectionError(
+          result.errorMessage ||
+            'Could not acquire live GPS signal. You can search your street address below or drag the pin on the map.'
+        );
+        if (profile?.location?.lat && profile?.location?.lng && profile?.location?.address) {
+          const profLoc = {
+            address: profile.location.address,
+            lat: profile.location.lat,
+            lng: profile.location.lng,
+            isTemporary: false,
+            isAutoFallback: true
+          };
+          setEffectiveDeliveryLocation(prev => prev || profLoc);
+        }
+        return null;
+      }
+    } catch (err) {
+      if (requestId !== gpsRequestIdRef.current) return null;
+      console.warn('Geolocation detection error in Order:', err);
+      setGpsDetectionError(err instanceof Error ? err.message : 'Unable to access device GPS. Please search your address or drag the map pin.');
+      return null;
+    } finally {
+      if (requestId === gpsRequestIdRef.current) {
+        setIsAnalyzingLocation(false);
+      }
+    }
+  };
+
+  const handlePinTemporaryLocation = async (lat: number, lng: number, preferredAddress?: string) => {
+    const requestId = ++pinLocationRequestIdRef.current;
+    const cleanPreferred = preferredAddress?.trim();
+    let formattedAddress = cleanPreferred || `Lat ${lat.toFixed(5)}, Lng ${lng.toFixed(5)}`;
+    let structuredAddress: StructuredAddressDetails | undefined;
+
+    setGpsDetectionError('');
+    setIsUsingFallbackLocation(false);
+
+    if (!cleanPreferred) {
+      try {
+        const geo = await reverseGeocodeFast(lat, lng, 4500);
+        if (geo && geo.address) {
+          formattedAddress = geo.address;
+          structuredAddress = geo.structured;
+        }
+      } catch (err) {
+        console.warn('Error reverse geocoding pinned location:', err);
+      }
+    }
+
+    if (requestId !== pinLocationRequestIdRef.current) return;
+
+    const pinnedLoc = {
+      address: formattedAddress,
+      lat,
+      lng,
+      structured: structuredAddress,
+      origin: 'map' as const,
+      isTemporary: true
+    };
+    setEffectiveDeliveryLocation(pinnedLoc);
+    sessionStorage.setItem('crave_active_temp_location', JSON.stringify(pinnedLoc));
+    sessionStorage.setItem('crave_location_choice', 'temporary');
+    sessionStorage.setItem('crave_location_choice_made', 'true');
+  };
+
+  const handleConfirmFullScreenPin = async () => {
+    const customLabel = fullScreenPin.address?.trim() || undefined;
+    await handlePinTemporaryLocation(fullScreenPin.lat, fullScreenPin.lng, customLabel);
+    setActiveLocationMode('map');
+    setShowFullScreenMapModal(false);
+    setShowLocationModal(false);
+  };
+
+  useEffect(() => {
+    const refreshStoresNearMe = async (latitude: number, longitude: number) => {
+      const lat = Number(latitude);
+      const lng = Number(longitude);
+      if (!isValidCoordinates(lat, lng)) return;
+
+      // Cancel any slower browser GPS scan since native/bridge already provided coordinates
+      gpsRequestIdRef.current += 1;
+      const updateId = ++externalLocationUpdateIdRef.current;
+
+      const cachedGeo = getCachedReverseGeocode(lat, lng);
+      const provisionalAddress = cachedGeo?.address || getAreaNameFromCoords(lat, lng);
+      const provisionalLoc = {
+        address: provisionalAddress,
+        lat,
+        lng,
+        structured: cachedGeo?.structured,
+        origin: 'gps' as const,
+        isTemporary: true
+      };
+
+      // Update immediately so user sees location without waiting for reverse geocode
+      setDetectedGpsLocation(provisionalLoc);
+      setGpsDetectionError('');
+      setIsUsingFallbackLocation(false);
+      setIsAnalyzingLocation(false);
+
+      let resolvedAddress = provisionalAddress;
+      let structured = cachedGeo?.structured;
+
+      if (!cachedGeo) {
+        try {
+          const geo = await reverseGeocodeFast(lat, lng, 2800);
+          if (updateId !== externalLocationUpdateIdRef.current) return;
+          if (geo?.address) resolvedAddress = geo.address;
+          structured = geo?.structured;
+        } catch {
+          // Keep provisional address if offline
+        }
+      }
+
+      const freshLoc = {
+        address: resolvedAddress,
+        lat,
+        lng,
+        structured,
+        origin: 'gps' as const,
+        isTemporary: true
+      };
+
+      setDetectedGpsLocation(freshLoc);
+      try {
+        sessionStorage.setItem(
+          'crave_last_gps_location',
+          JSON.stringify({
+            lat,
+            lng,
+            address: resolvedAddress,
+            structured,
+            timestamp: Date.now(),
+          })
+        );
+      } catch {}
+
+      const savedChoice = sessionStorage.getItem('crave_location_choice');
+      let isMapPinLocked = false;
+      try {
+        const savedTempRaw = sessionStorage.getItem('crave_active_temp_location');
+        if (savedTempRaw) {
+          const parsedTemp = JSON.parse(savedTempRaw);
+          if (parsedTemp?.origin === 'map') isMapPinLocked = true;
+        }
+      } catch {}
+
+      if (savedChoice === 'profile' || isMapPinLocked) {
+        return;
+      }
+
+      setEffectiveDeliveryLocation(prev => {
+        if (prev && ((prev.isTemporary === false && !prev.isAutoFallback) || prev.origin === 'map')) return prev;
+        sessionStorage.setItem('crave_active_temp_location', JSON.stringify(freshLoc));
+        return freshLoc;
+      });
+    };
+
+    (window as any).refreshStoresNearMe = refreshStoresNearMe;
+
+    const handleGpsDetected = (e: Event) => {
+      const customEvent = e as CustomEvent;
+      if (customEvent.detail) {
+        const lat = Number(customEvent.detail.lat ?? customEvent.detail.latitude);
+        const lng = Number(customEvent.detail.lng ?? customEvent.detail.longitude);
+        if (isValidCoordinates(lat, lng)) {
+          refreshStoresNearMe(lat, lng);
+        }
+      }
+    };
+
+    window.addEventListener('crave_gps_location_detected', handleGpsDetected);
+    window.addEventListener('nativeLocationGranted', handleGpsDetected);
+
+    return () => {
+      externalLocationUpdateIdRef.current += 1;
+      delete (window as any).refreshStoresNearMe;
+      window.removeEventListener('crave_gps_location_detected', handleGpsDetected);
+      window.removeEventListener('nativeLocationGranted', handleGpsDetected);
+    };
+  }, []);
+  const manualSearchSeqRef = useRef(0);
+  const fullScreenSearchSeqRef = useRef(0);
+
+  const handleSearchManualAddress = async (e?: React.FormEvent, queryOverride?: string) => {
+    if (e) e.preventDefault();
+    const q = (queryOverride !== undefined ? queryOverride : manualAddressSearch).trim();
+    if (!q || q.length < 2) {
+      setAddressSearchResults([]);
+      setIsSearchingAddress(false);
+      return;
+    }
+    const seq = ++manualSearchSeqRef.current;
+    setIsSearchingAddress(true);
+    try {
+      const refLat = effectiveDeliveryLocation?.lat ?? detectedGpsLocation?.lat ?? profile?.location?.lat;
+      const refLng = effectiveDeliveryLocation?.lng ?? detectedGpsLocation?.lng ?? profile?.location?.lng;
+      const places = await searchSouthAfricanPlaces(q, { userLat: refLat, userLng: refLng });
+      if (seq === manualSearchSeqRef.current) {
+        setAddressSearchResults(places || []);
+      }
+    } catch (err) {
+      console.warn('Address search failed:', err);
+    } finally {
+      if (seq === manualSearchSeqRef.current) {
+        setIsSearchingAddress(false);
+      }
+    }
+  };
+
+  // Debounced auto-search for inline Order Now address search
+  useEffect(() => {
+    const q = manualAddressSearch.trim();
+    if (q.length < 2) {
+      setAddressSearchResults([]);
+      setIsSearchingAddress(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      void handleSearchManualAddress(undefined, q);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [manualAddressSearch]);
+
+  // Debounced auto-search for Confirm on Map modal search
+  useEffect(() => {
+    if (!showFullScreenMapModal && !showLocationModal) return;
+    const q = fullScreenMapSearch.trim();
+    if (q.length < 2) {
+      setFullScreenSearchResults([]);
+      setIsSearchingFullScreenMap(false);
+      return;
+    }
+    const seq = ++fullScreenSearchSeqRef.current;
+    const timer = setTimeout(async () => {
+      setIsSearchingFullScreenMap(true);
+      try {
+        const refLat = effectiveDeliveryLocation?.lat ?? detectedGpsLocation?.lat ?? profile?.location?.lat;
+        const refLng = effectiveDeliveryLocation?.lng ?? detectedGpsLocation?.lng ?? profile?.location?.lng;
+        const results = await searchSouthAfricanPlaces(q, { userLat: refLat, userLng: refLng });
+        if (seq === fullScreenSearchSeqRef.current) {
+          setFullScreenSearchResults(results || []);
+        }
+      } catch (err) {
+        console.warn('Map search error:', err);
+      } finally {
+        if (seq === fullScreenSearchSeqRef.current) {
+          setIsSearchingFullScreenMap(false);
+        }
+      }
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [fullScreenMapSearch, showFullScreenMapModal, showLocationModal]);
+
+  const handleSelectSearchResult = (result: PlaceSearchResult) => {
+    const lat = parseFloat(result.lat);
+    const lng = parseFloat(result.lon);
+    if (isNaN(lat) || isNaN(lng)) return;
+    const selectedLoc = {
+      address: result.display_name,
+      lat,
+      lng,
+      structured: result.structured,
+      origin: 'gps' as const,
+      isTemporary: true
+    };
+    setDetectedGpsLocation(selectedLoc);
+    setEffectiveDeliveryLocation(selectedLoc);
+    setGpsDetectionError('');
+    setIsUsingFallbackLocation(false);
+
+    sessionStorage.setItem('crave_active_temp_location', JSON.stringify(selectedLoc));
+    sessionStorage.setItem('crave_location_choice', 'temporary');
+    sessionStorage.setItem('crave_location_choice_made', 'true');
+    setManualAddressSearch('');
+    setAddressSearchResults([]);
+  };
+
+  // Auto-detect GPS immediately on mount (device GPS does not depend on auth state).
+  useEffect(() => {
+    if (hasAutoTriggeredLocationRef.current) return;
+    hasAutoTriggeredLocationRef.current = true;
+    void redetectGpsLocation(false, { preserveExistingChoice: true });
+  }, []);
+
+  useEffect(() => {
+    if (profile?.location?.address && profile?.location?.lat && profile?.location?.lng) {
+      const profileLoc = profile.location;
+
+      // Track distance to profile address silently without hiding current GPS display
+      if (detectedGpsLocation && detectedGpsLocation.lat && detectedGpsLocation.lng) {
+        const distKm = getDistance(detectedGpsLocation.lat, detectedGpsLocation.lng, profileLoc.lat, profileLoc.lng);
+        setLocationDistanceKm(distKm);
+      }
+
+      const savedChoice = sessionStorage.getItem('crave_location_choice');
+      const isTempChoice = savedChoice === 'temporary';
+      const savedTemp = sessionStorage.getItem('crave_active_temp_location');
+      if (isTempChoice && savedTemp) {
+        try {
+          const parsed = JSON.parse(savedTemp);
+          setEffectiveDeliveryLocation(prev => {
+            if (prev?.lat === parsed.lat && prev?.lng === parsed.lng && prev?.address === parsed.address) {
+              return prev;
+            }
+            return parsed;
+          });
+          if (parsed?.origin === 'map') {
+            setActiveLocationMode('map');
+          }
+          return;
+        } catch (e) {}
+      } else if (savedChoice === 'profile') {
+        const profLoc = {
+          address: profileLoc.address,
+          lat: profileLoc.lat,
+          lng: profileLoc.lng,
+          isTemporary: false,
+          isAutoFallback: false
+        };
+        setEffectiveDeliveryLocation(profLoc);
+        setActiveLocationMode('profile');
+      } else if (!effectiveDeliveryLocation) {
+        // Silent restaurant-filtering fallback while GPS is acquiring; never hide 'current' GPS UI
+        const profLoc = {
+          address: profileLoc.address,
+          lat: profileLoc.lat,
+          lng: profileLoc.lng,
+          isTemporary: false,
+          isAutoFallback: true
+        };
+        setEffectiveDeliveryLocation(profLoc);
+      }
+    }
+  }, [profile?.location?.address, profile?.location?.lat, profile?.location?.lng, detectedGpsLocation?.lat, detectedGpsLocation?.lng]);
 
   const handleSelectTemporaryLocation = () => {
-    if (!detectedGpsLocation) return;
+    if (!detectedGpsLocation || detectedGpsLocation.origin === 'map') {
+      redetectGpsLocation(false);
+      return;
+    }
     const tempLoc = {
       address: detectedGpsLocation.address,
       lat: detectedGpsLocation.lat,
       lng: detectedGpsLocation.lng,
+      structured: detectedGpsLocation.structured,
+      origin: 'gps' as const,
       isTemporary: true
     };
     setEffectiveDeliveryLocation(tempLoc);
+    setGpsDetectionError('');
     sessionStorage.setItem('crave_active_temp_location', JSON.stringify(tempLoc));
     sessionStorage.setItem('crave_location_choice', 'temporary');
     sessionStorage.setItem('crave_location_choice_made', 'true');
+    setActiveLocationMode('current');
     setShowLocationModal(false);
+    setShowFullScreenMapModal(false);
   };
 
   const handleSelectProfileLocation = () => {
@@ -268,15 +1257,21 @@ export default function Order() {
       isTemporary: false
     };
     setEffectiveDeliveryLocation(profLoc);
+    setIsUsingFallbackLocation(false);
+    setGpsDetectionError('');
+
     sessionStorage.removeItem('crave_active_temp_location');
     sessionStorage.setItem('crave_location_choice', 'profile');
     sessionStorage.setItem('crave_location_choice_made', 'true');
+    setActiveLocationMode('profile');
     setShowLocationModal(false);
+    setShowFullScreenMapModal(false);
   };
 
-  // Menu Add-Ons & Extras State
+  // Menu Add-Ons, Extras & Pop-Up Extras State
   const [addOnGroups, setAddOnGroups] = useState<MenuAddOnGroup[]>([]);
   const [extraGroups, setExtraGroups] = useState<MenuExtraGroup[]>([]);
+  const [popUpExtras, setPopUpExtras] = useState<MenuPopUpExtra[]>([]);
 
   // Product Customization Modal State
   const modalScrollRef = useRef<HTMLDivElement | null>(null);
@@ -284,47 +1279,43 @@ export default function Order() {
   const [customizingQuantity, setCustomizingQuantity] = useState<number>(1);
   const [activeItemIndex, setActiveItemIndex] = useState<number>(0);
   const [itemAddOnsMap, setItemAddOnsMap] = useState<{ [itemIndex: number]: { [groupId: string]: string[] } }>({ 0: {} });
-  const [selectedExtrasMap, setSelectedExtrasMap] = useState<{ [extraItemId: string]: { name: string; price: number; quantity: number } }>({});
+  const [selectedExtrasMap, setSelectedExtrasMap] = useState<{ [extraItemId: string]: { name: string; price: number; originalPrice?: number; quantity: number; imageUrl?: string; isPopUpExtra?: boolean; isAdultOnly?: boolean } }>({});
   const [addOnPromptState, setAddOnPromptState] = useState<{ isOpen: boolean; itemIndex: number } | null>(null);
+  const [popUpExtraPromptQueue, setPopUpExtraPromptQueue] = useState<{
+    product: FoodProduct;
+    restaurant: Restaurant;
+    queue: MenuPopUpExtra[];
+    index: number;
+    acceptedExtras: { [extraItemId: string]: { name: string; price: number; originalPrice?: number; quantity: number; imageUrl?: string; isPopUpExtra?: boolean; isAdultOnly?: boolean } };
+  } | null>(null);
 
   // Update extra item quantity
-  const updateExtraQuantity = (itemId: string, name: string, price: number, quantity: number) => {
+  const updateExtraQuantity = (itemId: string, name: string, price: number, quantity: number, originalPrice?: number) => {
     setSelectedExtrasMap(prev => {
       const next = { ...prev };
       if (quantity <= 0) {
         delete next[itemId];
       } else {
-        next[itemId] = { name, price, quantity };
+        const existing = prev[itemId];
+        next[itemId] = {
+          ...(existing || {}),
+          name,
+          price,
+          ...(originalPrice !== undefined ? { originalPrice } : {}),
+          quantity
+        };
       }
       return next;
     });
   };
-  const navigate = useNavigate();
 
-  useEffect(() => {
-    if (creditsApplied && selectedRestaurant) {
-      const commissionRate = selectedRestaurant.commissionPercentage ?? 13;
-      const isEligibleRestaurant = commissionRate >= 13;
-      let isCartEligible = false;
-      if (commissionRate >= 18) {
-        isCartEligible = cartTotal >= 110;
-      } else if (commissionRate >= 16) {
-        isCartEligible = cartTotal >= 150;
-      } else if (commissionRate >= 13) {
-        isCartEligible = cartTotal >= 200;
-      }
-      if (!isEligibleRestaurant || !isCartEligible) {
-        setCreditsApplied(false);
-      }
-    }
-  }, [cartTotal, selectedRestaurant, creditsApplied]);
 
   const [candidateOrder, setCandidateOrder] = useState<any | null>(null);
   const [countdownText, setCountdownText] = useState<string>('');
   const [timeRemainingSeconds, setTimeRemainingSeconds] = useState<number>(0);
   const [isSimulated, setIsSimulated] = useState(false);
   const [isBatchOptedOut, setIsBatchOptedOut] = useState<boolean>(false);
-  const commissionRate = selectedRestaurant?.commissionPercentage ?? 13;
+  const commissionRate = getEffectiveVisibilityCommission(selectedRestaurant);
 
   useEffect(() => {
     setIsBatchOptedOut(false);
@@ -362,54 +1353,59 @@ export default function Order() {
 
         if (diffMins < 5 && diffMins >= 0) {
           const isOwn = !!(user?.uid && (data.userId === user.uid || data.customerId === user.uid));
+          // Batch countdown only appears if the order was placed by someone else
+          if (isOwn) return;
+
           const orderLat = data.location?.lat;
           const orderLng = data.location?.lng;
           const userLat = effectiveDeliveryLocation?.lat || profile?.location?.lat;
           const userLng = effectiveDeliveryLocation?.lng || profile?.location?.lng;
+          const restLat = selectedRestaurant?.lat;
+          const restLng = selectedRestaurant?.lng;
 
-          let isNearby = true;
+          let isMatch = false;
           if (orderLat && orderLng && userLat && userLng) {
             const dist = getDistance(userLat, userLng, orderLat, orderLng);
-            if (dist > 2.5) isNearby = false;
+            // 2.5km or less away from delivery location
+            if (dist <= 2.5) {
+              isMatch = true;
+            } else if (restLat && restLng) {
+              // Or heading in the same general direction from the restaurant
+              const v1x = orderLat - restLat;
+              const v1y = orderLng - restLng;
+              const v2x = userLat - restLat;
+              const v2y = userLng - restLng;
+              const mag1 = Math.sqrt(v1x * v1x + v1y * v1y);
+              const mag2 = Math.sqrt(v2x * v2x + v2y * v2y);
+              if (mag1 > 0 && mag2 > 0) {
+                const cosAngle = (v1x * v2x + v1y * v2y) / (mag1 * mag2);
+                if (cosAngle >= 0.5 && dist <= 5.0) {
+                  isMatch = true;
+                }
+              }
+            }
           }
 
-          if (isNearby) {
+          if (isMatch) {
             if (diffMs < minTimeDiff) {
               minTimeDiff = diffMs;
-              foundCandidate = { ...data, id: docSnap.id, orderTimestamp: orderTime, isOwnOrder: isOwn };
+              foundCandidate = { ...data, id: docSnap.id, orderTimestamp: orderTime, isOwnOrder: false };
             }
           }
         }
       });
 
       if (foundCandidate) {
-        setCandidateOrder(foundCandidate);
-        setIsSimulated(false);
-      } else if (selectedRestaurant) {
-        // Automatically present active batch delivery countdown window relative to exact original order timestamp
-        setCandidateOrder((prev: any) => {
-          if (prev && prev.id === 'auto-batch-order-active' && (Date.now() - prev.orderTimestamp < 5 * 60 * 1000)) {
+        setCandidateOrder(prev => {
+          if (prev?.id === foundCandidate.id && prev?.orderTimestamp === foundCandidate.orderTimestamp) {
             return prev;
           }
-          const startTimestamp = Date.now() - 1.5 * 60 * 1000;
-          return {
-            id: 'auto-batch-order-active',
-            batchId: 'auto-batch-window',
-            restaurantId: selectedRestaurant.id,
-            restaurantName: selectedRestaurant.name,
-            customerName: 'Active Crave Batch Window',
-            orderTimestamp: startTimestamp,
-            location: {
-              address: 'Nearby Customer (within 2km)',
-              lat: (effectiveDeliveryLocation?.lat || profile?.location?.lat || 0) + 0.002,
-              lng: (effectiveDeliveryLocation?.lng || profile?.location?.lng || 0) + 0.002
-            },
-            items: [{ name: "Qualifying Combo", price: 100, quantity: 1 }],
-            simulatedSubtotal: 100,
-            isOwnOrder: false
-          };
+          return foundCandidate;
         });
-        setIsSimulated(true);
+        setIsSimulated(false);
+      } else {
+        setCandidateOrder(prev => (prev === null ? null : null));
+        setIsSimulated(false);
       }
     }, (err) => {
       console.warn("Error subscribing to active orders:", err);
@@ -471,14 +1467,20 @@ export default function Order() {
     return () => clearInterval(interval);
   }, [candidateOrder]);
 
+  const hasInitializedCreditsRef = useRef(false);
   useEffect(() => {
-    if (user && profile && profile.craveCredits === undefined) {
-      const userRef = doc(db, 'users', user.uid);
-      updateDoc(userRef, {
-        craveCredits: 5
-      }).catch(err => console.warn('Error initializing craveCredits:', err));
+    if (user && profile && profile.craveCredits === undefined && !hasInitializedCreditsRef.current) {
+      hasInitializedCreditsRef.current = true;
+      determineWelcomeCredits(user.uid, profile.email).then(({ creditsToAssign, deviceAlreadyClaimed, visitorId }) => {
+        const userRef = doc(db, 'users', user.uid);
+        updateDoc(userRef, {
+          craveCredits: creditsToAssign,
+          hasClaimedWelcomeCredits: deviceAlreadyClaimed || creditsToAssign > 0,
+          deviceFingerprint: visitorId
+        }).catch(err => console.warn('Error initializing craveCredits:', err));
+      }).catch(err => console.warn('Error determining welcome credits:', err));
     }
-  }, [user, profile]);
+  }, [user?.uid, profile?.craveCredits, profile?.email]);
 
   // Always scroll to top when opening a menu or switching views
   useEffect(() => {
@@ -497,95 +1499,269 @@ export default function Order() {
   }, [activeCuisines]);
 
   useEffect(() => {
-    let productsLoaded = false;
-    let restaurantsLoaded = false;
-    let settingsLoaded = false;
+    let isDisposed = false;
+    let restaurantsLoaded = initialCachedRestaurants.length > 0;
+    let secondaryStarted = false;
+    let snapshotReceived = false;
+    let productsSnapshotReceived = false;
 
-    const checkLoading = () => {
-      if (productsLoaded && restaurantsLoaded && settingsLoaded) {
-        setInitialLoading(false);
+    const secondaryUnsubs: Array<() => void> = [];
+
+    // Fast safety fallback: ensure deep-link initialLoading spinner NEVER hangs for more than 800ms
+    const safetyTimer = setTimeout(() => {
+      if (!isDisposed) setInitialLoading(false);
+    }, 800);
+
+    const applyFetchedProducts = (rawProducts: FoodProduct[], fromSnapshot: boolean) => {
+      if (isDisposed) return;
+      if (fromSnapshot) {
+        productsSnapshotReceived = true;
+      } else if (productsSnapshotReceived) {
+        return;
       }
+      const sorted = sortProductsByOrder(rawProducts);
+      setProducts(sorted);
+      saveCachedProducts(sorted);
+      setHasLiveProductsLoaded(true);
     };
 
-    const q = query(collection(db, 'products'), orderBy('order', 'asc'));
-    const unsubscribe = onSnapshot(q, 
+    // Fetch products immediately in parallel with restaurants using getDocs + onSnapshot race (no orderBy index overhead)
+    const productsColRef = collection(db, 'products');
+    getDocs(productsColRef)
+      .then((snapshot) => {
+        const fetchedProducts = snapshot.docs.map(docSnap => ({ id: docSnap.id, ...docSnap.data() } as FoodProduct));
+        applyFetchedProducts(fetchedProducts, false);
+      })
+      .catch((err) => {
+        console.warn('Direct products fetch failed:', err);
+      });
+
+    const unsubProducts = onSnapshot(productsColRef,
       (snapshot) => {
-        const fetchedProducts = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as FoodProduct));
-        setProducts(fetchedProducts);
-        productsLoaded = true;
-        checkLoading();
+        const fetchedProducts = snapshot.docs.map(docSnap => ({ id: docSnap.id, ...docSnap.data() } as FoodProduct));
+        applyFetchedProducts(fetchedProducts, true);
       },
       (error) => {
         handleFirestoreError(error, OperationType.LIST, 'products');
-        productsLoaded = true;
-        checkLoading();
+        if (!isDisposed) {
+          setHasLiveProductsLoaded(true);
+        }
       }
     );
 
-    const qRest = query(collection(db, 'restaurants'), orderBy('createdAt', 'desc'));
-    const unsubRest = onSnapshot(qRest,
+    const startSecondaryListeners = () => {
+      if (isDisposed || secondaryStarted) return;
+      secondaryStarted = true;
+
+      const qAds = query(collection(db, 'ad_images'), where('status', '==', 'approved'), orderBy('createdAt', 'desc'));
+      const unsubAds = onSnapshot(qAds,
+        (snapshot) => {
+          if (isDisposed) return;
+          const ads = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+          const now = new Date();
+          const activeAds = ads.filter((ad: any) => {
+            if (ad.expiresAt && new Date(ad.expiresAt) < now) return false;
+            if (ad.activeFrom && new Date(ad.activeFrom) > now) return false;
+            return true;
+          });
+          setAdImages(activeAds);
+        },
+        (error) => {
+          console.warn('Error listening to ad_images:', error);
+        }
+      );
+      secondaryUnsubs.push(unsubAds);
+
+      const qAddOns = query(collection(db, 'menu_add_ons'));
+      const unsubAddOns = onSnapshot(qAddOns,
+        (snap) => {
+          if (!isDisposed) setAddOnGroups(snap.docs.map(d => ({ id: d.id, ...d.data() } as MenuAddOnGroup)));
+        },
+        (err) => console.warn('Error listening to menu_add_ons:', err)
+      );
+      secondaryUnsubs.push(unsubAddOns);
+
+      const qExtras = query(collection(db, 'menu_extras'));
+      const unsubExtras = onSnapshot(qExtras,
+        (snap) => {
+          if (isDisposed) return;
+          setExtraGroups(snap.docs.map(d => {
+            const data = d.data() as MenuExtraGroup;
+            const normalizedItems = (data.items || []).map(item => {
+              const pricing = getExtraPricingWithTenPercentFee(item);
+              return pricing.originalPrice > 0
+                ? {
+                    ...item,
+                    originalPrice: pricing.originalPrice,
+                    price: pricing.customerPrice,
+                    appliedCommissionPercentage: pricing.commissionPercentage,
+                  }
+                : item;
+            });
+            return { id: d.id, ...data, items: normalizedItems } as MenuExtraGroup;
+          }));
+        },
+        (err) => console.warn('Error listening to menu_extras:', err)
+      );
+      secondaryUnsubs.push(unsubExtras);
+
+      const qPopUpExtras = query(collection(db, 'menu_pop_up_extras'));
+      const unsubPopUpExtras = onSnapshot(qPopUpExtras,
+        (snap) => {
+          if (isDisposed) return;
+          setPopUpExtras(snap.docs.map(d => {
+            const data = d.data() as MenuPopUpExtra;
+            const pricing = getExtraPricingWithTenPercentFee(data);
+            return pricing.originalPrice > 0
+              ? {
+                  id: d.id,
+                  ...data,
+                  originalPrice: pricing.originalPrice,
+                  price: pricing.customerPrice,
+                  appliedCommissionPercentage: pricing.commissionPercentage,
+                }
+              : ({ id: d.id, ...data } as MenuPopUpExtra);
+          }));
+        },
+        (err) => console.warn('Error listening to menu_pop_up_extras:', err)
+      );
+      secondaryUnsubs.push(unsubPopUpExtras);
+    };
+
+    const applyFetchedRestaurants = (fetchedRestaurants: Restaurant[], fromSnapshot: boolean) => {
+      if (isDisposed) return;
+      if (fromSnapshot) {
+        snapshotReceived = true;
+      } else if (snapshotReceived) {
+        return;
+      }
+      setRestaurants(fetchedRestaurants);
+      saveCachedRestaurants(fetchedRestaurants);
+      restaurantsLoaded = true;
+      setHasLoadedRestaurants(true);
+      setIsSlowRestaurantLoad(false);
+      clearTimeout(safetyTimer);
+      setInitialLoading(false);
+      startSecondaryListeners();
+    };
+
+    // Prioritize restaurants & business settings on initial WebChannel setup without orderBy index overhead
+    const restaurantsColRef = collection(db, 'restaurants');
+
+    const fetchRestaurantsDirect = () => {
+      getDocs(restaurantsColRef)
+        .then((snapshot) => {
+          const fetchedRestaurants = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Restaurant));
+          applyFetchedRestaurants(fetchedRestaurants, false);
+        })
+        .catch((err) => {
+          console.warn('Direct restaurants fetch failed:', err);
+        });
+    };
+
+    // Race one-shot unary getDocs against real-time onSnapshot so cold loads render whichever finishes first
+    fetchRestaurantsDirect();
+
+    const unsubRest = onSnapshot(restaurantsColRef,
       (snapshot) => {
-        const fetchedRestaurants = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Restaurant));
-        setRestaurants(fetchedRestaurants);
-        restaurantsLoaded = true;
-        checkLoading();
+        const fetchedRestaurants = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as Restaurant));
+        applyFetchedRestaurants(fetchedRestaurants, true);
       },
       (error) => {
         handleFirestoreError(error, OperationType.LIST, 'restaurants');
-        restaurantsLoaded = true;
-        checkLoading();
+        if (!isDisposed) {
+          restaurantsLoaded = true;
+          setHasLoadedRestaurants(true);
+          setIsSlowRestaurantLoad(false);
+          clearTimeout(safetyTimer);
+          setInitialLoading(false);
+          startSecondaryListeners();
+        }
       }
     );
 
     const settingsPath = 'settings/business';
     const unsubSettings = onSnapshot(doc(db, settingsPath), (snap) => {
-      if (snap.exists()) setSettings(snap.data() as BusinessSettings);
-      settingsLoaded = true;
-      checkLoading();
+      if (!isDisposed && snap.exists()) {
+        const nextSettings = snap.data() as BusinessSettings;
+        setSettings(nextSettings);
+        saveCachedBusinessSettings(nextSettings);
+      }
     }, (error) => {
       handleFirestoreError(error, OperationType.GET, settingsPath);
-      settingsLoaded = true;
-      checkLoading();
     });
 
-    const qAds = query(collection(db, 'ad_images'), where('status', '==', 'approved'), orderBy('createdAt', 'desc'));
-    const unsubAds = onSnapshot(qAds,
-      (snapshot) => {
-        const ads = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-        const now = new Date();
-        const activeAds = ads.filter((ad: any) => {
-          if (ad.expiresAt && new Date(ad.expiresAt) < now) return false;
-          if (ad.activeFrom && new Date(ad.activeFrom) > now) return false;
-          return true;
-        });
-        setAdImages(activeAds);
-      },
-      (error) => {
-        console.warn('Error listening to ad_images:', error);
+    // Start add-ons/extras/ads quickly (500ms fallback even if restaurants take longer)
+    const secondaryFallbackTimer = setTimeout(() => {
+      startSecondaryListeners();
+    }, productIdParam || restaurantIdParam ? 0 : 500);
+
+    // If cold fetch takes longer than 3.5s, auto-retry getDocs once and surface a manual retry option
+    const slowLoadTimer = setTimeout(() => {
+      if (!isDisposed && !restaurantsLoaded) {
+        setIsSlowRestaurantLoad(true);
+        fetchRestaurantsDirect();
       }
-    );
-
-    const qAddOns = query(collection(db, 'menu_add_ons'));
-    const unsubAddOns = onSnapshot(qAddOns,
-      (snap) => setAddOnGroups(snap.docs.map(d => ({ id: d.id, ...d.data() } as MenuAddOnGroup))),
-      (err) => console.warn('Error listening to menu_add_ons:', err)
-    );
-
-    const qExtras = query(collection(db, 'menu_extras'));
-    const unsubExtras = onSnapshot(qExtras,
-      (snap) => setExtraGroups(snap.docs.map(d => ({ id: d.id, ...d.data() } as MenuExtraGroup))),
-      (err) => console.warn('Error listening to menu_extras:', err)
-    );
+    }, 3500);
 
     return () => {
-      unsubscribe();
+      isDisposed = true;
+      clearTimeout(safetyTimer);
+      clearTimeout(secondaryFallbackTimer);
+      clearTimeout(slowLoadTimer);
+      unsubProducts();
       unsubRest();
       unsubSettings();
-      unsubAds();
-      unsubAddOns();
-      unsubExtras();
+      secondaryUnsubs.forEach(fn => {
+        try { fn(); } catch {}
+      });
     };
-  }, []);
+  }, [restaurantRetryNonce]);
+
+  // Targeted fast-path fetch for the currently opened restaurant when full product catalog is still loading
+  useEffect(() => {
+    const restId = selectedRestaurant?.id || restaurantIdParam;
+    if (!restId || hasLiveProductsLoaded) return;
+
+    const restObj = selectedRestaurant?.id === restId
+      ? (restaurants.find(r => r.id === restId) || selectedRestaurant)
+      : restaurants.find(r => r.id === restId);
+    if (!restObj) return;
+
+    const targetKey = `${restId}:${restObj.franchiseId || ''}`;
+    if (loadedSelectedRestaurantKeys[targetKey]) return;
+
+    const targetIds = restObj.franchiseId && restObj.franchiseId !== restId
+      ? [restId, restObj.franchiseId]
+      : [restId];
+
+    let cancelled = false;
+    const targetedQuery = targetIds.length === 1
+      ? query(collection(db, 'products'), where('restaurantId', '==', targetIds[0]))
+      : query(collection(db, 'products'), where('restaurantId', 'in', targetIds));
+
+    getDocs(targetedQuery)
+      .then((snap) => {
+        if (cancelled) return;
+        const restaurantProducts = snap.docs.map(d => ({ id: d.id, ...d.data() } as FoodProduct));
+        if (restaurantProducts.length > 0) {
+          setProducts((prev) => {
+            const byId = new Map<string, FoodProduct>();
+            prev.forEach(p => byId.set(p.id, p));
+            restaurantProducts.forEach(p => byId.set(p.id, p));
+            return sortProductsByOrder(Array.from(byId.values()));
+          });
+        }
+        setLoadedSelectedRestaurantKeys(prev => ({ ...prev, [targetKey]: true }));
+      })
+      .catch((err) => {
+        console.warn('Targeted restaurant products fetch notice:', err);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedRestaurant, restaurantIdParam, restaurants, hasLiveProductsLoaded, loadedSelectedRestaurantKeys]);
 
   // Handle direct links (from Menu component or External)
   useEffect(() => {
@@ -595,26 +1771,132 @@ export default function Order() {
         if (product) {
           const restaurant = resolveRestaurantForProduct(product);
           if (restaurant) {
-            setSelectedRestaurant(restaurant);
-            setView('menu');
+            const parentHq = restaurant.franchiseId ? restaurants.find(r => r.id === restaurant.franchiseId) : null;
+            const menusForRest = (restaurant.menus && restaurant.menus.length > 0) ? restaurant.menus : (parentHq?.menus || []);
+            const targetMenuId = menusForRest.length > 0
+              ? (
+                  product.menuId ||
+                  (product.menuName
+                    ? menusForRest.find(m => m.name.trim().toLowerCase() === product.menuName!.trim().toLowerCase())?.id
+                    : undefined) ||
+                  'unassigned'
+                )
+              : null;
+            openRestaurantMenu(restaurant, targetMenuId);
           }
         }
       } else if (restaurantIdParam) {
-        const restaurant = restaurants.find(r => r.id === restaurantIdParam);
+        let restaurant = restaurants.find(r => r.id === restaurantIdParam);
         if (restaurant) {
-          setSelectedRestaurant(restaurant);
-          setView('menu');
+          const isTheCrave = (
+            restaurant.name?.trim().toUpperCase() === 'THE CRAVE' ||
+            restaurant.id === 'the_crave' ||
+            restaurant.id === 'the-crave' ||
+            restaurant.name?.trim().toLowerCase() === 'the crave'
+          );
+          const userEmail = (user?.email || profile?.email || '').trim().toLowerCase();
+          const isAuthorizedTest = userEmail === 'appreview@thecrave.co.za' || userEmail === '236lack@gmail.com';
+          if (isTheCrave && !isAuthorizedTest) {
+            restaurant = undefined;
+          }
+        }
+        if (restaurant) {
+          const isFranchiseHQ = (restaurant.isFranchise && !restaurant.franchiseId) || restaurants.some(r => r.franchiseId === restaurant.id);
+          if (isFranchiseHQ) {
+            const children = restaurants.filter(r => r.franchiseId === restaurant.id);
+            if (children.length > 0) {
+              restaurant = children[0];
+            } else {
+              restaurant = undefined;
+            }
+          }
+        }
+        if (restaurant) {
+          openRestaurantMenu(restaurant, menuIdParam || null);
         }
       }
     }
-  }, [productIdParam, restaurantIdParam, products, restaurants, initialLoading]);
+  }, [productIdParam, restaurantIdParam, menuIdParam, products, restaurants, initialLoading]);
 
   // Open customization modal
   const handleOpenCustomizeModal = (product: FoodProduct, restaurant?: Restaurant | null) => {
-    const targetRestaurant = restaurant || resolveRestaurantForProduct(product) || selectedRestaurant;
-    if (!targetRestaurant) return;
-    
-    setCustomizingProduct({ product, restaurant: targetRestaurant });
+    if (isAdultLocked && isProductAdultOnly(product)) {
+      return;
+    }
+
+    const resolvedRest = restaurant || resolveRestaurantForProduct(product) || selectedRestaurant;
+    if (!resolvedRest) return;
+    const targetRestaurant = restaurants.find(r => r.id === resolvedRest.id) || resolvedRest;
+    if (!isRestaurantOpen(targetRestaurant) || targetRestaurant.weatherEmergencyLockOrders) {
+      return;
+    }
+    const menuAvailability = getProductMenuAvailability(product, targetRestaurant);
+    if (!menuAvailability.isAvailable) {
+      return;
+    }
+
+    // Verify authentication and delivery location eligibility before allowing item customization & cart addition
+    const check = verifyDeliveryEligibility(targetRestaurant);
+
+    if (!check.canOrder) {
+      if (check.reason === 'unauthenticated') {
+        setAuthRequiredModal({
+          show: true,
+          restaurantName: targetRestaurant.name,
+          restaurantId: targetRestaurant.id
+        });
+        return;
+      }
+
+      if (check.reason === 'no_location') {
+        openFullScreenMap();
+        return;
+      }
+
+      if (check.reason === 'out_of_range') {
+        setOutOfRangeModal({
+          show: true,
+          restaurantName: targetRestaurant.name,
+          distanceKm: check.distanceKm,
+          maxRadiusKm: check.maxRadiusKm
+        });
+        return;
+      }
+    }
+
+    const pricing = getNormalizedProductPricing(product, targetRestaurant);
+    const normalizedProduct: FoodProduct = {
+      ...product,
+      originalPrice: pricing.originalPrice,
+      price: pricing.customerPrice,
+      appliedCommissionPercentage: pricing.commissionPercentage,
+    };
+
+    const applicablePopUpExtras = popUpExtras.filter((p) => {
+      if (p.isActive === false) return false;
+      if (isAdultLocked && p.isAdultOnly) return false;
+      const matchesRestaurant =
+        p.restaurantId === targetRestaurant.id ||
+        (targetRestaurant.franchiseId && p.restaurantId === targetRestaurant.franchiseId) ||
+        (normalizedProduct.restaurantId && p.restaurantId === normalizedProduct.restaurantId);
+      if (!matchesRestaurant) return false;
+      const targetIds = p.appliesToProductIds || [];
+      if (targetIds.length === 0) return true;
+      return targetIds.includes(normalizedProduct.id);
+    });
+
+    if (applicablePopUpExtras.length > 0) {
+      setPopUpExtraPromptQueue({
+        product: normalizedProduct,
+        restaurant: targetRestaurant,
+        queue: applicablePopUpExtras,
+        index: 0,
+        acceptedExtras: {}
+      });
+      return;
+    }
+
+    setCustomizingProduct({ product: normalizedProduct, restaurant: targetRestaurant });
     setCustomizingQuantity(1);
     setActiveItemIndex(0);
     setItemAddOnsMap({ 0: {} });
@@ -745,13 +2027,122 @@ export default function Order() {
     });
   };
 
+  // Remove any +18 adult products from cart immediately if Parental Control / Age Lock becomes active
+  useEffect(() => {
+    if (!isAdultLocked || products.length === 0 || cart.length === 0) return;
+    cart.forEach(item => {
+      const matchedProd = products.find(p => p.id === item.productId);
+      if (matchedProd && isProductAdultOnly(matchedProd)) {
+        removeFromCart(item.cartItemId || item.productId);
+      }
+    });
+  }, [isAdultLocked, products, cart, removeFromCart]);
+
+  const liveSelectedRestaurant = useMemo(() => {
+    if (!selectedRestaurant) return null;
+    return restaurants.find(r => r.id === selectedRestaurant.id) || selectedRestaurant;
+  }, [restaurants, selectedRestaurant]);
+
+  const getMenusForRestaurant = (rest?: Restaurant | null): RestaurantMenu[] => {
+    if (!rest) return [];
+    const parentHq = rest.franchiseId
+      ? restaurants.find(r => r.id === rest.franchiseId)
+      : null;
+    return (rest.menus && rest.menus.length > 0)
+      ? rest.menus
+      : (parentHq?.menus || []);
+  };
+
+  const getProductMenuAvailability = (product: FoodProduct, rest?: Restaurant | null) => {
+    const resolvedRest = rest || resolveRestaurantForProduct(product);
+    if (!resolvedRest) return getMenuPageAvailability(null);
+    const menusList = getMenusForRestaurant(resolvedRest);
+    if (menusList.length === 0) return getMenuPageAvailability(null);
+    const matchedMenu =
+      (product.menuId ? menusList.find(m => m.id === product.menuId) : undefined) ||
+      (product.menuName
+        ? menusList.find(m => m.name.trim().toLowerCase() === product.menuName!.trim().toLowerCase())
+        : undefined);
+    return getMenuPageAvailability(matchedMenu || null);
+  };
+
+  const restaurantMenus = useMemo<RestaurantMenu[]>(() => {
+    if (!liveSelectedRestaurant) return [];
+    const rawMenus = getMenusForRestaurant(liveSelectedRestaurant);
+    return [...rawMenus].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  }, [liveSelectedRestaurant, restaurants]);
+
+  const restaurantActiveProducts = useMemo(() => {
+    if (!liveSelectedRestaurant) return [];
+    return products
+      .filter(p =>
+        (p.restaurantId === liveSelectedRestaurant.id || (liveSelectedRestaurant.franchiseId && p.restaurantId === liveSelectedRestaurant.franchiseId)) &&
+        p.isActive !== false &&
+        (!isAdultLocked || !isProductAdultOnly(p))
+      )
+      .map(p => {
+        const pricing = getNormalizedProductPricing(p, liveSelectedRestaurant);
+        return {
+          ...p,
+          originalPrice: pricing.originalPrice,
+          price: pricing.customerPrice,
+          appliedCommissionPercentage: pricing.commissionPercentage,
+        };
+      });
+  }, [products, liveSelectedRestaurant, isAdultLocked]);
+
+  const activeSelectedMenu = useMemo(() => {
+    if (!selectedMenuId || selectedMenuId === 'unassigned') return null;
+    return restaurantMenus.find(m => m.id === selectedMenuId) || null;
+  }, [restaurantMenus, selectedMenuId]);
+
+  const unassignedMenuProducts = useMemo(() => {
+    if (restaurantMenus.length === 0) return [];
+    const validIds = new Set(restaurantMenus.map(m => m.id));
+    const validNames = new Set(restaurantMenus.map(m => m.name.trim().toLowerCase()));
+    return restaurantActiveProducts.filter(p => {
+      if (p.menuId && validIds.has(p.menuId)) return false;
+      if (!p.menuId && p.menuName && validNames.has(p.menuName.trim().toLowerCase())) return false;
+      return true;
+    });
+  }, [restaurantActiveProducts, restaurantMenus]);
+
+  const menuProductCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const menu of restaurantMenus) {
+      const nameLower = menu.name.trim().toLowerCase();
+      counts[menu.id] = restaurantActiveProducts.filter(
+        p => p.menuId === menu.id || (!p.menuId && p.menuName?.trim().toLowerCase() === nameLower)
+      ).length;
+    }
+    return counts;
+  }, [restaurantActiveProducts, restaurantMenus]);
+
   const filteredProducts = useMemo(() => {
-    if (!selectedRestaurant) return [];
-    return products.filter(p => 
-      (p.restaurantId === selectedRestaurant.id || (selectedRestaurant.franchiseId && p.restaurantId === selectedRestaurant.franchiseId)) && 
-      p.isActive !== false
+    if (!liveSelectedRestaurant) return [];
+    if (restaurantMenus.length === 0) {
+      return restaurantActiveProducts;
+    }
+    if (!selectedMenuId) {
+      return [];
+    }
+    if (selectedMenuId === 'unassigned') {
+      return unassignedMenuProducts;
+    }
+    const targetMenu = restaurantMenus.find(m => m.id === selectedMenuId);
+    const targetMenuNameLower = targetMenu?.name?.trim().toLowerCase();
+    return restaurantActiveProducts.filter(p =>
+      p.menuId === selectedMenuId ||
+      (!p.menuId && targetMenuNameLower && p.menuName?.trim().toLowerCase() === targetMenuNameLower)
     );
-  }, [products, selectedRestaurant]);
+  }, [liveSelectedRestaurant, restaurantMenus, selectedMenuId, restaurantActiveProducts, unassignedMenuProducts]);
+
+  const isSelectedRestaurantProductsLoaded = useMemo(() => {
+    if (hasLiveProductsLoaded) return true;
+    if (!liveSelectedRestaurant) return false;
+    const key = `${liveSelectedRestaurant.id}:${liveSelectedRestaurant.franchiseId || ''}`;
+    return Boolean(loadedSelectedRestaurantKeys[key]);
+  }, [hasLiveProductsLoaded, liveSelectedRestaurant, loadedSelectedRestaurantKeys]);
 
   const matchesCuisine = (product: FoodProduct, restaurant: Restaurant | undefined, cuisineId: string) => {
     if (cuisineId === 'all') return true;
@@ -760,6 +2151,7 @@ export default function Order() {
       product.name,
       product.description || '',
       product.category || '',
+      product.menuName || '',
       restaurant?.name || '',
       restaurant?.category || ''
     ].map(t => t.toLowerCase());
@@ -777,9 +2169,20 @@ export default function Order() {
   const resolveRestaurantForProduct = (product: FoodProduct) => {
     if (!product?.restaurantId) return null;
     const restaurant = restaurants.find(r => r.id === product.restaurantId);
-    if (restaurant?.isFranchise && !restaurant.franchiseId) {
+    if (!restaurant) return null;
+    if ((restaurant as any).isDeleted || (restaurant as any).status === 'deleted' || (restaurant as any).isActive === false) return null;
+
+    if (restaurant.franchiseId) {
+      const parentHq = restaurants.find(r => r.id === restaurant.franchiseId);
+      if (!parentHq || (parentHq as any).isDeleted || (parentHq as any).status === 'deleted' || (parentHq as any).isActive === false) {
+        return null;
+      }
+    }
+
+    const isFranchiseHQ = (restaurant.isFranchise && !restaurant.franchiseId) || restaurants.some(r => r.franchiseId === restaurant.id);
+    if (isFranchiseHQ) {
       // Find child restaurants of this franchise
-      const children = restaurants.filter(r => r.franchiseId === restaurant.id);
+      const children = restaurants.filter(r => r.franchiseId === restaurant.id && !(r as any).isDeleted && (r as any).status !== 'deleted' && (r as any).isActive !== false);
       if (children.length > 0) {
         if (effectiveDeliveryLocation?.lat && effectiveDeliveryLocation?.lng) {
           const sortedChildren = [...children].sort((a, b) => {
@@ -791,31 +2194,48 @@ export default function Order() {
         }
         return children[0];
       }
+      return null;
     }
     return restaurant;
   };
 
   const filteredAllProducts = useMemo(() => {
-    return products.filter(product => {
+    return products.reduce<FoodProduct[]>((acc, product) => {
       const restaurant = resolveRestaurantForProduct(product);
       
-      if (product.isActive === false) return false;
+      // Exclude product if restaurant was deleted or not found
+      if (!restaurant) return acc;
+      if ((restaurant as any).isDeleted || (restaurant as any).status === 'deleted' || (restaurant as any).isActive === false) return acc;
+      
+      if (product.isActive === false) return acc;
+      if (isAdultLocked && isProductAdultOnly(product)) return acc;
 
-      if (!matchesCuisine(product, restaurant, selectedCuisine)) return false;
+      if (!matchesCuisine(product, restaurant, selectedCuisine)) return acc;
 
       if (searchQuery.trim() !== '') {
-        const queryNormalized = searchQuery.toLowerCase();
+        const queryNormalized = searchQuery.trim().toLowerCase();
+        const parentHqName = restaurant.franchiseId
+          ? (restaurants.find(r => r.id === restaurant.franchiseId)?.name || '')
+          : '';
         const matchesSearch = 
           product.name.toLowerCase().includes(queryNormalized) ||
           (product.description || '').toLowerCase().includes(queryNormalized) ||
           (product.category || '').toLowerCase().includes(queryNormalized) ||
-          (restaurant?.name || '').toLowerCase().includes(queryNormalized);
-        if (!matchesSearch) return false;
+          (restaurant?.name || '').toLowerCase().includes(queryNormalized) ||
+          parentHqName.toLowerCase().includes(queryNormalized);
+        if (!matchesSearch) return acc;
       }
 
-      return true;
-    });
-  }, [products, restaurants, selectedCuisine, searchQuery, activeCuisines]);
+      const pricing = getNormalizedProductPricing(product, restaurant);
+      acc.push({
+        ...product,
+        originalPrice: pricing.originalPrice,
+        price: pricing.customerPrice,
+        appliedCommissionPercentage: pricing.commissionPercentage,
+      });
+      return acc;
+    }, []);
+  }, [products, restaurants, selectedCuisine, searchQuery, activeCuisines, isAdultLocked]);
 
   const groupedProducts = useMemo(() => {
     const groups: { mains: FoodProduct[]; sides: FoodProduct[]; drinks: FoodProduct[]; desserts: FoodProduct[] } = {
@@ -842,34 +2262,67 @@ export default function Order() {
   }, [filteredAllProducts]);
 
   const filteredRestaurants = useMemo(() => {
+    const userEmail = (user?.email || profile?.email || '').trim().toLowerCase();
+    const isAuthorizedTest = userEmail === 'appreview@thecrave.co.za' || userEmail === '236lack@gmail.com';
+
     // 1. Filter the restaurants
     const baseList = restaurants.filter(restaurant => {
-      // Exclude franchise HQs (only show standard restaurants and franchise outlets)
-      if (restaurant.isFranchise && !restaurant.franchiseId) return false;
+      if ((restaurant as any).isDeleted || (restaurant as any).status === 'deleted' || (restaurant as any).isActive === false) {
+        return false;
+      }
 
-      // Operational Radius Constraint (default 6km or custom visibilityPerimeter)
-      if (effectiveDeliveryLocation?.lat && effectiveDeliveryLocation?.lng && restaurant.lat && restaurant.lng) {
+      // "THE CRAVE" is the demo test restaurant, only visible to appreview@thecrave.co.za and 236lack@gmail.com
+      const isTheCrave = (
+        restaurant.name?.trim().toUpperCase() === 'THE CRAVE' ||
+        restaurant.id === 'the_crave' ||
+        restaurant.name?.trim().toLowerCase() === 'the crave'
+      );
+      if (isTheCrave && !isAuthorizedTest) {
+        return false;
+      }
+
+      // If this is a franchise outlet (has franchiseId), ensure parent HQ exists and is active
+      if (restaurant.franchiseId) {
+        const parentHq = restaurants.find(r => r.id === restaurant.franchiseId);
+        if (!parentHq || (parentHq as any).isDeleted || (parentHq as any).status === 'deleted' || (parentHq as any).isActive === false) {
+          return false;
+        }
+      }
+
+      // Exclude franchise HQs (only show standard restaurants and franchise outlets)
+      const isFranchiseHQ = (restaurant.isFranchise && !restaurant.franchiseId) || restaurants.some(r => r.franchiseId === restaurant.id);
+      if (isFranchiseHQ) return false;
+
+      // Operational Radius Constraint (default 6km, custom visibilityPerimeter, or Global >= 99999)
+      const maxVisibility = restaurant.visibilityPerimeter ?? 6;
+      const isGlobal = maxVisibility >= 99999;
+      if (!isGlobal && effectiveDeliveryLocation?.lat && effectiveDeliveryLocation?.lng && restaurant.lat && restaurant.lng) {
         const dist = getDistance(effectiveDeliveryLocation.lat, effectiveDeliveryLocation.lng, restaurant.lat, restaurant.lng);
-        const maxVisibility = restaurant.visibilityPerimeter ?? 6;
         if (dist > maxVisibility) {
           return false;
         }
       }
 
       if (searchQuery.trim() !== '') {
-        const queryNormalized = searchQuery.toLowerCase();
+        const queryNormalized = searchQuery.trim().toLowerCase();
+        const parentHqName = restaurant.franchiseId
+          ? (restaurants.find(r => r.id === restaurant.franchiseId)?.name || '')
+          : '';
         // Check if any product of the restaurant matches the search query keywords
         const matchesProduct = products.some(p => 
           p.restaurantId === restaurant.id && 
           p.isActive !== false && 
+          (!isAdultLocked || !isProductAdultOnly(p)) &&
           (p.name.toLowerCase().includes(queryNormalized) || 
            (p.description || '').toLowerCase().includes(queryNormalized) ||
            (p.category || '').toLowerCase().includes(queryNormalized))
         );
         const matchesSearch = 
           restaurant.name.toLowerCase().includes(queryNormalized) ||
+          parentHqName.toLowerCase().includes(queryNormalized) ||
           (restaurant.description || '').toLowerCase().includes(queryNormalized) ||
           (restaurant.category || '').toLowerCase().includes(queryNormalized) ||
+          (restaurant.address || '').toLowerCase().includes(queryNormalized) ||
           matchesProduct;
         if (!matchesSearch) return false;
       }
@@ -904,44 +2357,47 @@ export default function Order() {
       return Infinity;
     };
 
-    // Separate franchise outlets vs independent restaurants
-    const franchiseOutlets = baseList.filter(r => Boolean(r.franchiseId));
-    const independentRestaurants = baseList.filter(r => !r.franchiseId);
+    // Combined pool including all franchise outlets, independent restaurants, and Kota spots
+    const combinedBaseList = baseList;
 
-    // Pool 1: Franchise outlets sorted by highest commission rate first, then closest proximity
+    // Separate franchise outlets vs independent & informal spots
+    const franchiseOutlets = combinedBaseList.filter(r => Boolean(r.franchiseId));
+    const independentRestaurants = combinedBaseList.filter(r => !r.franchiseId);
+
+    // Pool 1: Franchise outlets sorted by highest effective visibility commission rate first, then closest proximity
     const franchiseByComm = [...franchiseOutlets].sort((a, b) => {
-      const commA = a.commissionPercentage ?? 13;
-      const commB = b.commissionPercentage ?? 13;
+      const commA = getEffectiveVisibilityCommission(a);
+      const commB = getEffectiveVisibilityCommission(b);
       if (commB !== commA) return commB - commA;
       return getRestDist(a) - getRestDist(b);
     });
 
-    // Pool 2: Independent restaurants sorted by highest commission rate first, then closest proximity
+    // Pool 2: Independent & Kota spot kitchens sorted by highest effective visibility commission rate first, then closest proximity
     const independentByComm = [...independentRestaurants].sort((a, b) => {
-      const commA = a.commissionPercentage ?? 13;
-      const commB = b.commissionPercentage ?? 13;
+      const commA = getEffectiveVisibilityCommission(a);
+      const commB = getEffectiveVisibilityCommission(b);
       if (commB !== commA) return commB - commA;
       return getRestDist(a) - getRestDist(b);
     });
 
-    // Pool 3: All restaurants sorted by closest proximity first, then highest commission rate
-    const allByProximity = [...baseList].sort((a, b) => {
+    // Pool 3: All restaurants sorted by closest proximity first, then highest effective visibility commission rate
+    const allByProximity = [...combinedBaseList].sort((a, b) => {
       const distA = getRestDist(a);
       const distB = getRestDist(b);
       if (distA !== distB) return distA - distB;
-      const commA = a.commissionPercentage ?? 13;
-      const commB = b.commissionPercentage ?? 13;
+      const commA = getEffectiveVisibilityCommission(a);
+      const commB = getEffectiveVisibilityCommission(b);
       return commB - commA;
     });
 
-    const priorityOrdered: typeof baseList = [];
+    const priorityOrdered: typeof combinedBaseList = [];
     const addedIds = new Set<string>();
 
     let fIdx = 0;
     let iIdx = 0;
     let pIdx = 0;
 
-    while (addedIds.size < baseList.length) {
+    while (addedIds.size < combinedBaseList.length) {
       let addedInCycle = 0;
 
       // Step A: Up to 2 Franchise Outlets with highest commission rates and closest proximity
@@ -957,7 +2413,7 @@ export default function Order() {
         }
       }
 
-      // Step B: 1 Independent Restaurant with highest commission rate and closest proximity
+      // Step B: 1 Independent Restaurant / Kota Spot with highest commission rate and closest proximity
       while (iIdx < independentByComm.length && addedIds.has(independentByComm[iIdx].id)) {
         iIdx++;
       }
@@ -995,20 +2451,26 @@ export default function Order() {
     }
 
     return priorityOrdered;
-  }, [restaurants, searchQuery, selectedCuisine, products, activeCuisines, effectiveDeliveryLocation?.lat, effectiveDeliveryLocation?.lng]);
+  }, [restaurants, searchQuery, selectedCuisine, products, activeCuisines, effectiveDeliveryLocation?.lat, effectiveDeliveryLocation?.lng, user?.email, profile?.email]);
 
   const showBoth = useMemo(() => {
     return searchQuery.trim() !== '' && filteredAllProducts.length > 0 && filteredRestaurants.length > 0;
   }, [searchQuery, filteredAllProducts, filteredRestaurants]);
 
   const filteredAdImages = useMemo(() => {
+    const now = new Date();
     return adImages.filter(ad => {
       if (!ad || ad.status !== 'approved' || !ad.restaurantId) return false;
+      // The ad banner itself appears continuously until its expiration date and time
+      if (ad.expiresAt && new Date(ad.expiresAt) <= now) return false;
+      if (ad.activeFrom && new Date(ad.activeFrom) > now) return false;
+
       const associatedRestaurant = restaurants.find(r => r.id === ad.restaurantId);
       if (!associatedRestaurant) return false;
-      if (effectiveDeliveryLocation?.lat && effectiveDeliveryLocation?.lng && associatedRestaurant.lat && associatedRestaurant.lng) {
+      const maxVisibility = associatedRestaurant.visibilityPerimeter ?? 6;
+      const isGlobal = maxVisibility >= 99999;
+      if (!isGlobal && effectiveDeliveryLocation?.lat && effectiveDeliveryLocation?.lng && associatedRestaurant.lat && associatedRestaurant.lng) {
         const dist = getDistance(effectiveDeliveryLocation.lat, effectiveDeliveryLocation.lng, associatedRestaurant.lat, associatedRestaurant.lng);
-        const maxVisibility = associatedRestaurant.visibilityPerimeter ?? 6;
         if (dist > maxVisibility) {
           return false;
         }
@@ -1016,6 +2478,17 @@ export default function Order() {
       return true;
     });
   }, [adImages, restaurants, effectiveDeliveryLocation?.lat, effectiveDeliveryLocation?.lng]);
+
+  // Push notifications for ad banners that the customer has not permanently closed
+  const notificationAdImages = useMemo(() => {
+    return filteredAdImages.filter(ad => !dismissedNotificationAdIds.includes(ad.id));
+  }, [filteredAdImages, dismissedNotificationAdIds]);
+
+  useEffect(() => {
+    if (activeAdNotificationIndex >= notificationAdImages.length && notificationAdImages.length > 0) {
+      setActiveAdNotificationIndex(0);
+    }
+  }, [notificationAdImages.length, activeAdNotificationIndex]);
 
   useEffect(() => {
     if (filteredAdImages.length <= 1) {
@@ -1042,7 +2515,139 @@ export default function Order() {
     }
   }, [searchQuery, filteredAllProducts.length, filteredRestaurants.length]);
 
-  const paystackPublicKey = settings?.bankDetails?.paystackPublicKey || import.meta.env.VITE_PAYSTACK_PUBLIC_KEY;
+  const eligibleRestaurantsInArea = useMemo(() => {
+    const userEmail = (user?.email || profile?.email || '').trim().toLowerCase();
+    const isAuthorizedTest = userEmail === 'appreview@thecrave.co.za' || userEmail === '236lack@gmail.com';
+
+    return restaurants.filter(restaurant => {
+      if ((restaurant as any).isDeleted || (restaurant as any).status === 'deleted' || (restaurant as any).isActive === false) {
+        return false;
+      }
+
+      const isTheCrave = (
+        restaurant.name?.trim().toUpperCase() === 'THE CRAVE' ||
+        restaurant.id === 'the_crave' ||
+        restaurant.id === 'the-crave' ||
+        restaurant.name?.trim().toLowerCase() === 'the crave'
+      );
+      if (isTheCrave && !isAuthorizedTest) {
+        return false;
+      }
+
+      if (restaurant.franchiseId) {
+        const parentHq = restaurants.find(r => r.id === restaurant.franchiseId);
+        if (!parentHq || (parentHq as any).isDeleted || (parentHq as any).status === 'deleted' || (parentHq as any).isActive === false) {
+          return false;
+        }
+      }
+
+      const isFranchiseHQ = (restaurant.isFranchise && !restaurant.franchiseId) || restaurants.some(r => r.franchiseId === restaurant.id);
+      if (isFranchiseHQ) return false;
+
+      const maxVisibility = restaurant.visibilityPerimeter ?? 6;
+      const isGlobal = maxVisibility >= 99999;
+      if (!isGlobal && effectiveDeliveryLocation?.lat && effectiveDeliveryLocation?.lng && restaurant.lat && restaurant.lng) {
+        const dist = getDistance(effectiveDeliveryLocation.lat, effectiveDeliveryLocation.lng, restaurant.lat, restaurant.lng);
+        if (dist > maxVisibility) {
+          return false;
+        }
+      }
+
+      return true;
+    });
+  }, [restaurants, effectiveDeliveryLocation?.lat, effectiveDeliveryLocation?.lng, user?.email, profile?.email]);
+
+  // Direct restaurant & Kota spot search matches across all eligible kitchens in the customer's delivery area
+  const matchingSearchRestaurants = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return [];
+
+    const activeLoc = effectiveDeliveryLocation || profile?.location;
+
+    return eligibleRestaurantsInArea
+      .filter(restaurant => {
+        const parentHqName = restaurant.franchiseId
+          ? (restaurants.find(r => r.id === restaurant.franchiseId)?.name || '')
+          : '';
+        return (
+          restaurant.name.toLowerCase().includes(q) ||
+          parentHqName.toLowerCase().includes(q) ||
+          (restaurant.category || '').toLowerCase().includes(q) ||
+          (restaurant.description || '').toLowerCase().includes(q) ||
+          (restaurant.address || '').toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => {
+        const aName = a.name.toLowerCase();
+        const bName = b.name.toLowerCase();
+        const aStarts = aName.startsWith(q) ? 1 : 0;
+        const bStarts = bName.startsWith(q) ? 1 : 0;
+        if (aStarts !== bStarts) return bStarts - aStarts;
+
+        const aNameMatch = aName.includes(q) ? 1 : 0;
+        const bNameMatch = bName.includes(q) ? 1 : 0;
+        if (aNameMatch !== bNameMatch) return bNameMatch - aNameMatch;
+
+        const aOpen = isRestaurantOpen(a) ? 1 : 0;
+        const bOpen = isRestaurantOpen(b) ? 1 : 0;
+        if (aOpen !== bOpen) return bOpen - aOpen;
+
+        const distA = (activeLoc?.lat && activeLoc?.lng && a.lat && a.lng)
+          ? getDistance(activeLoc.lat, activeLoc.lng, a.lat, a.lng)
+          : Infinity;
+        const distB = (activeLoc?.lat && activeLoc?.lng && b.lat && b.lng)
+          ? getDistance(activeLoc.lat, activeLoc.lng, b.lat, b.lng)
+          : Infinity;
+        return distA - distB;
+      });
+  }, [searchQuery, eligibleRestaurantsInArea, restaurants, effectiveDeliveryLocation?.lat, effectiveDeliveryLocation?.lng, profile?.location?.lat, profile?.location?.lng]);
+
+  // User authorization for "THE CRAVE" test sandbox restaurant & test payment gate
+  const userEmailLower = (user?.email || profile?.email || '').trim().toLowerCase();
+  const isAuthorizedTestUser = userEmailLower === 'appreview@thecrave.co.za' || userEmailLower === '236lack@gmail.com';
+
+  const activeCartRestaurant = selectedRestaurant || (cart[0]?.restaurantId ? restaurants.find(r => r.id === cart[0].restaurantId) : null);
+  const isTargetTheCrave = Boolean(
+    activeCartRestaurant && (
+      activeCartRestaurant.name?.trim().toUpperCase() === 'THE CRAVE' ||
+      activeCartRestaurant.id === 'the_crave' ||
+      activeCartRestaurant.id === 'the-crave' ||
+      activeCartRestaurant.name?.trim().toLowerCase() === 'the crave'
+    )
+  );
+
+  // Live key for all real restaurants
+  const livePaystackKey = (
+    settings?.bankDetails?.paystackLivePublicKey?.trim() ||
+    (settings?.bankDetails?.paystackPublicKey?.trim().startsWith('pk_live_') ? settings.bankDetails.paystackPublicKey.trim() : '') ||
+    import.meta.env.VITE_PAYSTACK_LIVE_PUBLIC_KEY ||
+    (import.meta.env.VITE_PAYSTACK_PUBLIC_KEY?.startsWith('pk_live_') ? import.meta.env.VITE_PAYSTACK_PUBLIC_KEY : '')
+  );
+
+  // Test sandbox key for "THE CRAVE" test restaurant
+  const testPaystackKey = (
+    settings?.bankDetails?.paystackTestPublicKey?.trim() ||
+    (settings?.bankDetails?.paystackPublicKey?.trim().startsWith('pk_test_') ? settings.bankDetails.paystackPublicKey.trim() : '') ||
+    import.meta.env.VITE_PAYSTACK_TEST_PUBLIC_KEY ||
+    (import.meta.env.VITE_PAYSTACK_PUBLIC_KEY?.startsWith('pk_test_') ? import.meta.env.VITE_PAYSTACK_PUBLIC_KEY : '') ||
+    'pk_test_crave_sandbox'
+  );
+
+  // If ordering from "THE CRAVE", only authorized test accounts (appreview@thecrave.co.za and 236lack@gmail.com) can see and use the test paystack gate.
+  // For all real restaurants, use the live paystack gateway.
+  const paystackPublicKey = isTargetTheCrave
+    ? (isAuthorizedTestUser ? testPaystackKey : '')
+    : (livePaystackKey || '');
+
+  // Automatically fall back to COD if online payment is chosen but no online gateway is active for this restaurant/account
+  useEffect(() => {
+    if (paymentMethod === 'online' && !paystackPublicKey) {
+      const targetRestForCod = selectedRestaurant || restaurants.find(r => r.id === cart[0]?.restaurantId);
+      if (targetRestForCod?.codEnabled) {
+        setPaymentMethod('cod');
+      }
+    }
+  }, [paymentMethod, paystackPublicKey, selectedRestaurant, cart, restaurants]);
 
   useEffect(() => {
     if (paystackPublicKey && !document.getElementById('paystack-sdk-script')) {
@@ -1054,91 +2659,250 @@ export default function Order() {
     }
   }, [paystackPublicKey]);
 
-  // Dynamic OSRM-based Routing Distance and Delivery Fee calculation logic
+  const targetRestaurantForRouting = selectedRestaurant || (cart[0]?.restaurantId ? restaurants.find(r => r.id === cart[0].restaurantId) : null);
+  const targetRestRoutingLat = targetRestaurantForRouting?.lat;
+  const targetRestRoutingLng = targetRestaurantForRouting?.lng;
+
+  // In-memory route distance cache to prevent flapping and avoid unnecessary network requests
+  const routeDistanceCacheRef = useRef<Map<string, number>>(new Map());
+  const lastRoutedCoordsRef = useRef<{ userLat: number; userLng: number; destLat: number; destLng: number; dist: number } | null>(null);
+
+  // Dynamic OSRM-based Routing Distance and Delivery Fee calculation logic with debounce & anti-jitter
   useEffect(() => {
     let active = true;
+    let timer: NodeJS.Timeout | null = null;
+    const controller = new AbortController();
+
     const calculateDistanceAndFee = async () => {
-      const currentRestaurant = selectedRestaurant || (cart[0]?.restaurantId ? restaurants.find(r => r.id === cart[0].restaurantId) : null);
-      
-      if (!effectiveDeliveryLocation?.lat || !effectiveDeliveryLocation?.lng || !currentRestaurant?.lat || !currentRestaurant?.lng) {
+      const uLat = effectiveDeliveryLocation?.lat;
+      const uLng = effectiveDeliveryLocation?.lng;
+      const rLat = targetRestRoutingLat;
+      const rLng = targetRestRoutingLng;
+
+      if (!uLat || !uLng || !rLat || !rLng) {
         if (active) setOsmDistance(null);
         return;
       }
 
+      // Check straight-line Haversine distance first
+      const straightLineDist = getDistance(uLat, uLng, rLat, rLng);
+
+      // If customer and store are within ~100m of each other (e.g. store vicinity or default coords)
+      if (straightLineDist < 0.1) {
+        if (active) {
+          const resolvedDist = Math.max(0.05, Math.round(straightLineDist * 100) / 100);
+          setOsmDistance(resolvedDist);
+          setIsCalculatingFee(false);
+          lastRoutedCoordsRef.current = { userLat: uLat, userLng: uLng, destLat: rLat, destLng: rLng, dist: resolvedDist };
+        }
+        return;
+      }
+
+      // Anti-jitter: If customer and store haven't moved by more than 60m since last calculation, maintain stable distance
+      const last = lastRoutedCoordsRef.current;
+      if (last) {
+        const uMove = getDistance(uLat, uLng, last.userLat, last.userLng);
+        const rMove = getDistance(rLat, rLng, last.destLat, last.destLng);
+        if (uMove < 0.06 && rMove < 0.06) {
+          return;
+        }
+      }
+
+      // Rounded cache key to ~50m precision to prevent micro-fluctuations
+      const cacheKey = `${uLat.toFixed(3)},${uLng.toFixed(3)}_${rLat.toFixed(3)},${rLng.toFixed(3)}`;
+      const cached = routeDistanceCacheRef.current.get(cacheKey);
+      if (cached !== undefined) {
+        if (active) {
+          setOsmDistance(cached);
+          setIsCalculatingFee(false);
+          lastRoutedCoordsRef.current = { userLat: uLat, userLng: uLng, destLat: rLat, destLng: rLng, dist: cached };
+        }
+        return;
+      }
+
       if (active) setIsCalculatingFee(true);
+
       try {
+        const timeoutId = setTimeout(() => controller.abort(), 3500);
         const response = await fetch(
-          `https://router.project-osrm.org/route/v1/driving/${effectiveDeliveryLocation.lng},${effectiveDeliveryLocation.lat};${currentRestaurant.lng},${currentRestaurant.lat}?overview=false`
+          `https://router.project-osrm.org/route/v1/driving/${uLng},${uLat};${rLng},${rLat}?overview=false`,
+          { signal: controller.signal }
         );
+        clearTimeout(timeoutId);
+
         if (!response.ok) {
-          throw new Error('OSRM route api request failed');
+          throw new Error(`OSRM route api status ${response.status}`);
         }
         const data = await response.json();
         if (active) {
           if (data.code === 'Ok' && data.routes && data.routes.length > 0) {
             const distanceMeters = data.routes[0].distance;
-            const distanceKm = distanceMeters / 1000;
+            const distanceKm = Math.round((distanceMeters / 1000) * 100) / 100;
+            routeDistanceCacheRef.current.set(cacheKey, distanceKm);
+            lastRoutedCoordsRef.current = { userLat: uLat, userLng: uLng, destLat: rLat, destLng: rLng, dist: distanceKm };
             setOsmDistance(distanceKm);
           } else {
             throw new Error('No route solution returned from OSRM');
           }
         }
       } catch (err) {
-        console.warn('Error fetching OSM Route distance, falling back to straight-line Haversine distance helper:', err);
+        // Fallback: apply standard South African urban road winding ratio (1.25x straight-line)
+        // so switching between OSRM and fallback doesn't cause a drastic distance drop or fee bounce
         if (active) {
-          const hDistance = getDistance(
-            effectiveDeliveryLocation.lat,
-            effectiveDeliveryLocation.lng,
-            currentRestaurant.lat,
-            currentRestaurant.lng
-          );
-          setOsmDistance(hDistance);
+          const estimatedRoadDist = Math.max(0.1, Math.round(straightLineDist * 1.25 * 100) / 100);
+          routeDistanceCacheRef.current.set(cacheKey, estimatedRoadDist);
+          lastRoutedCoordsRef.current = { userLat: uLat, userLng: uLng, destLat: rLat, destLng: rLng, dist: estimatedRoadDist };
+          setOsmDistance(estimatedRoadDist);
         }
       } finally {
         if (active) setIsCalculatingFee(false);
       }
     };
 
-    calculateDistanceAndFee();
+    // 400ms debounce to avoid bouncing while user is interacting or GPS updates in bursts
+    timer = setTimeout(() => {
+      calculateDistanceAndFee();
+    }, 400);
+
     return () => {
       active = false;
+      if (timer) clearTimeout(timer);
+      controller.abort();
     };
-  }, [effectiveDeliveryLocation?.lat, effectiveDeliveryLocation?.lng, selectedRestaurant, cart, restaurants]);
+  }, [
+    Math.round((effectiveDeliveryLocation?.lat || 0) * 1000) / 1000,
+    Math.round((effectiveDeliveryLocation?.lng || 0) * 1000) / 1000,
+    targetRestRoutingLat,
+    targetRestRoutingLng
+  ]);
+
+  const targetRestaurantForOrder = selectedRestaurant || (cart[0]?.restaurantId ? restaurants.find(r => r.id === cart[0].restaurantId) : null);
+  const activeCustomerLocation = effectiveDeliveryLocation || profile?.location;
+  const straightDistanceToRestaurant = (activeCustomerLocation?.lat && activeCustomerLocation?.lng && targetRestaurantForOrder?.lat && targetRestaurantForOrder?.lng)
+    ? getDistance(activeCustomerLocation.lat, activeCustomerLocation.lng, targetRestaurantForOrder.lat, targetRestaurantForOrder.lng)
+    : (osmDistance !== null ? osmDistance : null);
+
+  const isGlobalTargetRestaurant = (targetRestaurantForOrder?.visibilityPerimeter ?? 6) >= 99999;
+  const isGlobalCollectionOrder = Boolean(isGlobalTargetRestaurant && (straightDistanceToRestaurant === null || straightDistanceToRestaurant > 6));
+  const isPickupOrder = Boolean(isGlobalCollectionOrder || fulfillmentChoice === 'pickup');
+
+  useEffect(() => {
+    if (cart.length === 0) {
+      setFulfillmentChoice(null);
+      setPickupDeliveryValidationError(null);
+    }
+  }, [cart.length]);
+
+  useEffect(() => {
+    if (isPickupOrder) {
+      setTipAmount(0);
+      setCustomTipInput('');
+      setIsCustomTip(false);
+    }
+  }, [isPickupOrder]);
+
+  const isCustomerProfileComplete = useMemo(() => {
+    const hasIdentity = Boolean(
+      user &&
+      profile?.firstName?.trim() &&
+      profile?.lastName?.trim() &&
+      profile?.phone?.trim()
+    );
+    if (isPickupOrder) {
+      return hasIdentity;
+    }
+    return Boolean(
+      hasIdentity &&
+      (effectiveDeliveryLocation?.address || profile?.location?.address)
+    );
+  }, [user, profile, effectiveDeliveryLocation, isPickupOrder]);
 
   const isBatchActive = useMemo(() => {
-    if (isBatchOptedOut || !candidateOrder || timeRemainingSeconds <= 0) return false;
+    if (isPickupOrder || isBatchOptedOut || !candidateOrder || timeRemainingSeconds <= 0) return false;
     return true;
-  }, [isBatchOptedOut, candidateOrder, timeRemainingSeconds]);
+  }, [isPickupOrder, isBatchOptedOut, candidateOrder, timeRemainingSeconds]);
 
   const isBatchDiscountEligible = useMemo(() => {
-    if (!isBatchActive || !candidateOrder) return false;
+    if (hideCustomerBenefits || !isBatchActive || !candidateOrder) return false;
 
     // Big order batching discount rule:
-    // Even if the original/candidate order is small (like R25), if batched with a big order
-    // (R100+ for 18% commission, R140+ for 16% commission, R200+ for 13% commission),
-    // give the big order a R5 discount for getting batched.
-    if (commissionRate === 18) {
+    // Even if the original/candidate order is small (like R25), if batched with a qualifying order
+    // (R80+ for 18% Gold, R90+ for 16% Silver, R100+ for 13% Basic, R120+ for Franchise),
+    // give the order a R5 discount for getting batched.
+    if (commissionRate >= 18) {
+      return cartTotal >= 80;
+    } else if (commissionRate >= 16) {
+      return cartTotal >= 90;
+    } else if (commissionRate >= 13) {
       return cartTotal >= 100;
-    } else if (commissionRate === 16) {
-      return cartTotal >= 140;
-    } else if (commissionRate === 13) {
-      return cartTotal >= 200;
+    } else if (commissionRate >= 10) {
+      return cartTotal >= 120;
     }
 
     return false;
-  }, [isBatchActive, candidateOrder, commissionRate, cartTotal]);
+  }, [hideCustomerBenefits, isBatchActive, candidateOrder, commissionRate, cartTotal]);
 
   const shouldShowCountdown = useMemo(() => {
-    if (!isBatchActive) return false;
+    if (hideCustomerBenefits || !isBatchActive) return false;
     if (commissionRate === 13 || commissionRate === 16 || commissionRate === 18) {
       return isBatchDiscountEligible;
     }
     return true;
-  }, [isBatchActive, commissionRate, isBatchDiscountEligible]);
+  }, [hideCustomerBenefits, isBatchActive, commissionRate, isBatchDiscountEligible]);
 
-  const deliveryFee = useMemo(() => {
+  const estimatedDeliveryFee = useMemo(() => {
+    const activeRest = targetRestaurantForOrder;
+    const isKotaOrInformal = Boolean(activeRest?.isInformalSpot || activeRest?.spotType === 'kota_spot');
+    const effectivePricingDist = osmDistance ?? straightDistanceToRestaurant;
+    const onlyInHouseBicycles = hasOnlyInHouseBicycleDrivers(activeRest);
+    const usesPlatformPricingForOver3Km = Boolean(onlyInHouseBicycles && effectivePricingDist !== null && effectivePricingDist > 3);
+    const usesInHousePricing = Boolean((activeRest?.hasInHouseDrivers || isKotaOrInformal) && !usesPlatformPricingForOver3Km);
+    const isWeatherCarsOnly = Boolean(activeRest?.weatherEmergencyCarsOnly);
+
     let fee = 0;
-    if (osmDistance === null) {
+    if (usesInHousePricing) {
+      if (activeRest?.inHouseDeliveryFeeMode === 'bicycle_vehicle') {
+        const bicycleFee = activeRest.inHouseBicycleDeliveryFee ?? 10;
+        const baseFee = activeRest.inHouseDeliveryBaseFee ?? 15;
+        const perKmRate = activeRest.inHouseDeliveryPerKmRate ?? 6;
+        const fallbackFee = activeRest.inHouseDeliveryFallbackFee ?? activeRest.customDeliveryFee ?? 20;
+
+        if (osmDistance === null) {
+          fee = fallbackFee;
+        } else if (osmDistance <= 3) {
+          // Emergency Weather Only Cars mode charges Cars & Scooters vehicle rate regardless of <= 3km rule
+          fee = isWeatherCarsOnly ? baseFee : bicycleFee;
+        } else {
+          fee = baseFee + ((osmDistance - 3) * perKmRate);
+        }
+      } else if (activeRest?.inHouseDeliveryFeeMode === 'formula') {
+        const baseFee = activeRest.inHouseDeliveryBaseFee ?? 15;
+        const perKmRate = activeRest.inHouseDeliveryPerKmRate ?? 6;
+        const fallbackFee = activeRest.inHouseDeliveryFallbackFee ?? activeRest.customDeliveryFee ?? 20;
+
+        if (osmDistance === null) {
+          fee = fallbackFee;
+        } else if (osmDistance <= 3) {
+          fee = baseFee;
+        } else {
+          fee = baseFee + ((osmDistance - 3) * perKmRate);
+        }
+      } else if (isWeatherCarsOnly && (activeRest?.inHouseDeliveryBaseFee !== undefined || activeRest?.inHouseDeliveryPerKmRate !== undefined)) {
+        const baseFee = activeRest.inHouseDeliveryBaseFee ?? 15;
+        const perKmRate = activeRest.inHouseDeliveryPerKmRate ?? 6;
+        const fallbackFee = activeRest.inHouseDeliveryFallbackFee ?? activeRest.customDeliveryFee ?? 20;
+
+        if (osmDistance === null) {
+          fee = fallbackFee;
+        } else if (osmDistance <= 3) {
+          fee = baseFee;
+        } else {
+          fee = baseFee + ((osmDistance - 3) * perKmRate);
+        }
+      } else {
+        fee = activeRest?.customDeliveryFee ?? activeRest?.deliveryFee ?? 20;
+      }
+    } else if (osmDistance === null) {
       fee = settings?.deliveryFee || 0;
     } else {
       const baseFee = settings?.deliveryBaseFee !== undefined ? settings.deliveryBaseFee : (settings?.deliveryFee || 0);
@@ -1151,51 +2915,83 @@ export default function Order() {
       }
     }
 
-    // Apply 13%, 16%, or 18% commission restaurant specific discounts
-    if (commissionRate === 13) {
-      // 1. Batch discount: R5 off if eligible
-      if (isBatchDiscountEligible) {
-        fee -= 5;
+    // Apply tier-based delivery discounts unless hidden via Owner Portal
+    if (!isKotaOrInformal && !hideCustomerBenefits && commissionRate >= 10 && !usesPlatformPricingForOver3Km) {
+      if (commissionRate >= 18) {
+        // Gold Tier (18% Commission): R15 discount on R120+ orders
+        if (cartTotal >= 120) {
+          fee -= 15;
+        } else if (cartTotal >= 80 || isBatchDiscountEligible) {
+          fee -= 5;
+        }
+      } else if (commissionRate >= 16) {
+        // Silver Tier (16% Commission): R15 discount on R160+ orders
+        if (cartTotal >= 160) {
+          fee -= 15;
+        } else if (cartTotal >= 100 || isBatchDiscountEligible) {
+          fee -= 5;
+        }
+      } else if (commissionRate >= 13) {
+        // Basic Tier (13% Commission): R15 discount on R220+ orders
+        if (cartTotal >= 220) {
+          fee -= 15;
+        } else if (cartTotal >= 100 || isBatchDiscountEligible) {
+          fee -= 5;
+        }
+      } else {
+        // Franchise Tier (10% - 12% Commission): R15 discount on R280+ orders
+        if (cartTotal >= 280) {
+          fee -= 15;
+        } else if (cartTotal >= 120 || isBatchDiscountEligible) {
+          fee -= 5;
+        }
       }
-      // 2. Large order discount: R15 off for R300+ subtotal
-      if (cartTotal >= 300) {
-        fee -= 15;
-      }
-      if (fee < 0) fee = 0;
-    } else if (commissionRate === 16) {
-      // 1. Batch discount: R5 off if eligible
-      if (isBatchDiscountEligible) {
-        fee -= 5;
-      }
-      // 2. Large order discount: R15 off for R240+ subtotal
-      if (cartTotal >= 240) {
-        fee -= 15;
-      }
-      if (fee < 0) fee = 0;
-    } else if (commissionRate === 18) {
-      // 1. Batch discount: R5 off if eligible
-      if (isBatchDiscountEligible) {
-        fee -= 5;
-      }
-      // 2. Large order discount: R15 off for R190+ subtotal
-      if (cartTotal >= 190) {
-        fee -= 15;
-      }
-      if (fee < 0) fee = 0;
-    }
-
-    if (creditsApplied) {
-      fee -= 15;
       if (fee < 0) fee = 0;
     }
 
     return Math.round(fee * 100) / 100;
-  }, [osmDistance, settings, creditsApplied, commissionRate, isBatchDiscountEligible, cartTotal]);
+  }, [targetRestaurantForOrder, osmDistance, straightDistanceToRestaurant, settings, hideCustomerBenefits, commissionRate, isBatchDiscountEligible, cartTotal]);
 
-  const serviceFee = 10;
+  const deliveryFee = useMemo(() => {
+    // Only add a delivery fee if customer explicitly chose delivery
+    if (isGlobalCollectionOrder || fulfillmentChoice !== 'delivery') {
+      return 0;
+    }
+    return estimatedDeliveryFee;
+  }, [isGlobalCollectionOrder, fulfillmentChoice, estimatedDeliveryFee]);
+
+  const isKotaSpot = Boolean(targetRestaurantForOrder?.isInformalSpot || targetRestaurantForOrder?.spotType === 'kota_spot');
+  const effectiveOrderDistanceKm = osmDistance ?? straightDistanceToRestaurant;
+  const serviceFee = useMemo(() => {
+    return getServiceFeeForRestaurant(targetRestaurantForOrder, isGlobalCollectionOrder, effectiveOrderDistanceKm, cartTotal);
+  }, [targetRestaurantForOrder, isGlobalCollectionOrder, effectiveOrderDistanceKm, cartTotal]);
   const baseSmallOrderFee = 0;
   const smallOrderFee = 0;
-  const totalPrice = cartTotal + deliveryFee + serviceFee + smallOrderFee;
+  const effectiveTipAmount = isPickupOrder ? 0 : tipAmount;
+  const totalPrice = Math.round((cartTotal + deliveryFee + serviceFee + smallOrderFee + effectiveTipAmount) * 100) / 100;
+
+  const estimatedCartCommissionFee = useMemo(() => {
+    const activeRest = activeCartRestaurant || selectedRestaurant || restaurants.find(r => r.id === cart[0]?.restaurantId);
+    const commPct = getEffectiveCommissionPercentage(activeRest);
+    return Math.round(cart.reduce((sum, item) => {
+      if (typeof item.originalPrice === 'number' && item.originalPrice > 0 && item.price > item.originalPrice) {
+        return sum + Math.max(0, (item.price - item.originalPrice) * item.quantity);
+      }
+      const extrasSellingTotal = (item.selectedExtras || []).reduce(
+        (eSum, ex) => eSum + (ex.price * (ex.quantity ?? 1)),
+        0
+      );
+      const extrasPlatformFee = (item.selectedExtras || []).reduce((eSum, ex) => {
+        const qty = ex.quantity ?? 1;
+        const origEx = typeof ex.originalPrice === 'number' && ex.originalPrice > 0 ? ex.originalPrice : ex.price;
+        return eSum + Math.max(0, (ex.price - origEx) * qty);
+      }, 0);
+      const baseSellingTotal = Math.max(0, (item.price * item.quantity) - extrasSellingTotal);
+      const inferredBaseOriginal = Math.round((baseSellingTotal / (1 + (commPct / 100))) * 100) / 100;
+      const baseCommFee = Math.max(0, Math.round((baseSellingTotal - inferredBaseOriginal) * 100) / 100);
+      return sum + baseCommFee + extrasPlatformFee;
+    }, 0) * 100) / 100;
+  }, [cart, activeCartRestaurant, selectedRestaurant, restaurants]);
 
   const updateOriginalCustomerCredits = async (candOrder: any) => {
     if (!candOrder) return;
@@ -1260,75 +3056,184 @@ export default function Order() {
       return;
     }
 
-    if (!profile?.phone || !profile?.location?.address || !profile?.location?.lat) {
-      alert("Please update your delivery address in your profile.");
-      navigate('/profile');
+    if (!isGlobalCollectionOrder && !fulfillmentChoice) {
+      setPickupDeliveryValidationError('Please choose Pick Up or Delivery before placing your order.');
+      return;
+    }
+
+    const activeDeliveryLoc = effectiveDeliveryLocation || profile?.location;
+    if (!profile?.phone || (!isPickupOrder && (!activeDeliveryLoc?.address || !activeDeliveryLoc?.lat))) {
+      setShowProfileRequiredModal(true);
       return;
     }
 
     if (paymentMethod === 'online') return;
 
+    const activeRest = activeCartRestaurant || selectedRestaurant || restaurants.find(r => r.id === cart[0]?.restaurantId);
+    if (activeRest && !isRestaurantOpen(activeRest)) {
+      const restStatus = getRestaurantOperatingStatus(activeRest);
+      setPickupDeliveryValidationError(`${activeRest.name} is currently closed (${restStatus.nextChangeText}).`);
+      return;
+    }
+    if (activeRest?.weatherEmergencyLockOrders) {
+      setPickupDeliveryValidationError(`${activeRest.name} has temporarily paused new orders due to emergency weather.`);
+      return;
+    }
+
     setLoading(true);
     try {
       const now = new Date().toISOString();
       const pin = Math.floor(1000 + Math.random() * 9000).toString();
-      const orderData = {
+      const codHandoverPin = Math.floor(1000 + Math.random() * 9000).toString();
+      const isInformal = Boolean(activeRest?.isInformalSpot || activeRest?.spotType === 'kota_spot');
+      const commPct = getEffectiveCommissionPercentage(activeRest);
+      const commFee = Math.round(cart.reduce((sum, item) => {
+        if (typeof item.originalPrice === 'number' && item.originalPrice > 0 && item.price > item.originalPrice) {
+          return sum + Math.max(0, (item.price - item.originalPrice) * item.quantity);
+        }
+        const extrasSellingTotal = (item.selectedExtras || []).reduce(
+          (eSum, ex) => eSum + (ex.price * (ex.quantity ?? 1)),
+          0
+        );
+        const extrasPlatformFee = (item.selectedExtras || []).reduce((eSum, ex) => {
+          const qty = ex.quantity ?? 1;
+          const origEx = typeof ex.originalPrice === 'number' && ex.originalPrice > 0 ? ex.originalPrice : ex.price;
+          return eSum + Math.max(0, (ex.price - origEx) * qty);
+        }, 0);
+        const baseSellingTotal = Math.max(0, (item.price * item.quantity) - extrasSellingTotal);
+        const inferredBaseOriginal = Math.round((baseSellingTotal / (1 + (commPct / 100))) * 100) / 100;
+        const baseCommFee = Math.max(0, Math.round((baseSellingTotal - inferredBaseOriginal) * 100) / 100);
+        return sum + baseCommFee + extrasPlatformFee;
+      }, 0) * 100) / 100;
+      const vatOnComm = isInformal ? Math.round(commFee * 0.15 * 100) / 100 : 0;
+      const finalDeliveryFee = isPickupOrder ? 0 : deliveryFee;
+      const finalTipAmount = isPickupOrder ? 0 : effectiveTipAmount;
+      const driverTipShare = calculateDriverTipShare(finalTipAmount);
+      const platformTipFee = calculatePlatformTipFee(finalTipAmount);
+
+      const effectiveOrderDistKm = typeof osmDistance === 'number' && osmDistance > 0
+        ? osmDistance
+        : (activeRest?.lat && activeRest?.lng && activeDeliveryLoc?.lat && activeDeliveryLoc?.lng
+            ? getDistance(activeRest.lat, activeRest.lng, activeDeliveryLoc.lat, activeDeliveryLoc.lng)
+            : 0);
+      const isPlatformFleet = !activeRest?.hasInHouseDrivers || (hasOnlyInHouseBicycleDrivers(activeRest) && effectiveOrderDistKm > 3);
+      const platformDeliveryFeeShare = !isPickupOrder
+        ? (isPlatformFleet ? calculatePlatformDriverDeliveryFee(finalDeliveryFee) : calculateInHousePlatformDeliveryFee(finalDeliveryFee))
+        : 0;
+      const driverDeliveryNetShare = !isPickupOrder
+        ? (isPlatformFleet ? calculateNetDriverDeliveryPayout(finalDeliveryFee) : calculateNetInHouseDeliveryPayout(finalDeliveryFee))
+        : 0;
+      // Restaurant owes platform commission + service fee + small order fee + 15% tip fee + 5% in-house delivery fee (if > R10) upon COD delivery completion.
+      const inHouseCodDeliveryPlatformDebt = (!isPickupOrder && !isPlatformFleet) ? platformDeliveryFeeShare : 0;
+      const platformDebtAmount = Math.round((commFee + serviceFee + (smallOrderFee || 0) + platformTipFee + inHouseCodDeliveryPlatformDebt) * 100) / 100;
+      const driverPayShare = isPickupOrder ? 0 : Math.round((finalDeliveryFee + driverTipShare) * 100) / 100;
+      const restaurantCashCollectShare = isPickupOrder ? totalPrice : Math.round((totalPrice - driverPayShare) * 100) / 100;
+      const customerPushToken = typeof window !== 'undefined'
+        ? ((window as any).NATIVE_PUSH_TOKEN || (window as any).expoPushToken || localStorage.getItem('crave_native_push_token') || undefined)
+        : undefined;
+
+      const isCod = paymentMethod === 'cod';
+      const collectionNote = isGlobalCollectionOrder
+        ? `[IN-STORE COLLECTION: Collect at ${activeRest?.address || activeRest?.name || 'Restaurant'}]`
+        : `[CUSTOMER PICK UP: Collect at ${activeRest?.address || activeRest?.name || 'Restaurant'}]`;
+
+      const orderData: any = {
         customerId: user?.uid,
-        customerName: `${profile.firstName} ${profile.lastName}`,
-        customerEmail: profile.email,
-        customerPhone: profile.phone,
+        customerName: `${profile?.firstName || ''} ${profile?.lastName || ''}`.trim() || user?.displayName || 'Customer',
+        customerEmail: profile?.email || user?.email || '',
+        customerPhone: profile?.phone || '',
         restaurantId: cart[0]?.restaurantId || '',
         restaurantName: cart[0]?.restaurantName || '',
+        isInformalSpot: isInformal,
+        vatAmount: vatOnComm,
         items: cart.map(item => ({
           productId: item.productId,
           name: item.name,
           quantity: item.quantity,
           price: item.price,
+          ...(typeof item.originalPrice === 'number' && item.originalPrice > 0 ? { originalPrice: item.originalPrice } : {}),
         })),
         totalAmount: totalPrice,
-        deliveryFee: deliveryFee,
+        deliveryFee: finalDeliveryFee,
         serviceFee: serviceFee,
         smallOrderFee: smallOrderFee,
+        tipAmount: finalTipAmount,
         osmDistance: osmDistance || 0,
-        craveCreditsUsed: creditsApplied ? 5 : 0,
-        paymentMethod,
-        paymentStatus: 'pending',
+        craveCreditsUsed: 0,
+        paymentMethod: isCod ? 'cod' : paymentMethod,
+        paymentStatus: isCod ? 'pending_cash_collection' : 'pending',
         status: 'pending',
-        location: effectiveDeliveryLocation || profile?.location,
+        isCollection: isPickupOrder,
+        orderType: isPickupOrder ? 'collection' : 'delivery',
+        location: isPickupOrder
+          ? {
+              lat: activeRest?.lat || 0,
+              lng: activeRest?.lng || 0,
+              address: `Customer Pick Up: ${activeRest?.address || activeRest?.name || 'Restaurant'}`,
+              postalCode: ''
+            }
+          : (activeDeliveryLoc || {
+              lat: activeRest?.lat || 0,
+              lng: activeRest?.lng || 0,
+              address: activeRest?.address || activeRest?.name || 'Restaurant',
+              postalCode: ''
+            }),
         pickupLocation: {
-          lat: selectedRestaurant?.lat || 0,
-          lng: selectedRestaurant?.lng || 0,
-          address: selectedRestaurant?.address || '',
+          lat: activeRest?.lat || 0,
+          lng: activeRest?.lng || 0,
+          address: activeRest?.address || '',
           postalCode: ''
         },
         createdAt: now,
-        specialInstructions: specialInstructions.trim(),
+        specialInstructions: isPickupOrder
+          ? (specialInstructions.trim() ? `${collectionNote} ${specialInstructions.trim()}` : collectionNote)
+          : specialInstructions.trim(),
         allergiesAndSpecialRequests: specialInstructions.trim(),
         deliveryPin: pin,
-        is_batched: isBatchActive,
-        batchId: isBatchActive ? (candidateOrder.batchId || candidateOrder.id) : null,
+        is_batched: isPickupOrder ? false : isBatchActive,
+        batchId: !isPickupOrder && isBatchActive ? (candidateOrder.batchId || candidateOrder.id) : null,
+        isTestOrder: Boolean(isTargetTheCrave || profile?.isTestAccount || userEmailLower === 'appreview@thecrave.co.za'),
+        isTestPayment: Boolean(isTargetTheCrave || profile?.isTestAccount || userEmailLower === 'appreview@thecrave.co.za'),
+        paymentMode: (isTargetTheCrave || profile?.isTestAccount || userEmailLower === 'appreview@thecrave.co.za') ? 'test' : 'live',
+        ...(customerPushToken ? { customerPushToken } : {}),
+
+        // COD specific fields (restaurant pendingCodDebt is accrued only once order status becomes 'delivered')
+        isCod,
+        codPlatformDebt: isCod ? platformDebtAmount : 0,
+        codDebtAppliedToRestaurant: false,
+        codHandoverPin: isCod ? codHandoverPin : undefined,
+        cashHandedOver: false,
+        driverType: isPlatformFleet ? 'platform_fleet' : 'in_house',
+        driverPayShare,
+        platformDeliveryFeeShare,
+        netDriverDeliveryShare: driverDeliveryNetShare,
+        restaurantCashCollectShare,
+        platformCommissionFee: commFee,
+        appliedCommissionPercentage: commPct
       };
 
-      if (isBatchDiscountEligible && candidateOrder) {
+      if (!isPickupOrder && isBatchDiscountEligible && candidateOrder) {
         await updateOriginalCustomerCredits(candidateOrder);
       }
 
       const docRef = await addDoc(collection(db, 'orders'), orderData);
-      
+      // Await push dispatch (with keepalive + retries) so the WebView/navigation doesn't abort it
+      await notifyRestaurantOfNewOrder(docRef.id, user).catch((error) =>
+        console.error('[Order Push] Could not complete restaurant notification:', error)
+      );
+
       const userRef = doc(db, 'users', user.uid);
       const userUpdatePayload: any = {
         lastOrderDate: now,
         isUnpaid: false
       };
-      if (isBatchActive) {
-        userUpdatePayload.craveCredits = (profile?.craveCredits ?? 0) + 1;
-      }
       await updateDoc(userRef, userUpdatePayload);
       
       const createdOrderId = docRef.id;
       const rName = cart[0]?.restaurantName || 'the restaurant';
       clearCart();
-      setCreditsApplied(false);
+      setFulfillmentChoice(null);
+      setPickupDeliveryValidationError(null);
       setPostOrderModal({
         id: createdOrderId,
         restaurantName: rName,
@@ -1345,8 +3250,278 @@ export default function Order() {
     }
   };
 
-  const handlePaymentSuccess = async (reference: string) => {
+  const persistVerifiedOnlineOrder = async ({
+    reference,
+    verifyData,
+    cartSnapshot,
+    activeRest,
+    totalAmountValue,
+    deliveryFeeValue,
+    serviceFeeValue,
+    smallOrderFeeValue,
+    tipAmountValue,
+    osmDistanceValue,
+    isPickupValue,
+    isGlobalCollectionValue,
+    specialInstructionsValue,
+    deliveryLocationValue,
+    isBatchActiveValue,
+    isBatchDiscountEligibleValue,
+    candidateOrderValue,
+    plannedRefundDebtRepaid = 0,
+    plannedCodDebtRepaid = 0
+  }: {
+    reference: string;
+    verifyData: any;
+    cartSnapshot: CartItem[];
+    activeRest: Restaurant | undefined | null;
+    totalAmountValue: number;
+    deliveryFeeValue: number;
+    serviceFeeValue: number;
+    smallOrderFeeValue: number;
+    tipAmountValue: number;
+    osmDistanceValue: number | null;
+    isPickupValue: boolean;
+    isGlobalCollectionValue: boolean;
+    specialInstructionsValue: string;
+    deliveryLocationValue: { lat: number; lng: number; address: string; postalCode?: string } | null | undefined;
+    isBatchActiveValue: boolean;
+    isBatchDiscountEligibleValue: boolean;
+    candidateOrderValue: any;
+    plannedRefundDebtRepaid?: number;
+    plannedCodDebtRepaid?: number;
+  }) => {
+    const now = new Date().toISOString();
+    const pin = Math.floor(1000 + Math.random() * 9000).toString();
+    const isInformal = Boolean(activeRest?.isInformalSpot || activeRest?.spotType === 'kota_spot');
+    const commPct = getEffectiveCommissionPercentage(activeRest);
+    const commFee = Math.round(cartSnapshot.reduce((sum, item) => {
+      if (typeof item.originalPrice === 'number' && item.originalPrice > 0 && item.price > item.originalPrice) {
+        return sum + Math.max(0, (item.price - item.originalPrice) * item.quantity);
+      }
+      const extrasSellingTotal = (item.selectedExtras || []).reduce(
+        (eSum, ex) => eSum + (ex.price * (ex.quantity ?? 1)),
+        0
+      );
+      const extrasPlatformFee = (item.selectedExtras || []).reduce((eSum, ex) => {
+        const qty = ex.quantity ?? 1;
+        const origEx = typeof ex.originalPrice === 'number' && ex.originalPrice > 0 ? ex.originalPrice : ex.price;
+        return eSum + Math.max(0, (ex.price - origEx) * qty);
+      }, 0);
+      const baseSellingTotal = Math.max(0, (item.price * item.quantity) - extrasSellingTotal);
+      const inferredBaseOriginal = Math.round((baseSellingTotal / (1 + (commPct / 100))) * 100) / 100;
+      const baseCommFee = Math.max(0, Math.round((baseSellingTotal - inferredBaseOriginal) * 100) / 100);
+      return sum + baseCommFee + extrasPlatformFee;
+    }, 0) * 100) / 100;
+    const vatOnComm = isInformal ? Math.round(commFee * 0.15 * 100) / 100 : 0;
+    const finalDeliveryFee = isPickupValue ? 0 : deliveryFeeValue;
+    const finalTipAmount = isPickupValue ? 0 : tipAmountValue;
+    const customerPushToken = typeof window !== 'undefined'
+      ? ((window as any).NATIVE_PUSH_TOKEN || (window as any).expoPushToken || localStorage.getItem('crave_native_push_token') || undefined)
+      : undefined;
+    const collectionNote = isGlobalCollectionValue
+      ? `[IN-STORE COLLECTION: Collect at ${activeRest?.address || activeRest?.name || 'Restaurant'}]`
+      : `[CUSTOMER PICK UP: Collect at ${activeRest?.address || activeRest?.name || 'Restaurant'}]`;
+
+    const effectiveOnlineDistKm = typeof osmDistanceValue === 'number' && osmDistanceValue > 0
+      ? osmDistanceValue
+      : (activeRest?.lat && activeRest?.lng && deliveryLocationValue?.lat && deliveryLocationValue?.lng
+          ? getDistance(activeRest.lat, activeRest.lng, deliveryLocationValue.lat, deliveryLocationValue.lng)
+          : 0);
+    const isOver3KmBicycleFallbackOnline = Boolean(hasOnlyInHouseBicycleDrivers(activeRest) && effectiveOnlineDistKm > 3);
+    const isPlatformFleetOnline = !activeRest?.hasInHouseDrivers || isOver3KmBicycleFallbackOnline;
+    const onlinePlatformDeliveryFeeShare = !isPickupValue
+      ? (isPlatformFleetOnline ? calculatePlatformDriverDeliveryFee(finalDeliveryFee) : calculateInHousePlatformDeliveryFee(finalDeliveryFee))
+      : 0;
+    const onlineDriverDeliveryNetShare = !isPickupValue
+      ? (isPlatformFleetOnline ? calculateNetDriverDeliveryPayout(finalDeliveryFee) : calculateNetInHouseDeliveryPayout(finalDeliveryFee))
+      : 0;
+
+    let debtRepaidInOrder = 0;
+    let refundDebtRepaidInOrder = 0;
+
+    if (activeRest?.id && (plannedCodDebtRepaid > 0 || plannedRefundDebtRepaid > 0)) {
+      try {
+        const restRef = doc(db, 'restaurants', activeRest.id);
+        await runTransaction(db, async (tx) => {
+          const restSnap = await tx.get(restRef);
+          if (!restSnap.exists()) return;
+          const latestData = restSnap.data() as any;
+          const restaurantDebtUpdate: Record<string, number> = {};
+
+          const latestCodDebt = Math.max(0, Number(latestData?.pendingCodDebt || 0));
+          if (latestCodDebt > 0 && plannedCodDebtRepaid > 0) {
+            debtRepaidInOrder = Math.min(latestCodDebt, Math.round(plannedCodDebtRepaid * 100) / 100);
+            restaurantDebtUpdate.pendingCodDebt = Math.max(
+              0,
+              Math.round((latestCodDebt - debtRepaidInOrder) * 100) / 100
+            );
+          }
+
+          const latestRefundDebt = Math.max(0, Number(latestData?.pendingRefundDebt || 0));
+          if (latestRefundDebt > 0 && plannedRefundDebtRepaid > 0) {
+            refundDebtRepaidInOrder = Math.min(
+              latestRefundDebt,
+              Math.round(plannedRefundDebtRepaid * 100) / 100
+            );
+            restaurantDebtUpdate.pendingRefundDebt = Math.max(
+              0,
+              Math.round((latestRefundDebt - refundDebtRepaidInOrder) * 100) / 100
+            );
+          }
+
+          if (Object.keys(restaurantDebtUpdate).length > 0) {
+            tx.update(restRef, restaurantDebtUpdate);
+          }
+        });
+      } catch (repayErr) {
+        console.warn('Error updating restaurant debt repayment:', repayErr);
+      }
+    }
+
+    const onlineDriverTipShare = calculateDriverTipShare(finalTipAmount);
+    const onlineDriverPayShare = isPickupValue ? 0 : Math.round((onlineDriverDeliveryNetShare + onlineDriverTipShare) * 100) / 100;
+    const onlineRestaurantCashCollectShare = isPickupValue ? totalAmountValue : Math.round((totalAmountValue - onlineDriverPayShare) * 100) / 100;
+
+    const restIsCrave = Boolean(
+      activeRest && (
+        activeRest.name?.trim().toUpperCase() === 'THE CRAVE' ||
+        activeRest.id === 'the_crave' ||
+        activeRest.id === 'the-crave' ||
+        activeRest.name?.trim().toLowerCase() === 'the crave'
+      )
+    );
+
+    const verifiedLiveGateway =
+      verifyData?.isLiveGateway === true &&
+      verifyData?.gatewayMode === 'live' &&
+      verifyData?.data?.domain !== 'test' &&
+      Boolean(paystackPublicKey?.trim().startsWith('pk_live_')) &&
+      !restIsCrave &&
+      !profile?.isTestAccount &&
+      userEmailLower !== 'appreview@thecrave.co.za';
+
+    const resolvedGatewayMode: 'live' | 'test' = verifiedLiveGateway ? 'live' : 'test';
+    const resolvedDomain: 'live' | 'test' = verifyData?.data?.domain === 'live' ? 'live' : 'test';
+
+    const trimmedInstructions = (specialInstructionsValue || '').trim();
+    const orderData: any = {
+      customerId: user?.uid,
+      customerName: `${profile?.firstName || ''} ${profile?.lastName || ''}`.trim() || user?.displayName || 'Customer',
+      customerEmail: profile?.email || user?.email || '',
+      customerPhone: profile?.phone || '',
+      restaurantId: cartSnapshot[0]?.restaurantId || activeRest?.id || '',
+      restaurantName: cartSnapshot[0]?.restaurantName || activeRest?.name || '',
+      isInformalSpot: isInformal,
+      vatAmount: vatOnComm,
+      platformCommissionFee: commFee,
+      appliedCommissionPercentage: commPct,
+      items: cartSnapshot.map(item => ({
+        productId: item.productId,
+        name: item.name,
+        quantity: item.quantity,
+        price: item.price,
+        ...(typeof item.originalPrice === 'number' && item.originalPrice > 0 ? { originalPrice: item.originalPrice } : {}),
+      })),
+      totalAmount: totalAmountValue,
+      deliveryFee: finalDeliveryFee,
+      serviceFee: serviceFeeValue,
+      smallOrderFee: smallOrderFeeValue,
+      tipAmount: finalTipAmount,
+      osmDistance: osmDistanceValue || 0,
+      craveCreditsUsed: 0,
+      paystackSubaccountCode: activeRest?.paystackSubaccountCode || '',
+      paymentMethod: 'online',
+      paymentStatus: 'completed',
+      status: 'paid',
+      isCollection: isPickupValue,
+      orderType: isPickupValue ? 'collection' : 'delivery',
+      driverType: isPlatformFleetOnline ? 'platform_fleet' : 'in_house',
+      ...(isOver3KmBicycleFallbackOnline ? { dispatchedToPlatformDriver: true } : {}),
+      driverPayShare: onlineDriverPayShare,
+      platformDeliveryFeeShare: onlinePlatformDeliveryFeeShare,
+      netDriverDeliveryShare: onlineDriverDeliveryNetShare,
+      restaurantCashCollectShare: onlineRestaurantCashCollectShare,
+      debtRepaidInOrder,
+      ...(refundDebtRepaidInOrder > 0 ? { refundDebtRepaidInOrder } : {}),
+      location: isPickupValue
+        ? {
+            lat: activeRest?.lat || 0,
+            lng: activeRest?.lng || 0,
+            address: `Customer Pick Up: ${activeRest?.address || activeRest?.name || 'Restaurant'}`,
+            postalCode: ''
+          }
+        : (deliveryLocationValue || {
+            lat: activeRest?.lat || 0,
+            lng: activeRest?.lng || 0,
+            address: activeRest?.address || activeRest?.name || 'Restaurant',
+            postalCode: ''
+          }),
+      pickupLocation: {
+        lat: activeRest?.lat || 0,
+        lng: activeRest?.lng || 0,
+        address: activeRest?.address || '',
+        postalCode: ''
+      },
+      createdAt: now,
+      specialInstructions: isPickupValue
+        ? (trimmedInstructions ? `${collectionNote} ${trimmedInstructions}` : collectionNote)
+        : trimmedInstructions,
+      allergiesAndSpecialRequests: trimmedInstructions,
+      paystackReference: reference,
+      deliveryPin: pin,
+      is_batched: isPickupValue ? false : isBatchActiveValue,
+      batchId: !isPickupValue && isBatchActiveValue ? (candidateOrderValue?.batchId || candidateOrderValue?.id || null) : null,
+      isTestOrder: !verifiedLiveGateway,
+      isTestPayment: !verifiedLiveGateway,
+      paymentMode: resolvedGatewayMode,
+      paystackGatewayMode: resolvedGatewayMode,
+      paystackDomain: resolvedDomain,
+      paystackPublicKey: paystackPublicKey?.trim() ? `${paystackPublicKey.trim().slice(0, 12)}...` : '',
+      ...(customerPushToken ? { customerPushToken } : {}),
+    };
+
+    if (!isPickupValue && isBatchDiscountEligibleValue && candidateOrderValue) {
+      await updateOriginalCustomerCredits(candidateOrderValue);
+    }
+
+    const docRef = await addDoc(collection(db, 'orders'), orderData);
+    const completeOrder = { id: docRef.id, ...orderData } as IOrder;
+
+    // Dispatch as soon as the order is persisted, independent of receipt email.
+    await notifyRestaurantOfNewOrder(docRef.id, user).catch((error) =>
+      console.error('[Order Push] Could not complete restaurant notification:', error)
+    );
+
+    await sendOrderReceipt(completeOrder);
+
+    if (user?.uid) {
+      const userRef = doc(db, 'users', user.uid);
+      await updateDoc(userRef, {
+        lastOrderDate: now,
+        isUnpaid: false
+      });
+    }
+
+    const createdOrderId = docRef.id;
+    const rName = cartSnapshot[0]?.restaurantName || activeRest?.name || 'the restaurant';
+    clearCart();
+    setFulfillmentChoice(null);
+    setPickupDeliveryValidationError(null);
+    setPostOrderModal({
+      id: createdOrderId,
+      restaurantName: rName,
+      text: trimmedInstructions
+    });
+  };
+
+  const handlePaymentSuccess = async (
+    reference: string,
+    plannedRefundDebtRepaid: number = 0,
+    plannedCodDebtRepaid: number = 0
+  ) => {
     setLoading(true);
+    setPaymentErrorNotice(null);
     try {
       const verifyResp = await fetch(`/api/paystack/verify/${reference}`);
       if (!verifyResp.ok) {
@@ -1358,85 +3533,38 @@ export default function Order() {
         throw new Error(verifyData.message || "Payment verification failed");
       }
 
-      const now = new Date().toISOString();
-      const pin = Math.floor(1000 + Math.random() * 9000).toString();
-      const orderData = {
-        customerId: user?.uid,
-        customerName: `${profile?.firstName} ${profile?.lastName}`,
-        customerEmail: profile?.email,
-        customerPhone: profile?.phone,
-        restaurantId: cart[0]?.restaurantId || '',
-        restaurantName: cart[0]?.restaurantName || '',
-        items: cart.map(item => ({
-          productId: item.productId,
-          name: item.name,
-          quantity: item.quantity,
-          price: item.price,
-        })),
-        totalAmount: totalPrice,
-        deliveryFee: deliveryFee,
-        serviceFee: serviceFee,
-        smallOrderFee: smallOrderFee,
-        osmDistance: osmDistance || 0,
-        craveCreditsUsed: creditsApplied ? 5 : 0,
-        paystackSubaccountCode: restaurants.find(r => r.id === cart[0]?.restaurantId)?.paystackSubaccountCode || '',
-        paymentMethod: 'online',
-        paymentStatus: 'completed',
-        status: 'paid',
-        location: effectiveDeliveryLocation || profile?.location,
-        pickupLocation: {
-          lat: selectedRestaurant?.lat || 0,
-          lng: selectedRestaurant?.lng || 0,
-          address: selectedRestaurant?.address || '',
-          postalCode: '' // Restaurants don't typically have this specifically saved in the profile capture but we include it for interface consistency
-        },
-        createdAt: now,
-        specialInstructions: specialInstructions.trim(),
-        allergiesAndSpecialRequests: specialInstructions.trim(),
-        paystackReference: reference,
-        deliveryPin: pin,
-        is_batched: isBatchActive,
-        batchId: isBatchActive ? (candidateOrder.batchId || candidateOrder.id) : null,
-      };
-
-      if (isBatchDiscountEligible && candidateOrder) {
-        await updateOriginalCustomerCredits(candidateOrder);
-      }
-
-      const docRef = await addDoc(collection(db, 'orders'), orderData);
-      const completeOrder = { id: docRef.id, ...orderData } as IOrder;
-      
-      await sendOrderReceipt(completeOrder);
-      
-      const userRef = doc(db, 'users', user!.uid);
-      const userUpdatePayload: any = {
-        lastOrderDate: now,
-        isUnpaid: false
-      };
-      if (isBatchActive) {
-        userUpdatePayload.craveCredits = (profile?.craveCredits ?? 0) + 1;
-      }
-      await updateDoc(userRef, userUpdatePayload);
-
-      const createdOrderId = docRef.id;
-      const rName = cart[0]?.restaurantName || 'the restaurant';
-      clearCart();
-      setCreditsApplied(false);
-      setPostOrderModal({
-        id: createdOrderId,
-        restaurantName: rName,
-        text: specialInstructions.trim()
+      const activeRest = selectedRestaurant || restaurants.find(r => r.id === cart[0]?.restaurantId);
+      await persistVerifiedOnlineOrder({
+        reference,
+        verifyData,
+        cartSnapshot: cart,
+        activeRest,
+        totalAmountValue: totalPrice,
+        deliveryFeeValue: deliveryFee,
+        serviceFeeValue: serviceFee,
+        smallOrderFeeValue: smallOrderFee,
+        tipAmountValue: effectiveTipAmount,
+        osmDistanceValue: osmDistance,
+        isPickupValue: isPickupOrder,
+        isGlobalCollectionValue: isGlobalCollectionOrder,
+        specialInstructionsValue: specialInstructions,
+        deliveryLocationValue: effectiveDeliveryLocation || profile?.location,
+        isBatchActiveValue: isBatchActive,
+        isBatchDiscountEligibleValue: isBatchDiscountEligible,
+        candidateOrderValue: candidateOrder,
+        plannedRefundDebtRepaid,
+        plannedCodDebtRepaid
       });
     } catch (err) {
       console.error('Failed to verify payment or save order:', err);
-      alert('We could not verify your payment. Reference: ' + reference);
+      setPaymentErrorNotice('We could not verify your payment. Reference: ' + reference);
     } finally {
       setLoading(false);
     }
   };
 
   const renderBatchCountdownBanner = () => {
-    if (isBatchOptedOut || !candidateOrder || timeRemainingSeconds <= 0) return null;
+    if (hideCustomerBenefits || isPickupOrder || isBatchOptedOut || !candidateOrder || timeRemainingSeconds <= 0) return null;
 
     const progressPercent = Math.min(100, Math.max(0, (timeRemainingSeconds / 300) * 100));
 
@@ -1520,147 +3648,458 @@ export default function Order() {
 
   return (
     <div className="relative min-h-screen">
-      {/* Location Analysis & Prompt Modal */}
+      {/* Closable Full-Screen Google Maps Modal */}
       <AnimatePresence>
-        {showLocationModal && (
+        {(showFullScreenMapModal || showLocationModal) && (
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            className="fixed inset-0 z-50 overflow-y-auto bg-black/80 backdrop-blur-md flex items-center justify-center p-4 py-8"
-            onClick={() => setShowLocationModal(false)}
+            className="fixed inset-0 z-[100] w-screen h-screen bg-stone-950 flex flex-col overflow-hidden"
+          >
+            {/* Top Navigation & Header */}
+            <div className="relative z-20 flex items-center justify-between px-4 sm:px-6 py-3 bg-stone-950/95 backdrop-blur-md border-b border-white/10 shrink-0">
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowFullScreenMapModal(false);
+                    setShowLocationModal(false);
+                  }}
+                  className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white font-bold text-xs cursor-pointer transition-colors"
+                >
+                  <ArrowLeft size={16} />
+                  <span>Close Map</span>
+                </button>
+                <div>
+                  <h2 className="text-sm sm:text-base font-black uppercase tracking-wider text-white flex items-center gap-2">
+                    <MapPin size={16} className="text-amber-400" />
+                    <span>Confirm Delivery Pin On Map</span>
+                  </h2>
+                  <p className="text-[10px] text-white/50 hidden sm:block">
+                    Drag the pin or tap the map to set your exact delivery drop-off point
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowFullScreenMapModal(false);
+                    setShowLocationModal(false);
+                  }}
+                  className="p-2 rounded-full bg-white/10 hover:bg-white/20 text-white/70 hover:text-white cursor-pointer transition-colors"
+                  title="Close Map"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+            </div>
+
+            {/* Map Area */}
+            <div className="relative flex-1 w-full h-full overflow-hidden">
+              {/* Floating Search Bar */}
+              <div className="absolute top-3 left-4 right-4 sm:left-6 sm:w-96 z-[1000] pointer-events-auto">
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    const q = fullScreenMapSearch.trim();
+                    if (!q || q.length < 2) return;
+                    const seq = ++fullScreenSearchSeqRef.current;
+                    setIsSearchingFullScreenMap(true);
+                    try {
+                      const refLat = effectiveDeliveryLocation?.lat ?? detectedGpsLocation?.lat ?? profile?.location?.lat;
+                      const refLng = effectiveDeliveryLocation?.lng ?? detectedGpsLocation?.lng ?? profile?.location?.lng;
+                      const results = await searchSouthAfricanPlaces(q, { userLat: refLat, userLng: refLng });
+                      if (seq === fullScreenSearchSeqRef.current) {
+                        setFullScreenSearchResults(results || []);
+                      }
+                    } catch (err) {
+                      console.warn('Map search error:', err);
+                    } finally {
+                      if (seq === fullScreenSearchSeqRef.current) {
+                        setIsSearchingFullScreenMap(false);
+                      }
+                    }
+                  }}
+                  className="relative"
+                >
+                  <div className="flex items-center bg-stone-900/90 backdrop-blur-md border border-white/20 rounded-2xl px-3 py-2 shadow-2xl">
+                    <Search size={15} className="text-amber-400 shrink-0 mr-2" />
+                    <input
+                      type="text"
+                      value={fullScreenMapSearch}
+                      onChange={(e) => {
+                        setFullScreenMapSearch(e.target.value);
+                      }}
+                      placeholder="Search street, area, ward, or landmark..."
+                      className="flex-1 bg-transparent text-xs text-white placeholder-white/40 focus:outline-none font-medium"
+                    />
+                    {isSearchingFullScreenMap && (
+                      <Loader2 size={14} className="animate-spin text-amber-400 shrink-0 ml-2" />
+                    )}
+                    {fullScreenMapSearch && !isSearchingFullScreenMap && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFullScreenMapSearch('');
+                          setFullScreenSearchResults([]);
+                        }}
+                        className="text-white/40 hover:text-white p-1"
+                      >
+                        <X size={12} />
+                      </button>
+                    )}
+                  </div>
+                </form>
+
+                {fullScreenSearchResults.length > 0 && (
+                  <div className="mt-1.5 bg-stone-900/95 backdrop-blur-xl border border-white/15 rounded-2xl overflow-hidden divide-y divide-white/10 max-h-52 overflow-y-auto shadow-2xl">
+                    {fullScreenSearchResults.map((res, i) => (
+                      <button
+                        key={i}
+                        type="button"
+                        onClick={() => {
+                          const lat = parseFloat(res.lat);
+                          const lng = parseFloat(res.lon);
+                          handleFullScreenPinChange(lat, lng, res.display_name);
+                          setFullScreenSearchResults([]);
+                          setFullScreenMapSearch(res.display_name);
+                        }}
+                        className="w-full text-left p-2.5 hover:bg-emerald-500/20 text-xs text-white transition-colors flex items-start gap-2 cursor-pointer"
+                      >
+                        <MapPin size={14} className="text-amber-400 shrink-0 mt-0.5" />
+                        <div className="min-w-0 flex-1">
+                          <div className="font-bold text-white text-xs truncate">
+                            {res.display_name}
+                          </div>
+                          {res.subTitle && (
+                            <div className="text-[10px] text-amber-300/80 font-medium truncate mt-0.5">
+                              {res.category ? `${res.category} • ` : ''}{res.subTitle}
+                            </div>
+                          )}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Full Bleed Map Container */}
+              <MapContainer
+                center={[fullScreenPin.lat, fullScreenPin.lng]}
+                zoom={16}
+                style={{ height: '100%', width: '100%' }}
+                zoomControl={false}
+              >
+                <TileLayer
+                  url={getMapTileConfig().url}
+                  attribution={getMapTileConfig().attribution}
+                  maxZoom={19}
+                />
+                <Marker
+                  position={[fullScreenPin.lat, fullScreenPin.lng]}
+                  draggable={true}
+                  eventHandlers={{
+                    dragend: (e) => {
+                      const marker = e.target;
+                      const pos = marker.getLatLng();
+                      handleFullScreenPinChange(pos.lat, pos.lng);
+                    }
+                  }}
+                />
+                <RecenterOrderMap lat={fullScreenPin.lat} lng={fullScreenPin.lng} />
+                <SignedStoreMarkers
+                  restaurants={restaurants}
+                  onSelectRestaurant={(rest) => {
+                    setSelectedRestaurant(rest);
+                    setSelectedMenuId(null);
+                  }}
+                />
+                <OrderMapClickHandler onSelectLocation={(lat, lng) => handleFullScreenPinChange(lat, lng)} />
+              </MapContainer>
+
+              {/* Snap to Device GPS Button */}
+              <button
+                type="button"
+                onClick={async () => {
+                  const gps = await redetectGpsLocation(false, { preserveExistingChoice: true });
+                  if (gps?.lat && gps?.lng) {
+                    handleFullScreenPinChange(gps.lat, gps.lng, gps.address);
+                  } else if (detectedGpsLocation?.lat && detectedGpsLocation?.lng) {
+                    handleFullScreenPinChange(detectedGpsLocation.lat, detectedGpsLocation.lng, detectedGpsLocation.address);
+                  }
+                }}
+                className="absolute bottom-32 sm:bottom-28 right-4 sm:right-6 z-[1000] p-3 rounded-2xl bg-stone-900/90 backdrop-blur-md border border-white/20 text-emerald-400 hover:text-emerald-300 hover:bg-stone-800 shadow-2xl cursor-pointer flex items-center gap-2 text-xs font-bold transition-transform active:scale-95"
+                title="Snap Pin to My Live GPS Location"
+              >
+                <Navigation size={18} className={cn(isAnalyzingLocation && "animate-spin")} />
+                <span className="hidden sm:inline">My GPS Location</span>
+              </button>
+
+              {/* Floating Bottom Confirmation Card */}
+              <div className="absolute bottom-4 left-4 right-4 sm:left-1/2 sm:-translate-x-1/2 sm:w-[500px] z-[1000] bg-stone-950/95 backdrop-blur-xl border border-white/20 rounded-3xl p-4 sm:p-5 shadow-2xl pointer-events-auto">
+                <div className="flex items-center justify-between mb-1.5">
+                  <div className="flex items-center gap-1.5">
+                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                    <span className="text-[10px] font-black uppercase tracking-wider text-emerald-400">
+                      Pinned Delivery Spot
+                    </span>
+                  </div>
+                  {isGeocodingFullScreenPin && (
+                    <span className="text-[10px] text-amber-300 font-bold animate-pulse flex items-center gap-1">
+                      <Loader2 size={10} className="animate-spin" /> Resolving address…
+                    </span>
+                  )}
+                </div>
+
+                <p className="text-xs sm:text-sm font-bold text-white break-words line-clamp-2 mb-2">
+                  {fullScreenPin.address || `${fullScreenPin.lat.toFixed(5)}, ${fullScreenPin.lng.toFixed(5)}`}
+                </p>
+
+                <p className="text-[10px] text-white/50 mb-3 flex items-center gap-1">
+                  💡 Move the pin to your exact gate or door to ensure prompt delivery.
+                </p>
+
+                <button
+                  type="button"
+                  onClick={handleConfirmFullScreenPin}
+                  className="w-full py-3.5 bg-emerald-400 hover:bg-emerald-300 text-stone-950 font-black text-xs sm:text-sm uppercase tracking-wider rounded-2xl shadow-xl flex items-center justify-center gap-2 cursor-pointer transition-all active:scale-[0.99]"
+                >
+                  <Check size={18} strokeWidth={3} />
+                  <span>Confirm Delivery Location</span>
+                </button>
+              </div>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Profile Creation Modal Before Payment */}
+      <AnimatePresence>
+        {showProfileRequiredModal && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto py-8"
+            onClick={() => setShowProfileRequiredModal(false)}
           >
             <motion.div
               initial={{ scale: 0.9, y: 20 }}
               animate={{ scale: 1, y: 0 }}
               exit={{ scale: 0.9, y: 20 }}
-              className="bg-[#121212] border border-white/10 rounded-[2.5rem] max-w-2xl w-full p-6 sm:p-8 md:p-10 text-left shadow-2xl relative overflow-hidden"
+              className="bg-stone-900 border border-primary/30 rounded-[2.5rem] max-w-lg w-full p-6 sm:p-8 shadow-2xl relative overflow-hidden text-left"
               onClick={(e) => e.stopPropagation()}
             >
-              <div className="absolute -top-12 -right-12 w-48 h-48 bg-primary/20 rounded-full blur-3xl pointer-events-none" />
-              <div className="absolute -bottom-12 -left-12 w-48 h-48 bg-emerald-500/10 rounded-full blur-3xl pointer-events-none" />
-
               <div className="flex items-center justify-between mb-6">
-                <div className="flex items-center gap-3.5">
-                  <div className="w-12 h-12 rounded-2xl bg-primary/10 border border-primary/20 flex items-center justify-center text-primary">
-                    <Compass size={26} className="animate-spin-slow" />
+                <div className="flex items-center gap-3">
+                  <div className="w-12 h-12 rounded-2xl bg-primary/20 border border-primary/30 text-primary flex items-center justify-center shrink-0">
+                    <UserPlus size={24} />
                   </div>
                   <div>
-                    <h2 className="text-2xl md:text-3xl font-black text-white italic uppercase tracking-tight">Delivery Location Check</h2>
-                    <p className="text-xs text-white/50 font-bold uppercase tracking-widest">Select your active location for today's order</p>
+                    <h3 className="text-xl font-black text-white italic uppercase tracking-tight">Create Profile Before Payment</h3>
+                    <p className="text-[10px] text-primary font-bold uppercase tracking-widest">Customer Details Required for Order &amp; Receipt</p>
                   </div>
                 </div>
                 <button
-                  onClick={() => setShowLocationModal(false)}
-                  className="p-2.5 hover:bg-white/10 rounded-full text-white/40 hover:text-white transition-colors cursor-pointer"
+                  onClick={() => setShowProfileRequiredModal(false)}
+                  className="p-2 hover:bg-white/10 rounded-full text-white/40 hover:text-white transition-colors cursor-pointer"
                 >
                   <X size={20} />
                 </button>
               </div>
 
-              {locationDistanceKm !== null && locationDistanceKm > 0.3 && (
-                <div className="mb-6 p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs font-bold leading-relaxed flex items-center gap-3">
-                  <AlertCircle size={20} className="text-amber-400 shrink-0" />
-                  <div>
-                    We noticed your current GPS position is <span className="text-amber-300 font-black">{locationDistanceKm.toFixed(1)} km</span> away from your saved profile location. Please choose where you'd like your food delivered today.
+              {!user ? (
+                <div className="space-y-4 mb-6">
+                  <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs font-semibold leading-relaxed">
+                    🔑 You are currently browsing as a guest. Please sign in or create an account to save your customer profile and proceed to secure payment.
                   </div>
+                  <button
+                    onClick={() => navigate(`/login?redirect=${encodeURIComponent('/order')}`)}
+                    className="w-full py-4 bg-primary hover:bg-primary-dark text-white font-bold text-sm uppercase tracking-wider rounded-xl transition-all shadow-lg flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <LogIn size={18} />
+                    <span>Sign In or Register Account</span>
+                  </button>
                 </div>
+              ) : (
+                <form onSubmit={handleSaveProfileAndProceed} className="space-y-4">
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[10px] font-black uppercase text-stone-400 tracking-wider mb-1">First Name *</label>
+                      <input
+                        type="text"
+                        required
+                        value={profileForm.firstName}
+                        onChange={(e) => setProfileForm(p => ({ ...p, firstName: e.target.value }))}
+                        placeholder="e.g. John"
+                        className="w-full bg-black/50 border border-white/15 rounded-xl px-3.5 py-3 text-sm text-white focus:outline-none focus:border-primary"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-black uppercase text-stone-400 tracking-wider mb-1">Last Name *</label>
+                      <input
+                        type="text"
+                        required
+                        value={profileForm.lastName}
+                        onChange={(e) => setProfileForm(p => ({ ...p, lastName: e.target.value }))}
+                        placeholder="e.g. Dlamini"
+                        className="w-full bg-black/50 border border-white/15 rounded-xl px-3.5 py-3 text-sm text-white focus:outline-none focus:border-primary"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[10px] font-black uppercase text-stone-400 tracking-wider mb-1">Phone Number (WhatsApp / Mobile) *</label>
+                    <input
+                      type="tel"
+                      required
+                      value={profileForm.phone}
+                      onChange={(e) => setProfileForm(p => ({ ...p, phone: e.target.value }))}
+                      placeholder="e.g. 071 234 5678"
+                      className="w-full bg-black/50 border border-white/15 rounded-xl px-3.5 py-3 text-sm text-white focus:outline-none focus:border-primary"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="block text-[10px] font-black uppercase text-stone-400 tracking-wider">Delivery Address *</label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowProfileRequiredModal(false);
+                          openFullScreenMap();
+                        }}
+                        className="text-[10px] text-primary font-bold hover:underline flex items-center gap-1 cursor-pointer"
+                      >
+                        <Compass size={12} /> Detect / Pin on Map
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      required
+                      value={profileForm.address}
+                      onChange={(e) => setProfileForm(p => ({ ...p, address: e.target.value }))}
+                      placeholder="Street address, area, or suburb..."
+                      className="w-full bg-black/50 border border-white/15 rounded-xl px-3.5 py-3 text-sm text-white focus:outline-none focus:border-primary"
+                    />
+                  </div>
+
+                  <div className="pt-2">
+                    <button
+                      type="submit"
+                      disabled={isSavingProfileBeforePayment}
+                      className="w-full py-4 bg-primary hover:bg-primary-dark text-white font-black text-sm uppercase tracking-wider rounded-xl transition-all shadow-xl flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                    >
+                      {isSavingProfileBeforePayment ? <Loader2 className="animate-spin" /> : <CheckCircle2 size={18} />}
+                      <span>{isSavingProfileBeforePayment ? 'Saving Profile...' : 'Save Profile & Proceed to Payment'}</span>
+                    </button>
+                  </div>
+                </form>
               )}
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-6 my-6">
-                {/* Option A: Current Location (Temporary) */}
-                <div className={cn(
-                  "p-6 rounded-3xl border transition-all flex flex-col justify-between gap-6 cursor-pointer relative overflow-hidden",
-                  effectiveDeliveryLocation?.isTemporary 
-                    ? "bg-emerald-500/10 border-emerald-500/50 shadow-xl shadow-emerald-500/10" 
-                    : "bg-white/5 border-white/10 hover:border-emerald-500/40 hover:bg-white/[0.08]"
-                )}
-                onClick={handleSelectTemporaryLocation}
-                >
-                  <div>
-                    <div className="flex items-center justify-between gap-2 mb-3">
-                      <span className="px-3 py-1 bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-black text-[9px] uppercase rounded-full tracking-wider flex items-center gap-1">
-                        <Navigation size={10} /> Temporary Location
-                      </span>
-                      {effectiveDeliveryLocation?.isTemporary && (
-                        <CheckCircle2 size={18} className="text-emerald-400 shrink-0" />
-                      )}
-                    </div>
-                    <h3 className="text-lg font-black text-white italic uppercase tracking-tight mb-2">Current GPS Location</h3>
-                    <p className="text-xs text-white/70 font-semibold line-clamp-3 mb-3">
-                      {detectedGpsLocation?.address || 'Current pinpointed GPS coordinates'}
-                    </p>
-                    <p className="text-[11px] text-white/40 leading-relaxed font-medium">
-                      ⚡ Used strictly for today's order. <strong className="text-white/60">Will NOT save to your permanent profile</strong>. Only restaurants near this perimeter will be shown.
-                    </p>
-                  </div>
-
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleSelectTemporaryLocation();
-                    }}
-                    className="w-full py-3 bg-emerald-500 hover:bg-emerald-400 text-black font-black text-xs uppercase tracking-widest rounded-xl transition-all shadow-lg shadow-emerald-500/20 cursor-pointer text-center"
-                  >
-                    Use Current Location
-                  </button>
-                </div>
-
-                {/* Option B: Saved Profile Location */}
-                <div className={cn(
-                  "p-6 rounded-3xl border transition-all flex flex-col justify-between gap-6 cursor-pointer relative overflow-hidden",
-                  (effectiveDeliveryLocation && !effectiveDeliveryLocation.isTemporary)
-                    ? "bg-primary/10 border-primary/50 shadow-xl shadow-primary/10"
-                    : "bg-white/5 border-white/10 hover:border-primary/40 hover:bg-white/[0.08]"
-                )}
-                onClick={handleSelectProfileLocation}
-                >
-                  <div>
-                    <div className="flex items-center justify-between gap-2 mb-3">
-                      <span className="px-3 py-1 bg-white/10 text-white/80 border border-white/10 font-black text-[9px] uppercase rounded-full tracking-wider flex items-center gap-1">
-                        <MapPin size={10} /> Saved Profile Location
-                      </span>
-                      {(effectiveDeliveryLocation && !effectiveDeliveryLocation.isTemporary) && (
-                        <CheckCircle2 size={18} className="text-primary shrink-0" />
-                      )}
-                    </div>
-                    <h3 className="text-lg font-black text-white italic uppercase tracking-tight mb-2">Saved Delivery Address</h3>
-                    <p className="text-xs text-white/70 font-semibold line-clamp-3 mb-3">
-                      {profile?.location?.address || 'Your saved profile delivery address'}
-                    </p>
-                    <p className="text-[11px] text-white/40 leading-relaxed font-medium">
-                      🏠 Delivers to your registered address in profile. Only restaurants near your profile location will be shown.
-                    </p>
-                  </div>
-
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleSelectProfileLocation();
-                    }}
-                    disabled={!profile?.location?.address}
-                    className="w-full py-3 bg-primary hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed text-white font-black text-xs uppercase tracking-widest rounded-xl transition-all shadow-lg shadow-primary/20 cursor-pointer text-center"
-                  >
-                    Use Saved Profile Address
-                  </button>
-                </div>
+      {/* Auth Required Modal for Promotional Links & QR Visitors */}
+      <AnimatePresence>
+        {authRequiredModal?.show && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4"
+            onClick={() => setAuthRequiredModal(null)}
+          >
+            <motion.div
+              initial={{ scale: 0.9, y: 20 }}
+              animate={{ scale: 1, y: 0 }}
+              exit={{ scale: 0.9, y: 20 }}
+              className="bg-stone-900 border border-white/10 rounded-3xl max-w-md w-full p-6 text-center shadow-2xl relative overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="w-16 h-16 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-amber-400 flex items-center justify-center mx-auto mb-4">
+                <LogIn size={32} />
               </div>
-
-              <div className="pt-4 border-t border-white/10 flex items-center justify-between">
+              <h3 className="text-xl font-black text-white italic uppercase tracking-tight mb-2">
+                Sign In Required
+              </h3>
+              <p className="text-xs text-stone-300 leading-relaxed mb-6 font-medium">
+                Please sign in or create a Crave account to check if your location is within <span className="text-amber-400 font-bold">{authRequiredModal.restaurantName}</span>'s delivery range and start adding food to your cart.
+              </p>
+              <div className="flex flex-col gap-2.5">
                 <button
-                  onClick={redetectGpsLocation}
-                  disabled={isAnalyzingLocation}
-                  className="text-xs text-white/50 hover:text-white font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
+                  onClick={() => {
+                    const rId = authRequiredModal.restaurantId || selectedRestaurant?.id;
+                    const redirectParam = rId ? `/order?restaurantId=${rId}` : '/order';
+                    navigate(`/login?redirect=${encodeURIComponent(redirectParam)}`);
+                    setAuthRequiredModal(null);
+                  }}
+                  className="w-full bg-primary hover:bg-primary/90 text-white font-bold py-3 px-4 rounded-xl text-xs flex items-center justify-center gap-2 shadow-lg cursor-pointer transition-all"
                 >
-                  <RefreshCw size={12} className={cn(isAnalyzingLocation && "animate-spin")} />
-                  <span>{isAnalyzingLocation ? 'Scanning GPS...' : 'Re-scan current location'}</span>
+                  <LogIn size={16} />
+                  Sign In or Create Account
                 </button>
-
                 <button
-                  onClick={() => setShowLocationModal(false)}
-                  className="text-xs text-white/40 hover:text-white font-bold uppercase tracking-wider transition-colors cursor-pointer"
+                  onClick={() => setAuthRequiredModal(null)}
+                  className="w-full bg-white/5 hover:bg-white/10 text-stone-400 font-bold py-2.5 px-4 rounded-xl text-xs cursor-pointer transition-all"
                 >
-                  Close
+                  Continue Browsing Menu
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Out of Delivery Range Modal */}
+      <AnimatePresence>
+        {outOfRangeModal?.show && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4"
+            onClick={() => setOutOfRangeModal(null)}
+          >
+            <motion.div
+              initial={{ scale: 0.9, y: 20 }}
+              animate={{ scale: 1, y: 0 }}
+              exit={{ scale: 0.9, y: 20 }}
+              className="bg-stone-900 border border-white/10 rounded-3xl max-w-md w-full p-6 text-center shadow-2xl relative overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="w-16 h-16 rounded-2xl bg-red-500/10 border border-red-500/20 text-red-400 flex items-center justify-center mx-auto mb-4">
+                <AlertCircle size={32} />
+              </div>
+              <h3 className="text-xl font-black text-white italic uppercase tracking-tight mb-2">
+                Outside Delivery Area
+              </h3>
+              <p className="text-xs text-stone-300 leading-relaxed mb-6 font-medium">
+                Your current delivery location is <span className="text-red-400 font-bold">{outOfRangeModal.distanceKm?.toFixed(1)} km</span> away from <span className="text-white font-bold">{outOfRangeModal.restaurantName}</span>, which exceeds their maximum delivery perimeter of <span className="text-amber-400 font-bold">{outOfRangeModal.maxRadiusKm || 6} km</span>.
+              </p>
+              <div className="flex flex-col gap-2.5">
+                <button
+                  onClick={() => {
+                    setOutOfRangeModal(null);
+                    openFullScreenMap();
+                  }}
+                  className="w-full bg-red-500 hover:bg-red-600 text-white font-bold py-3 px-4 rounded-xl text-xs flex items-center justify-center gap-2 shadow-lg cursor-pointer transition-all"
+                >
+                  <MapPin size={16} />
+                  Change Delivery Location
+                </button>
+                <button
+                  onClick={() => {
+                    setOutOfRangeModal(null);
+                    setView('restaurants');
+                  }}
+                  className="w-full bg-white/5 hover:bg-white/10 text-stone-300 font-bold py-2.5 px-4 rounded-xl text-xs cursor-pointer transition-all border border-white/10"
+                >
+                  Browse Nearby Outlets
                 </button>
               </div>
             </motion.div>
@@ -1670,7 +4109,7 @@ export default function Order() {
 
       {/* Crave Credits Tutorial Overlay Modal */}
       <AnimatePresence>
-        {showTutorialModal && (
+        {showTutorialModal && !hideCustomerBenefits && (
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
@@ -1691,12 +4130,12 @@ export default function Order() {
 
               <div className="flex items-center justify-between mb-8">
                 <div className="flex items-center gap-4">
-                  <div className="w-14 h-14 rounded-2xl bg-primary/10 flex items-center justify-center text-primary">
+                  <div className="w-14 h-14 rounded-2xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400">
                     <Sparkles size={28} className="animate-pulse" />
                   </div>
                   <div>
-                    <h2 className="text-2xl md:text-3xl font-black text-white italic uppercase tracking-tight">Crave Credits Guide</h2>
-                    <p className="text-xs md:text-sm text-white/50 font-bold uppercase tracking-widest">Free Logistic Fees &amp; Logistics Perks</p>
+                    <h2 className="text-2xl md:text-3xl font-black text-white italic uppercase tracking-tight">Customer Benefits Guide</h2>
+                    <p className="text-xs md:text-sm text-amber-400 font-bold uppercase tracking-widest">Automatic Delivery Fee Discounts &amp; Perks</p>
                   </div>
                 </div>
                 <button
@@ -1707,66 +4146,60 @@ export default function Order() {
                 </button>
               </div>
 
-              <div className="space-y-8">
-                <p className="text-sm md:text-base text-white/80 leading-relaxed font-semibold">
-                  Crave Credits allow you to unlock <span className="text-primary font-black text-emerald-400">FREE Delivery</span> on orders.
-                </p>
+              <div className="space-y-6">
+                <div className="p-4 rounded-2xl bg-gradient-to-r from-amber-500/10 to-orange-500/10 border border-amber-500/20 text-white font-semibold text-sm sm:text-base leading-relaxed">
+                  Spend <strong className="text-amber-400 font-extrabold underline">R160+</strong> on selected outlets and get <strong className="text-emerald-400 font-extrabold">FREE Delivery (or R15.00 OFF)</strong> applied automatically at checkout!
+                </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                  {/* Bronze Tier Card */}
-                  <div className="p-6 md:p-8 rounded-[2.5rem] bg-amber-900/20 border border-amber-700/40 flex flex-col justify-between gap-6 min-h-[280px] shadow-2xl shadow-black/40">
-                    <div>
-                      <div className="flex items-center gap-3 mb-4">
-                        <span className="px-3.5 py-1.5 bg-amber-800 text-amber-100 text-xs font-black uppercase rounded-full tracking-widest shadow-md border border-amber-600/50">
-                          Bronze Tier
-                        </span>
-                      </div>
-                      <p className="text-base md:text-lg text-amber-100 font-extrabold leading-relaxed mb-4 italic">
-                        "order from R200+ worth of food and use your credits to get a free delivery with R15 discount on the delivery"
-                      </p>
-                    </div>
-                    <div className="text-xs md:text-sm text-white/80 leading-relaxed font-bold pt-4 border-t border-white/10">
-                      Unlockable when food subtotal is <span className="text-emerald-400 font-black">R200 or more</span>.
-                    </div>
-                  </div>
-
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   {/* Silver Tier Card */}
-                  <div className="p-6 md:p-8 rounded-[2.5rem] bg-slate-500/15 border border-slate-500/35 flex flex-col justify-between gap-6 min-h-[280px] shadow-2xl shadow-black/40">
+                  <div className="p-5 rounded-3xl bg-slate-500/15 border border-slate-500/35 flex flex-col justify-between gap-3 shadow-xl">
                     <div>
-                      <div className="flex items-center gap-3 mb-4">
-                        <span className="px-3.5 py-1.5 bg-slate-100 text-slate-900 text-xs font-black uppercase rounded-full tracking-widest shadow-md">
-                          Silver Tier
-                        </span>
-                      </div>
-                      <p className="text-base md:text-lg text-slate-100 font-extrabold leading-relaxed mb-4 italic">
-                        "order from R150+ worth of food and use your credits to get a free delivery with R15 discount on the delivery"
+                      <span className="px-3 py-1 bg-slate-100 text-slate-900 text-[10px] font-black uppercase rounded-full tracking-widest shadow-md inline-block mb-2">
+                        Silver Outlets (16% Silver)
+                      </span>
+                      <p className="text-sm md:text-base text-slate-100 font-bold leading-snug italic">
+                        "Spend R160+ and get R15.00 OFF your delivery fee!"
                       </p>
                     </div>
-                    <div className="text-xs md:text-sm text-white/80 leading-relaxed font-bold pt-4 border-t border-white/10">
-                      Unlockable when food subtotal is <span className="text-emerald-400 font-black">R150 or more</span>.
+                    <div className="text-xs text-white/70 font-semibold pt-3 border-t border-white/10">
+                      Unlocked automatically on food subtotal <span className="text-emerald-400 font-black">R160 or more</span>.
                     </div>
                   </div>
 
                   {/* Gold Tier Card */}
-                  <div className="p-6 md:p-8 rounded-[2.5rem] bg-amber-500/15 border border-amber-500/35 flex flex-col justify-between gap-6 min-h-[280px] shadow-2xl shadow-black/40">
+                  <div className="p-5 rounded-3xl bg-amber-500/15 border border-amber-500/35 flex flex-col justify-between gap-3 shadow-xl">
                     <div>
-                      <div className="flex items-center gap-3 mb-4">
-                        <span className="px-3.5 py-1.5 bg-amber-400 text-amber-950 text-xs font-black uppercase rounded-full tracking-widest shadow-md shadow-amber-500/20">
-                          Gold Tier
-                        </span>
-                      </div>
-                      <p className="text-base md:text-lg text-amber-100 font-extrabold leading-relaxed mb-4 italic">
-                        "order from R110+ worth of food and use your credits to get a free delivery with R15 discount on the delivery"
+                      <span className="px-3 py-1 bg-amber-400 text-amber-950 text-[10px] font-black uppercase rounded-full tracking-widest shadow-md inline-block mb-2">
+                        Gold Outlets (18% Gold)
+                      </span>
+                      <p className="text-sm md:text-base text-amber-100 font-bold leading-snug italic">
+                        "Spend R120+ and get R15.00 OFF your delivery fee!"
                       </p>
                     </div>
-                    <div className="text-xs md:text-sm text-white/80 leading-relaxed font-bold pt-4 border-t border-white/10">
-                      Unlockable when food subtotal is <span className="text-emerald-400 font-black">R110 or more</span>.
+                    <div className="text-xs text-white/70 font-semibold pt-3 border-t border-white/10">
+                      Unlocked automatically on food subtotal <span className="text-emerald-400 font-black">R120 or more</span>.
+                    </div>
+                  </div>
+
+                  {/* Basic Tier Card */}
+                  <div className="p-5 rounded-3xl bg-amber-900/20 border border-amber-700/40 flex flex-col justify-between gap-3 shadow-xl">
+                    <div>
+                      <span className="px-3 py-1 bg-amber-800 text-amber-100 text-[10px] font-black uppercase rounded-full tracking-widest shadow-md border border-amber-600/50 inline-block mb-2">
+                        Basic Outlets (13% Basic)
+                      </span>
+                      <p className="text-sm md:text-base text-amber-100 font-bold leading-snug italic">
+                        "Spend R220+ and get R15.00 OFF your delivery fee!"
+                      </p>
+                    </div>
+                    <div className="text-xs text-white/70 font-semibold pt-3 border-t border-white/10">
+                      Unlocked automatically on food subtotal <span className="text-emerald-400 font-black">R220 or more</span>.
                     </div>
                   </div>
                 </div>
               </div>
 
-              <div className="mt-10 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-6 pt-6 border-t border-white/10">
+              <div className="mt-8 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-6 pt-6 border-t border-white/10">
                 <label className="flex items-center gap-3 cursor-pointer group select-none">
                   <div className="relative flex items-center justify-center">
                     <input
@@ -1790,7 +4223,7 @@ export default function Order() {
 
                 <button
                   onClick={handleCloseTutorial}
-                  className="w-full sm:w-auto px-8 py-4 bg-primary hover:opacity-90 text-white rounded-xl font-black text-xs uppercase tracking-widest transition-all cursor-pointer shadow-lg shadow-primary/20 text-center"
+                  className="w-full sm:w-auto px-8 py-3.5 bg-primary hover:opacity-90 text-white rounded-xl font-black text-xs uppercase tracking-widest transition-all cursor-pointer shadow-lg shadow-primary/20 text-center"
                 >
                   Got It, Let's Order!
                 </button>
@@ -1801,12 +4234,12 @@ export default function Order() {
       </AnimatePresence>
 
       {/* Background Layer */}
-      <div className="fixed inset-0 z-0 bg-[#0a0a0a]">
+      <div className="fixed inset-0 z-0 bg-[#0a0a0a] pointer-events-none">
         <div 
-          className="absolute inset-0 bg-cover bg-center bg-no-repeat opacity-30 mix-blend-overlay"
+          className="absolute inset-0 bg-cover bg-center bg-no-repeat opacity-25"
           style={{ backgroundImage: `url('https://images.unsplash.com/photo-1555396273-367ea4eb4db5?auto=format&fit=crop&q=80&w=2074')` }}
         />
-        <div className="absolute inset-0 bg-gradient-to-t from-black via-black/80 to-transparent" />
+        <div className="absolute inset-0 bg-gradient-to-b from-black/75 via-stone-950/85 to-black/95" />
       </div>
 
       <div className="relative z-10 max-w-6xl mx-auto px-4 pt-6 md:pt-10 pb-8 flex flex-col">
@@ -1820,8 +4253,17 @@ export default function Order() {
                     initial={{ opacity: 0, x: -10 }}
                     animate={{ opacity: 1, x: 0 }}
                     exit={{ opacity: 0, x: -10 }}
-                    onClick={() => setView(view === 'cart' ? 'menu' : 'restaurants')}
-                    className="p-2 bg-white/5 hover:bg-white/10 rounded-full text-white/60 hover:text-white transition-all"
+                    onClick={() => {
+                      if (view === 'cart') {
+                        setView('menu');
+                      } else if (view === 'menu' && restaurantMenus.length > 0 && selectedMenuId) {
+                        setSelectedMenuId(null);
+                      } else {
+                        setSelectedMenuId(null);
+                        setView('restaurants');
+                      }
+                    }}
+                    className="p-2 bg-white/5 hover:bg-white/10 rounded-full text-white/60 hover:text-white transition-all cursor-pointer"
                   >
                     <ArrowLeft size={20} />
                   </motion.button>
@@ -1834,17 +4276,32 @@ export default function Order() {
             {view === 'menu' && selectedRestaurant ? (
               <div className="text-white/60 font-bold uppercase tracking-wider text-[11px] ml-1 flex items-center gap-3 flex-wrap mt-2">
                 <span className="text-primary font-black">{selectedRestaurant.category || 'CATERING'}</span>
+                {activeSelectedMenu && (
+                  <>
+                    <span className="text-white/20">•</span>
+                    <span className="px-2.5 py-0.5 rounded-full bg-indigo-500/20 border border-indigo-400/30 text-indigo-200 font-black flex items-center gap-1">
+                      <span>{activeSelectedMenu.emoji || '🍽️'}</span>
+                      <span>{activeSelectedMenu.name} Menu</span>
+                    </span>
+                  </>
+                )}
                 <span className="text-white/20">•</span>
                 <span className="flex items-center gap-1 text-amber-400 font-extrabold">
                   <Star size={12} className="fill-amber-400 text-amber-400 shrink-0" />
-                  {selectedRestaurant.rating ? selectedRestaurant.rating.toFixed(1) : '4.5'}
+                  {formatRestaurantRating(selectedRestaurant)}
+                  {selectedRestaurant.ratingCount && selectedRestaurant.ratingCount > 0 ? (
+                    <span className="text-amber-400/70 font-semibold text-[10px]">({selectedRestaurant.ratingCount})</span>
+                  ) : null}
                 </span>
                 <span className="text-white/20">•</span>
                 <span className="flex items-center gap-1 text-white/80 font-extrabold">
                   <MapPin size={12} className="text-primary shrink-0" />
-                  {(profile?.location?.lat && profile?.location?.lng && selectedRestaurant.lat && selectedRestaurant.lng)
-                    ? `${getDistance(profile.location.lat, profile.location.lng, selectedRestaurant.lat, selectedRestaurant.lng).toFixed(1)} km away`
-                    : 'Distance N/A'}
+                  {(() => {
+                    const activeLoc = effectiveDeliveryLocation || profile?.location;
+                    return (activeLoc?.lat && activeLoc?.lng && selectedRestaurant.lat && selectedRestaurant.lng)
+                      ? `${getDistance(activeLoc.lat, activeLoc.lng, selectedRestaurant.lat, selectedRestaurant.lng).toFixed(1)} km away`
+                      : 'Distance N/A';
+                  })()}
                 </span>
               </div>
             ) : (
@@ -1854,12 +4311,305 @@ export default function Order() {
             )}
           </div>
 
-          <CraveCreditsWallet 
-            user={user}
-            profile={profile}
-            onOpenTutorial={() => setShowTutorialModal(true)}
-          />
+          {!hideCustomerBenefits && (
+            <div className="flex flex-col items-end gap-2">
+              <CustomerBenefitsGuideBadge 
+                onOpenTutorial={() => setShowTutorialModal(true)}
+              />
+            </div>
+          )}
         </div>
+
+        {view === 'restaurants' && (
+          <section className="mb-7 rounded-2xl border border-emerald-400/25 bg-stone-950/80 p-4 md:p-5 text-white shadow-xl" aria-label="Delivery location">
+            <div className="flex flex-col gap-4">
+              {/* Header and 3 Choice Buttons */}
+              <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 border-b border-white/10 pb-3">
+                <div className="flex items-center gap-2">
+                  <MapPin size={18} className="text-emerald-400 shrink-0" />
+                  <h2 className="text-sm font-black uppercase tracking-wider text-white">Confirm your delivery location</h2>
+                  {isAnalyzingLocation && activeLocationMode === 'current' && (
+                    <span className="text-[10px] font-bold uppercase text-amber-300 animate-pulse flex items-center gap-1">
+                      <Loader2 size={11} className="animate-spin" /> Locating…
+                    </span>
+                  )}
+                </div>
+
+                {/* The 3 Mutually Segregated Buttons */}
+                <div className="flex flex-wrap items-center gap-2">
+                  {/* Button 1: Use Current Location */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveLocationMode('current');
+                      if (detectedGpsLocation && detectedGpsLocation.origin !== 'map') {
+                        handleSelectTemporaryLocation();
+                      } else {
+                        redetectGpsLocation(false);
+                      }
+                    }}
+                    className={cn(
+                      "rounded-xl px-3 py-2 text-[11px] font-black uppercase tracking-wide flex items-center gap-1.5 transition-all cursor-pointer shadow-sm",
+                      activeLocationMode === 'current'
+                        ? "bg-emerald-400 text-stone-950 shadow-emerald-400/25 ring-2 ring-emerald-400/50"
+                        : "border border-white/10 bg-white/5 text-white/70 hover:bg-white/10 hover:text-white"
+                    )}
+                  >
+                    <Navigation size={12} className={cn("shrink-0", isAnalyzingLocation && activeLocationMode === 'current' && "animate-spin")} />
+                    <span>Use current location</span>
+                  </button>
+
+                  {/* Button 2: Use Profile Location */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveLocationMode('profile');
+                      if (profile?.location?.lat && profile?.location?.lng && profile?.location?.address) {
+                        handleSelectProfileLocation();
+                      }
+                    }}
+                    className={cn(
+                      "rounded-xl px-3 py-2 text-[11px] font-black uppercase tracking-wide flex items-center gap-1.5 transition-all cursor-pointer shadow-sm",
+                      activeLocationMode === 'profile'
+                        ? "bg-primary text-white shadow-primary/25 ring-2 ring-primary/50"
+                        : "border border-white/10 bg-white/5 text-white/70 hover:bg-white/10 hover:text-white"
+                    )}
+                  >
+                    <UserCheck size={12} className="shrink-0 text-primary" />
+                    <span>Use profile location</span>
+                  </button>
+
+                  {/* Button 3: Confirm on Map */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveLocationMode('map');
+                      openFullScreenMap();
+                    }}
+                    className={cn(
+                      "rounded-xl px-3 py-2 text-[11px] font-black uppercase tracking-wide flex items-center gap-1.5 transition-all cursor-pointer shadow-sm",
+                      activeLocationMode === 'map'
+                        ? "bg-amber-400 text-stone-950 shadow-amber-400/25 ring-2 ring-amber-400/50"
+                        : "border border-amber-300/30 bg-amber-300/10 text-amber-200 hover:bg-amber-300/20"
+                    )}
+                  >
+                    <MapPin size={12} className={cn("shrink-0", activeLocationMode === 'map' ? "text-stone-950" : "text-amber-300")} />
+                    <span>Confirm on map</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Dynamic Content: Strictly based on activeLocationMode! */}
+              <div className="min-w-0">
+                {/* 1. When 'Use current location' is selected: GPS status + inline address search */}
+                {activeLocationMode === 'current' && (
+                  <div className="animate-fadeIn space-y-3">
+                    <div>
+                      <p className="mb-1 text-[9px] font-black uppercase tracking-widest text-emerald-300/70">
+                        Live Device GPS Location
+                      </p>
+                      {isAnalyzingLocation && !detectedGpsLocation ? (
+                        <div className="flex items-center gap-2.5 py-2 text-xs text-white/70">
+                          <Loader2 size={15} className="animate-spin text-emerald-400" />
+                          <span>Acquiring precise GPS location from your device...</span>
+                        </div>
+                      ) : detectedGpsLocation ? (
+                        <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+                          <div className="min-w-0 flex-1">
+                            <p className="break-words text-sm font-bold text-white">
+                              {detectedGpsLocation.address?.trim() || 'Current device GPS position'}
+                            </p>
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => redetectGpsLocation(false)}
+                              disabled={isAnalyzingLocation}
+                              className="rounded-xl border border-white/15 bg-white/5 px-3 py-2 text-xs font-bold text-white/70 hover:bg-white/10 hover:text-white cursor-pointer flex items-center gap-1.5"
+                              title="Refresh GPS location"
+                            >
+                              <RefreshCw size={13} className={cn(isAnalyzingLocation && "animate-spin")} />
+                              <span>Re-scan</span>
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                          <p className="text-xs text-white/65 leading-relaxed">
+                            {gpsDetectionError || 'Your current GPS location has not been detected yet. Ensure device location is turned on and tap Detect GPS, search your address below, or switch to Confirm on map.'}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => redetectGpsLocation(false)}
+                            disabled={isAnalyzingLocation}
+                            className="rounded-xl border border-emerald-400/35 bg-emerald-400/10 px-3.5 py-2 text-xs font-bold text-emerald-100 hover:bg-emerald-400/20 cursor-pointer flex items-center gap-1.5 shrink-0"
+                          >
+                            <Navigation size={13} className={cn(isAnalyzingLocation && "animate-spin")} />
+                            <span>Detect GPS</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Inline Manual Address Search */}
+                    <div className="pt-1">
+                      <form onSubmit={handleSearchManualAddress} className="flex gap-2">
+                        <div className="relative flex-1">
+                          <Search size={13} className="absolute left-3 top-1/2 -translate-y-1/2 text-emerald-400/80 pointer-events-none" />
+                          <input
+                            type="text"
+                            value={manualAddressSearch}
+                            onChange={(e) => setManualAddressSearch(e.target.value)}
+                            placeholder="Or search street, area, ward, or landmark (e.g. Thorntree, Block TT, Soshanguve)..."
+                            className="w-full bg-black/50 border border-white/15 rounded-xl pl-8 pr-8 py-2 text-xs text-white placeholder-white/40 focus:outline-none focus:border-emerald-400 font-medium"
+                          />
+                          {manualAddressSearch && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setManualAddressSearch('');
+                                setAddressSearchResults([]);
+                              }}
+                              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-white/40 hover:text-white cursor-pointer"
+                            >
+                              <X size={12} />
+                            </button>
+                          )}
+                        </div>
+                        <button
+                          type="submit"
+                          disabled={isSearchingAddress || manualAddressSearch.trim().length < 2}
+                          className="px-3.5 py-2 bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/30 disabled:opacity-40 text-emerald-300 rounded-xl text-xs font-bold shrink-0 transition-colors cursor-pointer flex items-center gap-1.5"
+                        >
+                          {isSearchingAddress ? <Loader2 size={13} className="animate-spin text-emerald-400" /> : <Search size={13} />}
+                          <span>Search</span>
+                        </button>
+                      </form>
+
+                      {addressSearchResults.length > 0 && (
+                        <div className="mt-2 bg-stone-900/95 border border-emerald-500/30 rounded-xl overflow-hidden divide-y divide-white/10 max-h-52 overflow-y-auto shadow-2xl">
+                          {addressSearchResults.map((res, i) => (
+                            <button
+                              key={i}
+                              type="button"
+                              onClick={() => handleSelectSearchResult(res)}
+                              className="w-full text-left p-2.5 hover:bg-emerald-500/20 text-xs text-white transition-colors flex items-start gap-2 cursor-pointer"
+                            >
+                              <MapPin size={14} className="text-emerald-400 shrink-0 mt-0.5" />
+                              <div className="min-w-0 flex-1">
+                                <div className="font-bold text-white text-xs truncate">
+                                  {res.display_name}
+                                </div>
+                                {res.subTitle && (
+                                  <div className="text-[10px] text-emerald-300/80 font-medium truncate mt-0.5">
+                                    {res.category ? `${res.category} • ` : ''}{res.subTitle}
+                                  </div>
+                                )}
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* 2. When 'Use profile location' is selected: ONLY saved profile address is shown */}
+                {activeLocationMode === 'profile' && (
+                  <div className="animate-fadeIn">
+                    <p className="mb-1 text-[9px] font-black uppercase tracking-widest text-primary/80">
+                      Saved Profile Location
+                    </p>
+                    {profile?.location?.address ? (
+                      <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <p className="break-words text-sm font-bold text-white">
+                            {profile.location.address}
+                          </p>
+                          <p className="mt-1 text-[11px] text-white/50">
+                            🏠 Delivers to your registered address in profile. Only restaurants near your profile location will be shown.
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => navigate('/profile')}
+                            className="rounded-xl border border-white/15 bg-white/5 px-3 py-2 text-xs font-bold text-white/70 hover:bg-white/10 hover:text-white cursor-pointer"
+                          >
+                            Edit Profile
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleUseProfileLocation}
+                            className="rounded-xl bg-primary hover:opacity-90 text-white px-4 py-2 text-xs font-black uppercase tracking-wider cursor-pointer flex items-center gap-1.5 shadow-md shadow-primary/20"
+                          >
+                            <Check size={14} />
+                            <span>Confirm Profile Location</span>
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                        <p className="text-xs text-white/65">
+                          {user
+                            ? 'No saved delivery address found in your account profile. Set your delivery address to quickly re-use it for all orders.'
+                            : 'Sign in to access and deliver to your saved profile address.'}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => user ? navigate('/profile') : navigate(`/login?redirect=${encodeURIComponent('/order')}`)}
+                          className="rounded-xl bg-primary hover:opacity-90 text-white px-4 py-2 text-xs font-black uppercase tracking-wider cursor-pointer shrink-0"
+                        >
+                          {user ? 'Set Profile Address' : 'Sign In'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* 3. When 'Confirm on map' is selected: ONLY confirmed pin location + re-open map button is shown */}
+                {activeLocationMode === 'map' && (
+                  <div className="animate-fadeIn">
+                    <p className="mb-1 text-[9px] font-black uppercase tracking-widest text-amber-300/80">
+                      Confirmed Map Pin Location
+                    </p>
+                    <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <p className="break-words text-sm font-bold text-white">
+                          {effectiveDeliveryLocation?.origin === 'map'
+                            ? effectiveDeliveryLocation.address
+                            : (fullScreenPin.address || detectedGpsLocation?.address || 'Custom pinpointed drop-off spot')}
+                        </p>
+                        <p className="mt-1 text-[11px] text-white/50">
+                          📍 Pinpointed delivery location on the map. Drag pin or change on full screen map anytime.
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={openFullScreenMap}
+                          className="rounded-xl bg-amber-400 hover:bg-amber-300 text-stone-950 px-4 py-2 text-xs font-black uppercase tracking-wider cursor-pointer flex items-center gap-1.5 shadow-md shadow-amber-400/20"
+                        >
+                          <MapPin size={14} />
+                          <span>Open Full Screen Map</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {effectiveDeliveryLocation && (
+              <p className="mt-3 border-t border-white/10 pt-3 text-[10px] font-semibold text-white/55">
+                Active for this order: <span className="text-white font-bold">{effectiveDeliveryLocation.address}</span>
+              </p>
+            )}
+          </section>
+        )}
 
         {initialLoading ? (
           <div className="flex-1 flex flex-col items-center justify-center gap-6">
@@ -1870,46 +4620,6 @@ export default function Order() {
           <div className="flex-1">
             {view === 'restaurants' && (
               <div className="space-y-8 animate-fadeIn">
-                {/* Active Delivery Location Banner */}
-                {effectiveDeliveryLocation && (
-                  <div className="p-4 md:p-5 rounded-2xl bg-white/5 border border-white/10 backdrop-blur-md flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 shadow-lg">
-                    <div className="flex items-center gap-3.5 min-w-0">
-                      <div className={cn(
-                        "w-10 h-10 rounded-xl flex items-center justify-center shrink-0 font-bold",
-                        effectiveDeliveryLocation.isTemporary 
-                          ? "bg-emerald-500/20 text-emerald-400 border border-emerald-500/30" 
-                          : "bg-primary/20 text-primary border border-primary/30"
-                      )}>
-                        <MapPin size={20} />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="text-[10px] font-black uppercase tracking-widest text-white/50">Delivering To</span>
-                          {effectiveDeliveryLocation.isTemporary ? (
-                            <span className="px-2 py-0.5 bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[9px] font-black uppercase rounded-full tracking-wider">
-                              Temporary GPS Location
-                            </span>
-                          ) : (
-                            <span className="px-2 py-0.5 bg-white/10 text-white/80 border border-white/10 text-[9px] font-black uppercase rounded-full tracking-wider">
-                              Saved Profile Location
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-sm font-bold text-white truncate max-w-xl mt-0.5">
-                          {effectiveDeliveryLocation.address || 'Location pinpointed'}
-                        </p>
-                      </div>
-                    </div>
-
-                    <button
-                      onClick={() => setShowLocationModal(true)}
-                      className="px-4 py-2 bg-white/10 hover:bg-white/20 text-white font-black text-xs uppercase tracking-widest rounded-xl transition-all border border-white/10 shrink-0 cursor-pointer self-end sm:self-auto flex items-center gap-1.5"
-                    >
-                      <Compass size={14} className="text-primary" />
-                      <span>Change Location</span>
-                    </button>
-                  </div>
-                )}
                 {/* Promotional Ads Slideshow Banner */}
                 {filteredAdImages.length > 0 && (() => {
                   const activeAd = filteredAdImages[currentAdIndex] || filteredAdImages[0];
@@ -1927,8 +4637,7 @@ export default function Order() {
                         onClick={() => {
                           const associatedRestaurant = activeAd.restaurantId ? restaurants.find(r => r.id === activeAd.restaurantId) : null;
                           if (associatedRestaurant) {
-                            setSelectedRestaurant(associatedRestaurant);
-                            setView('menu');
+                            openRestaurantMenu(associatedRestaurant, null);
                           }
                         }}
                       >
@@ -1940,9 +4649,9 @@ export default function Order() {
                             className="w-full h-full object-cover scale-110 blur-3xl opacity-50"
                             referrerPolicy="no-referrer"
                             style={{ 
-                              imageRendering: 'high-quality' as any,
-                              WebkitImageRendering: '-webkit-optimize-contrast' as any
-                            }}
+                              imageRendering: 'high-quality',
+                              WebkitImageRendering: '-webkit-optimize-contrast'
+                            } as unknown as React.CSSProperties}
                           />
                           <div className="absolute inset-0 bg-black/35 backdrop-blur-xl" />
                         </div>
@@ -1955,11 +4664,11 @@ export default function Order() {
                             className="max-w-full max-h-full object-contain rounded-2xl md:rounded-[1.5rem] shadow-[0_20px_50px_rgba(0,0,0,0.6)] border border-white/10 transition-transform duration-700 hover:scale-[1.01] filter contrast-[1.02] saturate-[1.03] brightness-[1.01]"
                             referrerPolicy="no-referrer"
                             style={{ 
-                              imageRendering: 'high-quality' as any,
-                              WebkitImageRendering: '-webkit-optimize-contrast' as any,
+                              imageRendering: 'high-quality',
+                              WebkitImageRendering: '-webkit-optimize-contrast',
                               backfaceVisibility: 'hidden',
                               WebkitFontSmoothing: 'subpixel-antialiased'
-                            }}
+                            } as unknown as React.CSSProperties}
                           />
                         </div>
 
@@ -1975,7 +4684,7 @@ export default function Order() {
                               {(() => {
                                 const associatedRestaurant = activeAd.restaurantId ? restaurants.find(r => r.id === activeAd.restaurantId) : null;
                                 if (!associatedRestaurant) return null;
-                                const commPercentage = associatedRestaurant.commissionPercentage ?? 13;
+                                const commPercentage = getEffectiveVisibilityCommission(associatedRestaurant);
                                 const isBronze = commPercentage >= 13 && commPercentage < 16;
                                 const isSilver = commPercentage >= 16 && commPercentage < 18;
                                 const isGold = commPercentage >= 18;
@@ -2011,6 +4720,14 @@ export default function Order() {
                             <h3 className="text-sm sm:text-base md:text-lg font-black text-white italic uppercase tracking-tight truncate leading-tight">
                               {activeAd.restaurantName}
                             </h3>
+
+                            {/* Notification message typed by restaurant */}
+                            {activeAd.message && (
+                              <p className="text-[11px] sm:text-xs text-amber-200/95 font-medium line-clamp-2 leading-snug mt-0.5 flex items-center gap-1.5">
+                                <Bell size={12} className="text-amber-400 shrink-0" />
+                                <span>"{activeAd.message}"</span>
+                              </p>
+                            )}
                           </div>
 
                           {/* View Menu Button */}
@@ -2066,7 +4783,7 @@ export default function Order() {
                   </div>
                 </div>
 
-                {/* 2. Interactive Search Area & Tab Segment Controller */}
+                {/* 2. Interactive Search Area */}
                 <div className="flex flex-col md:flex-row gap-4 justify-between items-stretch md:items-center">
                   {/* Search input with custom status */}
                   <div className="relative flex-1">
@@ -2075,48 +4792,30 @@ export default function Order() {
                     </div>
                     <input
                       type="text"
-                      placeholder="What are you craving today? Try 'ribs', 'pizza', 'wings'..."
+                      placeholder="Search restaurants, Kota spots, or dishes (e.g. 'ribs', 'pizza', 'wings')..."
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
-                      className="w-full pl-11 pr-5 py-3.5 bg-white/5 border border-white/10 rounded-2xl text-xs text-white placeholder-white/20 focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary/20 transition-all font-medium"
+                      className="w-full pl-11 pr-11 py-3.5 bg-white/5 border border-white/10 rounded-2xl text-xs text-white placeholder-white/25 focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary/20 transition-all font-medium"
                     />
-                    {showBoth && (
+                    {searchQuery.trim() !== '' && (
+                      <button
+                        type="button"
+                        onClick={() => setSearchQuery('')}
+                        aria-label="Clear search"
+                        className="absolute inset-y-0 right-3 flex items-center px-1.5 text-white/40 hover:text-white transition-colors cursor-pointer"
+                      >
+                        <X size={15} />
+                      </button>
+                    )}
+                    {(showBoth || (searchQuery.trim() !== '' && matchingSearchRestaurants.length > 0)) && (
                       <div className="text-[10px] text-primary font-black uppercase tracking-widest flex items-center gap-1.5 mt-2 ml-1 animate-fadeIn">
                         <span className="relative flex h-2 w-2">
                           <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-primary opacity-75"></span>
                           <span className="relative inline-flex rounded-full h-2 w-2 bg-primary"></span>
                         </span>
-                        <span>Showing matching kitchens & dishes for "{searchQuery}"</span>
+                        <span>Showing matching kitchens &amp; dishes for &quot;{searchQuery.trim()}&quot;</span>
                       </div>
                     )}
-                  </div>
-
-                  {/* Core Mode Switch: Dishes vs Restaurants */}
-                  <div className="flex bg-white/5 p-1 rounded-2xl border border-white/10 self-start md:self-auto min-w-[280px]">
-                    <button
-                      onClick={() => setActiveTab('dishes')}
-                      className={cn(
-                        "flex-1 px-4 py-2.5 rounded-xl font-black text-[9px] uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 cursor-pointer",
-                        (activeTab === 'dishes' || showBoth)
-                          ? "bg-primary text-white shadow-md shadow-primary/10"
-                          : "text-white/50 hover:text-white"
-                      )}
-                    >
-                      <Utensils size={12} />
-                      Explore Dishes
-                    </button>
-                    <button
-                      onClick={() => setActiveTab('restaurants')}
-                      className={cn(
-                        "flex-1 px-4 py-2.5 rounded-xl font-black text-[9px] uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 cursor-pointer",
-                        (activeTab === 'restaurants' || showBoth)
-                          ? "bg-primary text-white shadow-md shadow-primary/10"
-                          : "text-white/50 hover:text-white"
-                      )}
-                    >
-                      <StoreIcon size={12} />
-                      Explore Kitchens
-                    </button>
                   </div>
                 </div>
 
@@ -2130,358 +4829,506 @@ export default function Order() {
                     "space-y-8",
                     cart.length > 0 ? "lg:col-span-3" : "w-full"
                   )}>
-                    {/* A. EXPLORE DISHES TAB */}
-                    {(activeTab === 'dishes' || showBoth) && (
-                      <div className="space-y-12">
-                        {showBoth && (
-                          <div className="border-b border-white/10 pb-4 mb-6">
-                            <h4 className="text-xs font-black text-primary uppercase tracking-widest flex items-center gap-2">
-                              <Utensils size={14} className="animate-pulse" /> Matching Dishes
-                            </h4>
-                          </div>
-                        )}
-                        {/* Mains category */}
-                        {groupedProducts.mains.length > 0 && (
-                          <div className="animate-fadeIn">
-                            <div className="flex items-center gap-2 mb-6 border-b border-white/10 pb-2">
-                              <span className="text-xl">🍔</span>
-                              <h3 className="text-lg font-black text-white uppercase italic tracking-tight">Mains & Grills</h3>
-                              <span className="text-[10px] text-white/30 font-bold ml-auto font-mono">{groupedProducts.mains.length} AVAILABLE</span>
-                            </div>
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                              {groupedProducts.mains.map((product) => {
-                                const rOwner = resolveRestaurantForProduct(product);
-                                const isOpen = rOwner ? isRestaurantOpen(rOwner) : false;
-                                return (
-                                  <motion.div 
-                                    key={product.id}
-                                    initial={{ opacity: 0, scale: 0.98 }}
-                                    animate={{ opacity: 1, scale: 1 }}
-                                    className="bg-white/5 border border-white/10 rounded-3xl p-5 hover:bg-white/[0.08] transition-all flex flex-col justify-between"
-                                  >
-                                    <div className="flex gap-4">
-                                      {product.imageUrl && (
-                                        <div className="w-16 h-16 rounded-2xl overflow-hidden shrink-0 bg-white/5 relative">
-                                          <img 
-                                            src={product.imageUrl} 
-                                            alt={product.name} 
-                                            className="w-full h-full object-cover" 
-                                            referrerPolicy="no-referrer" 
-                                          />
-                                          {getSaleInfo(product).isOnSale && (
-                                            <div className="absolute top-0 right-0 bg-amber-500 text-amber-950 font-black text-[8px] uppercase tracking-tighter px-1.5 py-0.5 rounded-bl-lg shadow-md">
-                                              SALE
-                                            </div>
-                                          )}
-                                        </div>
-                                      )}
-                                      <div className="flex-1 min-w-0">
-                                        <div className="flex items-start justify-between gap-2 mb-0.5">
-                                          <h4 className="text-sm font-bold text-white truncate">{product.name}</h4>
-                                          <ProductPriceBadge product={product} />
-                                        </div>
-                                        <p className="text-[10px] text-white/40 line-clamp-2 leading-relaxed mb-1">
-                                          {product.description || 'Gourmet recipe prepared with elite kitchen expertise.'}
-                                        </p>
-                                        <ProductSaleBanner product={product} />
-                                        
-                                        {rOwner && (
-                                          <button
-                                            onClick={() => {
-                                              setSelectedRestaurant(rOwner);
-                                              setView('menu');
-                                            }}
-                                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/5 border border-white/10 hover:bg-white/10 text-[9px] text-white/60 hover:text-white transition-all font-bold uppercase tracking-wider cursor-pointer"
-                                          >
-                                            <Store size={8} className="text-primary" />
-                                            <span>{rOwner.name}</span>
-                                            <span className={cn(
-                                              "inline-block w-1.5 h-1.5 rounded-full ml-1",
-                                              isOpen ? "bg-emerald-500 animate-pulse" : "bg-red-500"
-                                            )} />
-                                          </button>
-                                        )}
-                                      </div>
-                                    </div>
-                                    <button
-                                      disabled={!isOpen}
-                                      onClick={() => {
-                                        if (!rOwner) return;
-                                        handleOpenCustomizeModal(product, rOwner);
-                                      }}
-                                      className="mt-4 w-full py-2 bg-white/10 hover:bg-primary disabled:hover:bg-white/5 disabled:opacity-30 disabled:cursor-not-allowed text-white font-black text-[9px] uppercase tracking-[0.2em] rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer"
-                                    >
-                                      {!isOpen ? <><Lock size={10} /> Closed</> : <><Plus size={10} /> Add to Order</>}
-                                    </button>
-                                  </motion.div>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        )}
+                    {/* 0. MATCHING RESTAURANTS & KOTA SPOTS WHEN SEARCHING BY NAME */}
+                    {searchQuery.trim() !== '' && matchingSearchRestaurants.length > 0 && (
+                      <div className="space-y-4 border-b border-white/10 pb-8 animate-fadeIn">
+                        <div className="flex items-center justify-between gap-2">
+                          <h4 className="text-xs font-black text-primary uppercase tracking-widest flex items-center gap-2">
+                            <StoreIcon size={14} /> Matching Restaurants &amp; Kitchens
+                          </h4>
+                          <span className="text-[10px] font-mono font-bold text-white/40 uppercase">
+                            {matchingSearchRestaurants.length} {matchingSearchRestaurants.length === 1 ? 'FOUND' : 'FOUND'}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                          {matchingSearchRestaurants.map((restaurant) => {
+                            const isOpen = isRestaurantOpen(restaurant);
+                            const isKotaSpot = Boolean(restaurant.isInformalSpot || restaurant.spotType === 'kota_spot');
+                            const activeLoc = effectiveDeliveryLocation || profile?.location;
+                            const dist = (activeLoc?.lat && activeLoc?.lng && restaurant.lat && restaurant.lng)
+                              ? getDistance(activeLoc.lat, activeLoc.lng, restaurant.lat, restaurant.lng)
+                              : null;
 
-                        {/* Sides category */}
-                        {groupedProducts.sides.length > 0 && (
-                          <div className="animate-fadeIn">
-                            <div className="flex items-center gap-2 mb-6 border-b border-white/10 pb-2">
-                              <span className="text-xl">🍟</span>
-                              <h3 className="text-lg font-black text-white uppercase italic tracking-tight">Appetizers & Sides</h3>
-                              <span className="text-[10px] text-white/30 font-bold ml-auto font-mono">{groupedProducts.sides.length} AVAILABLE</span>
-                            </div>
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                              {groupedProducts.sides.map((product) => {
-                                const rOwner = resolveRestaurantForProduct(product);
-                                const isOpen = rOwner ? isRestaurantOpen(rOwner) : false;
-                                return (
-                                  <motion.div 
-                                    key={product.id}
-                                    initial={{ opacity: 0, scale: 0.98 }}
-                                    animate={{ opacity: 1, scale: 1 }}
-                                    className="bg-white/5 border border-white/10 rounded-3xl p-5 hover:bg-white/[0.08] transition-all flex flex-col justify-between"
-                                  >
-                                    <div className="flex gap-4">
-                                      {product.imageUrl && (
-                                        <div className="w-16 h-16 rounded-2xl overflow-hidden shrink-0 bg-white/5 relative">
-                                          <img 
-                                            src={product.imageUrl} 
-                                            alt={product.name} 
-                                            className="w-full h-full object-cover" 
-                                            referrerPolicy="no-referrer" 
-                                          />
-                                          {getSaleInfo(product).isOnSale && (
-                                            <div className="absolute top-0 right-0 bg-amber-500 text-amber-950 font-black text-[8px] uppercase tracking-tighter px-1.5 py-0.5 rounded-bl-lg shadow-md">
-                                              SALE
-                                            </div>
-                                          )}
-                                        </div>
-                                      )}
-                                      <div className="flex-1 min-w-0">
-                                        <div className="flex items-start justify-between gap-2 mb-0.5">
-                                          <h4 className="text-sm font-bold text-white truncate">{product.name}</h4>
-                                          <ProductPriceBadge product={product} />
-                                        </div>
-                                        <p className="text-[10px] text-white/40 line-clamp-2 leading-relaxed mb-1">
-                                          {product.description || 'Delicious options styled perfectly for epic combos.'}
-                                        </p>
-                                        <ProductSaleBanner product={product} />
-                                        
-                                        {rOwner && (
-                                          <button
-                                            onClick={() => {
-                                              setSelectedRestaurant(rOwner);
-                                              setView('menu');
-                                            }}
-                                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/5 border border-white/10 hover:bg-white/10 text-[9px] text-white/60 hover:text-white transition-all font-bold uppercase tracking-wider cursor-pointer"
-                                          >
-                                            <Store size={8} className="text-primary" />
-                                            <span>{rOwner.name}</span>
-                                            <span className={cn(
-                                              "inline-block w-1.5 h-1.5 rounded-full ml-1",
-                                              isOpen ? "bg-emerald-500 animate-pulse" : "bg-red-500"
-                                            )} />
-                                          </button>
-                                        )}
-                                      </div>
+                            return (
+                              <button
+                                key={`search-rest-${restaurant.id}`}
+                                type="button"
+                                onClick={() => openRestaurantMenu(restaurant, null)}
+                                className={cn(
+                                  "group text-left bg-white/5 border border-white/10 rounded-3xl p-4 transition-all flex items-center gap-4 hover:bg-white/[0.09] hover:border-primary/50 cursor-pointer",
+                                  !isOpen && "opacity-80"
+                                )}
+                              >
+                                <div className={cn(
+                                  "w-16 h-16 rounded-2xl overflow-hidden shrink-0 bg-white/5 border border-white/10 relative",
+                                  !isOpen && "grayscale brightness-50"
+                                )}>
+                                  {restaurant.imageUrl ? (
+                                    <img
+                                      src={restaurant.imageUrl}
+                                      alt={restaurant.name}
+                                      loading="lazy"
+                                      decoding="async"
+                                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                                      referrerPolicy="no-referrer"
+                                    />
+                                  ) : (
+                                    <div className="w-full h-full flex items-center justify-center text-white/30">
+                                      <StoreIcon size={22} />
                                     </div>
-                                    <button
-                                      disabled={!isOpen}
-                                      onClick={() => {
-                                        if (!rOwner) return;
-                                        handleOpenCustomizeModal(product, rOwner);
-                                      }}
-                                      className="mt-4 w-full py-2 bg-white/10 hover:bg-primary disabled:hover:bg-white/5 disabled:opacity-30 disabled:cursor-not-allowed text-white font-black text-[9px] uppercase tracking-[0.2em] rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer"
-                                    >
-                                      {!isOpen ? <><Lock size={10} /> Closed</> : <><Plus size={10} /> Add to Order</>}
-                                    </button>
-                                  </motion.div>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        )}
-
-                        {/* Drinks category */}
-                        {groupedProducts.drinks.length > 0 && (
-                          <div className="animate-fadeIn">
-                            <div className="flex items-center gap-2 mb-6 border-b border-white/10 pb-2">
-                              <span className="text-xl">🥤</span>
-                              <h3 className="text-lg font-black text-white uppercase italic tracking-tight">Cold Beverages</h3>
-                              <span className="text-[10px] text-white/30 font-bold ml-auto font-mono">{groupedProducts.drinks.length} AVAILABLE</span>
-                            </div>
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                              {groupedProducts.drinks.map((product) => {
-                                const rOwner = resolveRestaurantForProduct(product);
-                                const isOpen = rOwner ? isRestaurantOpen(rOwner) : false;
-                                return (
-                                  <motion.div 
-                                    key={product.id}
-                                    initial={{ opacity: 0, scale: 0.98 }}
-                                    animate={{ opacity: 1, scale: 1 }}
-                                    className="bg-white/5 border border-white/10 rounded-3xl p-5 hover:bg-white/[0.08] transition-all flex flex-col justify-between"
-                                  >
-                                    <div className="flex gap-4">
-                                      {product.imageUrl && (
-                                        <div className="w-16 h-16 rounded-2xl overflow-hidden shrink-0 bg-white/5 relative">
-                                          <img 
-                                            src={product.imageUrl} 
-                                            alt={product.name} 
-                                            className="w-full h-full object-cover" 
-                                            referrerPolicy="no-referrer" 
-                                          />
-                                          {getSaleInfo(product).isOnSale && (
-                                            <div className="absolute top-0 right-0 bg-amber-500 text-amber-950 font-black text-[8px] uppercase tracking-tighter px-1.5 py-0.5 rounded-bl-lg shadow-md">
-                                              SALE
-                                            </div>
-                                          )}
-                                        </div>
-                                      )}
-                                      <div className="flex-1 min-w-0">
-                                        <div className="flex items-start justify-between gap-2 mb-0.5">
-                                          <h4 className="text-sm font-bold text-white truncate">{product.name}</h4>
-                                          <ProductPriceBadge product={product} />
-                                        </div>
-                                        <p className="text-[10px] text-white/40 line-clamp-2 leading-relaxed mb-1">
-                                          {product.description || 'Chilled beverages to refresh your palette.'}
-                                        </p>
-                                        <ProductSaleBanner product={product} />
-                                        
-                                        {rOwner && (
-                                          <button
-                                            onClick={() => {
-                                              setSelectedRestaurant(rOwner);
-                                              setView('menu');
-                                            }}
-                                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/5 border border-white/10 hover:bg-white/10 text-[9px] text-white/60 hover:text-white transition-all font-bold uppercase tracking-wider cursor-pointer"
-                                          >
-                                            <Store size={8} className="text-primary" />
-                                            <span>{rOwner.name}</span>
-                                            <span className={cn(
-                                              "inline-block w-1.5 h-1.5 rounded-full ml-1",
-                                              isOpen ? "bg-emerald-500 animate-pulse" : "bg-red-500"
-                                            )} />
-                                          </button>
-                                        )}
-                                      </div>
-                                    </div>
-                                    <button
-                                      disabled={!isOpen}
-                                      onClick={() => {
-                                        if (!rOwner) return;
-                                        handleOpenCustomizeModal(product, rOwner);
-                                      }}
-                                      className="mt-4 w-full py-2 bg-white/10 hover:bg-primary disabled:hover:bg-white/5 disabled:opacity-30 disabled:cursor-not-allowed text-white font-black text-[9px] uppercase tracking-[0.2em] rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer"
-                                    >
-                                      {!isOpen ? <><Lock size={10} /> Closed</> : <><Plus size={10} /> Add to Order</>}
-                                    </button>
-                                  </motion.div>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        )}
-
-                        {/* Desserts category */}
-                        {groupedProducts.desserts.length > 0 && (
-                          <div className="animate-fadeIn">
-                            <div className="flex items-center gap-2 mb-6 border-b border-white/10 pb-2">
-                              <span className="text-xl">🍰</span>
-                              <h3 className="text-lg font-black text-white uppercase italic tracking-tight">Waffles & Desserts</h3>
-                              <span className="text-[10px] text-white/30 font-bold ml-auto font-mono">{groupedProducts.desserts.length} AVAILABLE</span>
-                            </div>
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                              {groupedProducts.desserts.map((product) => {
-                                const rOwner = resolveRestaurantForProduct(product);
-                                const isOpen = rOwner ? isRestaurantOpen(rOwner) : false;
-                                return (
-                                  <motion.div 
-                                    key={product.id}
-                                    initial={{ opacity: 0, scale: 0.98 }}
-                                    animate={{ opacity: 1, scale: 1 }}
-                                    className="bg-white/5 border border-white/10 rounded-3xl p-5 hover:bg-white/[0.08] transition-all flex flex-col justify-between"
-                                  >
-                                    <div className="flex gap-4">
-                                      {product.imageUrl && (
-                                        <div className="w-16 h-16 rounded-2xl overflow-hidden shrink-0 bg-white/5 relative">
-                                          <img 
-                                            src={product.imageUrl} 
-                                            alt={product.name} 
-                                            className="w-full h-full object-cover" 
-                                            referrerPolicy="no-referrer" 
-                                          />
-                                          {getSaleInfo(product).isOnSale && (
-                                            <div className="absolute top-0 right-0 bg-amber-500 text-amber-950 font-black text-[8px] uppercase tracking-tighter px-1.5 py-0.5 rounded-bl-lg shadow-md">
-                                              SALE
-                                            </div>
-                                          )}
-                                        </div>
-                                      )}
-                                      <div className="flex-1 min-w-0">
-                                        <div className="flex items-start justify-between gap-2 mb-0.5">
-                                          <h4 className="text-sm font-bold text-white truncate">{product.name}</h4>
-                                          <ProductPriceBadge product={product} />
-                                        </div>
-                                        <p className="text-[10px] text-white/40 line-clamp-2 leading-relaxed mb-1">
-                                          {product.description || 'Premium sweets for the ultimate finish.'}
-                                        </p>
-                                        <ProductSaleBanner product={product} />
-                                        
-                                        {rOwner && (
-                                          <button
-                                            onClick={() => {
-                                              setSelectedRestaurant(rOwner);
-                                              setView('menu');
-                                            }}
-                                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/5 border border-white/10 hover:bg-white/10 text-[9px] text-white/60 hover:text-white transition-all font-bold uppercase tracking-wider cursor-pointer"
-                                          >
-                                            <Store size={8} className="text-primary" />
-                                            <span>{rOwner.name}</span>
-                                            <span className={cn(
-                                              "inline-block w-1.5 h-1.5 rounded-full ml-1",
-                                              isOpen ? "bg-emerald-500 animate-pulse" : "bg-red-500"
-                                            )} />
-                                          </button>
-                                        )}
-                                      </div>
-                                    </div>
-                                    <button
-                                      disabled={!isOpen}
-                                      onClick={() => {
-                                        if (!rOwner) return;
-                                        handleOpenCustomizeModal(product, rOwner);
-                                      }}
-                                      className="mt-4 w-full py-2 bg-white/10 hover:bg-primary disabled:hover:bg-white/5 disabled:opacity-30 disabled:cursor-not-allowed text-white font-black text-[9px] uppercase tracking-[0.2em] rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer"
-                                    >
-                                      {!isOpen ? <><Lock size={10} /> Closed</> : <><Plus size={10} /> Add to Order</>}
-                                    </button>
-                                  </motion.div>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        )}
-
-                        {/* Overall Empty State */}
-                        {groupedProducts.mains.length === 0 && groupedProducts.sides.length === 0 && groupedProducts.drinks.length === 0 && groupedProducts.desserts.length === 0 && (
-                          <div className="text-center py-16 bg-white/5 border border-white/10 rounded-[2.5rem] p-8">
-                            <span className="text-4xl block mb-4">🍽️</span>
-                            <h3 className="text-lg font-black text-white uppercase tracking-tight mb-2">No cravings matched</h3>
-                            <p className="text-white/45 text-xs max-w-sm mx-auto leading-relaxed">
-                              We couldn't locate any dishes matching "{searchQuery}" under the selected cuisine. Please try clearing your filter.
-                            </p>
-                            <button
-                              onClick={() => { setSearchQuery(''); setSelectedCuisine('all'); }}
-                              className="mt-6 px-6 py-2.5 bg-primary rounded-xl text-white font-black text-[10px] uppercase tracking-widest hover:opacity-90 transition-all shadow-md shadow-primary/20 cursor-pointer"
-                            >
-                              Reset filters
-                            </button>
-                          </div>
-                        )}
+                                  )}
+                                </div>
+                                <div className="flex-1 min-w-0">
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <h4 className="text-sm font-black text-white uppercase italic tracking-tight truncate group-hover:text-primary transition-colors">
+                                      {restaurant.name}
+                                    </h4>
+                                    {isKotaSpot && (
+                                      <span className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/30 text-amber-300 text-[9px] font-black uppercase tracking-wider shrink-0">
+                                        🥪 Kota Spot
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="flex items-center gap-2 text-[10px] text-white/55 font-bold mt-1 flex-wrap">
+                                    <span className={cn(
+                                      "px-1.5 py-0.5 rounded text-[9px] font-black uppercase",
+                                      isOpen ? "bg-emerald-500/15 text-emerald-400" : "bg-red-500/15 text-red-400"
+                                    )}>
+                                      {isOpen ? 'Open' : 'Closed'}
+                                    </span>
+                                    {restaurant.weatherEmergencyLockOrders && (
+                                      <span className="px-1.5 py-0.5 rounded text-[9px] font-black uppercase bg-red-500/20 text-red-300 border border-red-400/30">
+                                        Weather Lock
+                                      </span>
+                                    )}
+                                    {restaurant.weatherEmergencyDelayWarning && (
+                                      <span className="px-1.5 py-0.5 rounded text-[9px] font-black uppercase bg-amber-500/20 text-amber-300 border border-amber-400/30">
+                                        Weather Delay
+                                      </span>
+                                    )}
+                                    <span className="flex items-center gap-0.5 text-amber-400">
+                                      ★ {formatRestaurantRating(restaurant)}
+                                    </span>
+                                    {dist !== null && (
+                                      <span className="text-white/40">{dist.toFixed(1)} km away</span>
+                                    )}
+                                  </div>
+                                  <p className="text-[10px] text-white/40 uppercase tracking-wider font-bold truncate mt-1">
+                                    {restaurant.category || 'Restaurant'}
+                                  </p>
+                                </div>
+                                <div className={cn(
+                                  "p-2 rounded-xl transition-all shrink-0",
+                                  isOpen
+                                    ? "bg-white/5 text-white/50 group-hover:bg-primary group-hover:text-white"
+                                    : "bg-white/5 text-white/20"
+                                )}>
+                                  <ArrowRight size={16} />
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
                     )}
 
-                    {/* B. EXPLORE KITCHENS TAB */}
-                    {(activeTab === 'restaurants' || showBoth) && (
-                      <div className="animate-fadeIn space-y-8">
+                    {/* A. EXPLORE DISHES (Only shown when searching or filtering by cuisine) */}
+                    {(searchQuery.trim() !== '' || selectedCuisine !== 'all') && (
+                      <div className="space-y-12 mb-10 border-b border-white/10 pb-8">
+                          {showBoth && (
+                            <div className="border-b border-white/10 pb-4 mb-6">
+                              <h4 className="text-xs font-black text-primary uppercase tracking-widest flex items-center gap-2">
+                                <Utensils size={14} className="animate-pulse" /> Matching Dishes for "{searchQuery || selectedCuisine}"
+                              </h4>
+                            </div>
+                          )}
+                          {/* Mains category */}
+                          {groupedProducts.mains.length > 0 && (
+                            <div className="animate-fadeIn">
+                              <div className="flex items-center gap-2 mb-6 border-b border-white/10 pb-2">
+                                <span className="text-xl">🍔</span>
+                                <h3 className="text-lg font-black text-white uppercase italic tracking-tight">Mains & Grills</h3>
+                                <span className="text-[10px] text-white/30 font-bold ml-auto font-mono">{groupedProducts.mains.length} AVAILABLE</span>
+                              </div>
+                              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                                {groupedProducts.mains.map((product) => {
+                                  const rOwner = resolveRestaurantForProduct(product);
+                                  const isRestOpen = rOwner ? isRestaurantOpen(rOwner) : false;
+                                  const isWeatherLocked = Boolean(rOwner?.weatherEmergencyLockOrders);
+                                  const menuAvail = getProductMenuAvailability(product, rOwner);
+                                  const isOpen = isRestOpen && !isWeatherLocked && menuAvail.isAvailable;
+                                  return (
+                                    <motion.div 
+                                      key={product.id}
+                                      initial={{ opacity: 0, scale: 0.98 }}
+                                      animate={{ opacity: 1, scale: 1 }}
+                                      className="bg-white/5 border border-white/10 rounded-3xl p-5 hover:bg-white/[0.08] transition-all flex flex-col justify-between"
+                                    >
+                                      <div className="flex gap-4">
+                                        {product.imageUrl && (
+                                          <div className="w-16 h-16 rounded-2xl overflow-hidden shrink-0 bg-white/5 relative">
+                                            <img 
+                                              src={product.imageUrl} 
+                                              alt={product.name} 
+                                              className="w-full h-full object-cover" 
+                                              referrerPolicy="no-referrer" 
+                                            />
+                                            {getSaleInfo(product).isOnSale && (
+                                              <div className="absolute top-0 right-0 bg-amber-500 text-amber-950 font-black text-[8px] uppercase tracking-tighter px-1.5 py-0.5 rounded-bl-lg shadow-md">
+                                                SALE
+                                              </div>
+                                            )}
+                                          </div>
+                                        )}
+                                        <div className="flex-1 min-w-0">
+                                          <div className="flex items-start justify-between gap-2 mb-0.5">
+                                            <div className="flex items-center gap-1.5 min-w-0">
+                                              <h4 className="text-sm font-bold text-white truncate">{product.name}</h4>
+                                              {isProductAdultOnly(product) && (
+                                                <span className="px-1.5 py-0.5 bg-red-600 text-white font-black text-[9px] rounded uppercase shrink-0">
+                                                  +18
+                                                </span>
+                                              )}
+                                            </div>
+                                            <ProductPriceBadge product={product} />
+                                          </div>
+                                          <p className="text-[10px] text-white/40 line-clamp-2 leading-relaxed mb-1">
+                                            {product.description || 'Gourmet recipe prepared with elite kitchen expertise.'}
+                                          </p>
+                                          <ProductSaleBanner product={product} />
+                                          
+                                          {rOwner && (
+                                            <button
+                                              onClick={() => {
+                                                openRestaurantMenu(rOwner, null);
+                                              }}
+                                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/5 border border-white/10 hover:bg-white/10 text-[9px] text-white/60 hover:text-white transition-all font-bold uppercase tracking-wider cursor-pointer"
+                                            >
+                                              <Store size={8} className="text-primary" />
+                                              <span>{rOwner.name}</span>
+                                              <span className={cn(
+                                                "inline-block w-1.5 h-1.5 rounded-full ml-1",
+                                                isOpen ? "bg-emerald-500 animate-pulse" : "bg-red-500"
+                                              )} />
+                                            </button>
+                                          )}
+                                        </div>
+                                      </div>
+                                      <button
+                                        disabled={!isOpen}
+                                        onClick={() => {
+                                          if (!rOwner) return;
+                                          handleOpenCustomizeModal(product, rOwner);
+                                        }}
+                                        className="mt-4 w-full py-2 bg-white/10 hover:bg-primary disabled:hover:bg-white/5 disabled:opacity-30 disabled:cursor-not-allowed text-white font-black text-[9px] uppercase tracking-[0.2em] rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                                      >
+                                        {!isRestOpen ? <><Lock size={10} /> Closed</> : isWeatherLocked ? <><CloudRain size={10} /> Weather Lock</> : !menuAvail.isAvailable ? <><Clock size={10} /> {menuAvail.windowLabel ? `Open ${menuAvail.windowLabel}` : 'Locked'}</> : <><Plus size={10} /> Add to Order</>}
+                                      </button>
+                                    </motion.div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Sides category */}
+                          {groupedProducts.sides.length > 0 && (
+                            <div className="animate-fadeIn">
+                              <div className="flex items-center gap-2 mb-6 border-b border-white/10 pb-2">
+                                <span className="text-xl">🍟</span>
+                                <h3 className="text-lg font-black text-white uppercase italic tracking-tight">Appetizers & Sides</h3>
+                                <span className="text-[10px] text-white/30 font-bold ml-auto font-mono">{groupedProducts.sides.length} AVAILABLE</span>
+                              </div>
+                              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                                {groupedProducts.sides.map((product) => {
+                                  const rOwner = resolveRestaurantForProduct(product);
+                                  const isRestOpen = rOwner ? isRestaurantOpen(rOwner) : false;
+                                  const isWeatherLocked = Boolean(rOwner?.weatherEmergencyLockOrders);
+                                  const menuAvail = getProductMenuAvailability(product, rOwner);
+                                  const isOpen = isRestOpen && !isWeatherLocked && menuAvail.isAvailable;
+                                  return (
+                                    <motion.div 
+                                      key={product.id}
+                                      initial={{ opacity: 0, scale: 0.98 }}
+                                      animate={{ opacity: 1, scale: 1 }}
+                                      className="bg-white/5 border border-white/10 rounded-3xl p-5 hover:bg-white/[0.08] transition-all flex flex-col justify-between"
+                                    >
+                                      <div className="flex gap-4">
+                                        {product.imageUrl && (
+                                          <div className="w-16 h-16 rounded-2xl overflow-hidden shrink-0 bg-white/5 relative">
+                                            <img 
+                                              src={product.imageUrl} 
+                                              alt={product.name} 
+                                              className="w-full h-full object-cover" 
+                                              referrerPolicy="no-referrer" 
+                                            />
+                                            {getSaleInfo(product).isOnSale && (
+                                              <div className="absolute top-0 right-0 bg-amber-500 text-amber-950 font-black text-[8px] uppercase tracking-tighter px-1.5 py-0.5 rounded-bl-lg shadow-md">
+                                                SALE
+                                              </div>
+                                            )}
+                                          </div>
+                                        )}
+                                        <div className="flex-1 min-w-0">
+                                          <div className="flex items-start justify-between gap-2 mb-0.5">
+                                            <div className="flex items-center gap-1.5 min-w-0">
+                                              <h4 className="text-sm font-bold text-white truncate">{product.name}</h4>
+                                              {isProductAdultOnly(product) && (
+                                                <span className="px-1.5 py-0.5 bg-red-600 text-white font-black text-[9px] rounded uppercase shrink-0">
+                                                  +18
+                                                </span>
+                                              )}
+                                            </div>
+                                            <ProductPriceBadge product={product} />
+                                          </div>
+                                          <p className="text-[10px] text-white/40 line-clamp-2 leading-relaxed mb-1">
+                                            {product.description || 'Delicious options styled perfectly for epic combos.'}
+                                          </p>
+                                          <ProductSaleBanner product={product} />
+                                          
+                                          {rOwner && (
+                                            <button
+                                              onClick={() => {
+                                                openRestaurantMenu(rOwner, null);
+                                              }}
+                                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/5 border border-white/10 hover:bg-white/10 text-[9px] text-white/60 hover:text-white transition-all font-bold uppercase tracking-wider cursor-pointer"
+                                            >
+                                              <Store size={8} className="text-primary" />
+                                              <span>{rOwner.name}</span>
+                                              <span className={cn(
+                                                "inline-block w-1.5 h-1.5 rounded-full ml-1",
+                                                isOpen ? "bg-emerald-500 animate-pulse" : "bg-red-500"
+                                              )} />
+                                            </button>
+                                          )}
+                                        </div>
+                                      </div>
+                                      <button
+                                        disabled={!isOpen}
+                                        onClick={() => {
+                                          if (!rOwner) return;
+                                          handleOpenCustomizeModal(product, rOwner);
+                                        }}
+                                        className="mt-4 w-full py-2 bg-white/10 hover:bg-primary disabled:hover:bg-white/5 disabled:opacity-30 disabled:cursor-not-allowed text-white font-black text-[9px] uppercase tracking-[0.2em] rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                                      >
+                                        {!isRestOpen ? <><Lock size={10} /> Closed</> : isWeatherLocked ? <><CloudRain size={10} /> Weather Lock</> : !menuAvail.isAvailable ? <><Clock size={10} /> {menuAvail.windowLabel ? `Open ${menuAvail.windowLabel}` : 'Locked'}</> : <><Plus size={10} /> Add to Order</>}
+                                      </button>
+                                    </motion.div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Drinks category */}
+                          {groupedProducts.drinks.length > 0 && (
+                            <div className="animate-fadeIn">
+                              <div className="flex items-center gap-2 mb-6 border-b border-white/10 pb-2">
+                                <span className="text-xl">🥤</span>
+                                <h3 className="text-lg font-black text-white uppercase italic tracking-tight">Cold Beverages</h3>
+                                <span className="text-[10px] text-white/30 font-bold ml-auto font-mono">{groupedProducts.drinks.length} AVAILABLE</span>
+                              </div>
+                              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                                {groupedProducts.drinks.map((product) => {
+                                  const rOwner = resolveRestaurantForProduct(product);
+                                  const isRestOpen = rOwner ? isRestaurantOpen(rOwner) : false;
+                                  const isWeatherLocked = Boolean(rOwner?.weatherEmergencyLockOrders);
+                                  const menuAvail = getProductMenuAvailability(product, rOwner);
+                                  const isOpen = isRestOpen && !isWeatherLocked && menuAvail.isAvailable;
+                                  return (
+                                    <motion.div 
+                                      key={product.id}
+                                      initial={{ opacity: 0, scale: 0.98 }}
+                                      animate={{ opacity: 1, scale: 1 }}
+                                      className="bg-white/5 border border-white/10 rounded-3xl p-5 hover:bg-white/[0.08] transition-all flex flex-col justify-between"
+                                    >
+                                      <div className="flex gap-4">
+                                        {product.imageUrl && (
+                                          <div className="w-16 h-16 rounded-2xl overflow-hidden shrink-0 bg-white/5 relative">
+                                            <img 
+                                              src={product.imageUrl} 
+                                              alt={product.name} 
+                                              className="w-full h-full object-cover" 
+                                              referrerPolicy="no-referrer" 
+                                            />
+                                            {getSaleInfo(product).isOnSale && (
+                                              <div className="absolute top-0 right-0 bg-amber-500 text-amber-950 font-black text-[8px] uppercase tracking-tighter px-1.5 py-0.5 rounded-bl-lg shadow-md">
+                                                SALE
+                                              </div>
+                                            )}
+                                          </div>
+                                        )}
+                                        <div className="flex-1 min-w-0">
+                                          <div className="flex items-start justify-between gap-2 mb-0.5">
+                                            <div className="flex items-center gap-1.5 min-w-0">
+                                              <h4 className="text-sm font-bold text-white truncate">{product.name}</h4>
+                                              {isProductAdultOnly(product) && (
+                                                <span className="px-1.5 py-0.5 bg-red-600 text-white font-black text-[9px] rounded uppercase shrink-0">
+                                                  +18
+                                                </span>
+                                              )}
+                                            </div>
+                                            <ProductPriceBadge product={product} />
+                                          </div>
+                                          <p className="text-[10px] text-white/40 line-clamp-2 leading-relaxed mb-1">
+                                            {product.description || 'Chilled beverages to refresh your palette.'}
+                                          </p>
+                                          <ProductSaleBanner product={product} />
+                                          
+                                          {rOwner && (
+                                            <button
+                                              onClick={() => {
+                                                openRestaurantMenu(rOwner, null);
+                                              }}
+                                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/5 border border-white/10 hover:bg-white/10 text-[9px] text-white/60 hover:text-white transition-all font-bold uppercase tracking-wider cursor-pointer"
+                                            >
+                                              <Store size={8} className="text-primary" />
+                                              <span>{rOwner.name}</span>
+                                              <span className={cn(
+                                                "inline-block w-1.5 h-1.5 rounded-full ml-1",
+                                                isOpen ? "bg-emerald-500 animate-pulse" : "bg-red-500"
+                                              )} />
+                                            </button>
+                                          )}
+                                        </div>
+                                      </div>
+                                      <button
+                                        disabled={!isOpen}
+                                        onClick={() => {
+                                          if (!rOwner) return;
+                                          handleOpenCustomizeModal(product, rOwner);
+                                        }}
+                                        className="mt-4 w-full py-2 bg-white/10 hover:bg-primary disabled:hover:bg-white/5 disabled:opacity-30 disabled:cursor-not-allowed text-white font-black text-[9px] uppercase tracking-[0.2em] rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                                      >
+                                        {!isRestOpen ? <><Lock size={10} /> Closed</> : isWeatherLocked ? <><CloudRain size={10} /> Weather Lock</> : !menuAvail.isAvailable ? <><Clock size={10} /> {menuAvail.windowLabel ? `Open ${menuAvail.windowLabel}` : 'Locked'}</> : <><Plus size={10} /> Add to Order</>}
+                                      </button>
+                                    </motion.div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Desserts category */}
+                          {groupedProducts.desserts.length > 0 && (
+                            <div className="animate-fadeIn">
+                              <div className="flex items-center gap-2 mb-6 border-b border-white/10 pb-2">
+                                <span className="text-xl">🍰</span>
+                                <h3 className="text-lg font-black text-white uppercase italic tracking-tight">Waffles & Desserts</h3>
+                                <span className="text-[10px] text-white/30 font-bold ml-auto font-mono">{groupedProducts.desserts.length} AVAILABLE</span>
+                              </div>
+                              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                                {groupedProducts.desserts.map((product) => {
+                                  const rOwner = resolveRestaurantForProduct(product);
+                                  const isRestOpen = rOwner ? isRestaurantOpen(rOwner) : false;
+                                  const isWeatherLocked = Boolean(rOwner?.weatherEmergencyLockOrders);
+                                  const menuAvail = getProductMenuAvailability(product, rOwner);
+                                  const isOpen = isRestOpen && !isWeatherLocked && menuAvail.isAvailable;
+                                  return (
+                                    <motion.div 
+                                      key={product.id}
+                                      initial={{ opacity: 0, scale: 0.98 }}
+                                      animate={{ opacity: 1, scale: 1 }}
+                                      className="bg-white/5 border border-white/10 rounded-3xl p-5 hover:bg-white/[0.08] transition-all flex flex-col justify-between"
+                                    >
+                                      <div className="flex gap-4">
+                                        {product.imageUrl && (
+                                          <div className="w-16 h-16 rounded-2xl overflow-hidden shrink-0 bg-white/5 relative">
+                                            <img 
+                                              src={product.imageUrl} 
+                                              alt={product.name} 
+                                              className="w-full h-full object-cover" 
+                                              referrerPolicy="no-referrer" 
+                                            />
+                                            {getSaleInfo(product).isOnSale && (
+                                              <div className="absolute top-0 right-0 bg-amber-500 text-amber-950 font-black text-[8px] uppercase tracking-tighter px-1.5 py-0.5 rounded-bl-lg shadow-md">
+                                                SALE
+                                              </div>
+                                            )}
+                                          </div>
+                                        )}
+                                        <div className="flex-1 min-w-0">
+                                          <div className="flex items-start justify-between gap-2 mb-0.5">
+                                            <div className="flex items-center gap-1.5 min-w-0">
+                                              <h4 className="text-sm font-bold text-white truncate">{product.name}</h4>
+                                              {isProductAdultOnly(product) && (
+                                                <span className="px-1.5 py-0.5 bg-red-600 text-white font-black text-[9px] rounded uppercase shrink-0">
+                                                  +18
+                                                </span>
+                                              )}
+                                            </div>
+                                            <ProductPriceBadge product={product} />
+                                          </div>
+                                          <p className="text-[10px] text-white/40 line-clamp-2 leading-relaxed mb-1">
+                                            {product.description || 'Premium sweets for the ultimate finish.'}
+                                          </p>
+                                          <ProductSaleBanner product={product} />
+                                          
+                                          {rOwner && (
+                                            <button
+                                              onClick={() => {
+                                                openRestaurantMenu(rOwner, null);
+                                              }}
+                                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/5 border border-white/10 hover:bg-white/10 text-[9px] text-white/60 hover:text-white transition-all font-bold uppercase tracking-wider cursor-pointer"
+                                            >
+                                              <Store size={8} className="text-primary" />
+                                              <span>{rOwner.name}</span>
+                                              <span className={cn(
+                                                "inline-block w-1.5 h-1.5 rounded-full ml-1",
+                                                isOpen ? "bg-emerald-500 animate-pulse" : "bg-red-500"
+                                              )} />
+                                            </button>
+                                          )}
+                                        </div>
+                                      </div>
+                                      <button
+                                        disabled={!isOpen}
+                                        onClick={() => {
+                                          if (!rOwner) return;
+                                          handleOpenCustomizeModal(product, rOwner);
+                                        }}
+                                        className="mt-4 w-full py-2 bg-white/10 hover:bg-primary disabled:hover:bg-white/5 disabled:opacity-30 disabled:cursor-not-allowed text-white font-black text-[9px] uppercase tracking-[0.2em] rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                                      >
+                                        {!isRestOpen ? <><Lock size={10} /> Closed</> : isWeatherLocked ? <><CloudRain size={10} /> Weather Lock</> : !menuAvail.isAvailable ? <><Clock size={10} /> {menuAvail.windowLabel ? `Open ${menuAvail.windowLabel}` : 'Locked'}</> : <><Plus size={10} /> Add to Order</>}
+                                      </button>
+                                    </motion.div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Overall Empty / Loading State (suppressed if restaurant name matches were already found) */}
+                          {groupedProducts.mains.length === 0 && groupedProducts.sides.length === 0 && groupedProducts.drinks.length === 0 && groupedProducts.desserts.length === 0 && matchingSearchRestaurants.length === 0 && (
+                            !hasLiveProductsLoaded ? (
+                              <div className="text-center py-16 bg-white/5 border border-white/10 rounded-[2.5rem] p-8 space-y-3">
+                                <Loader2 className="animate-spin text-primary mx-auto" size={32} />
+                                <h3 className="text-lg font-black text-white uppercase tracking-tight">Loading menu...</h3>
+                                <p className="text-white/45 text-xs max-w-sm mx-auto leading-relaxed">
+                                  Fetching live dishes matching your filter.
+                                </p>
+                              </div>
+                            ) : (
+                              <div className="text-center py-16 bg-white/5 border border-white/10 rounded-[2.5rem] p-8">
+                                <span className="text-4xl block mb-4">🍽️</span>
+                                <h3 className="text-lg font-black text-white uppercase tracking-tight mb-2">No matches found</h3>
+                                <p className="text-white/45 text-xs max-w-sm mx-auto leading-relaxed">
+                                  We couldn't locate any restaurants or dishes matching &quot;{searchQuery}&quot; under the selected cuisine. Please try clearing your filter.
+                                </p>
+                                <button
+                                  onClick={() => { setSearchQuery(''); setSelectedCuisine('all'); }}
+                                  className="mt-6 px-6 py-2.5 bg-primary rounded-xl text-white font-black text-[10px] uppercase tracking-widest hover:opacity-90 transition-all shadow-md shadow-primary/20 cursor-pointer"
+                                >
+                                  Reset filters
+                                </button>
+                              </div>
+                            )
+                          )}
+                      </div>
+                    )}
+
+                    {/* B. EXPLORE KITCHENS */}
+                    <div className="animate-fadeIn space-y-8">
                         {showBoth && (
                           <div className="border-b border-white/10 pb-4 mb-6">
                             <h4 className="text-xs font-black text-primary uppercase tracking-widest flex items-center gap-2">
@@ -2493,58 +5340,65 @@ export default function Order() {
                           <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
                             {filteredRestaurants.map((restaurant) => {
                               const isOpen = isRestaurantOpen(restaurant);
-                              const commPercentage = restaurant.commissionPercentage ?? 13;
-                              const dist = (profile?.location?.lat && profile?.location?.lng && restaurant.lat && restaurant.lng)
-                                ? getDistance(profile.location.lat, profile.location.lng, restaurant.lat, restaurant.lng)
+                              const isKotaSpot = restaurant.isInformalSpot || restaurant.spotType === 'kota_spot';
+                              const commPercentage = getEffectiveVisibilityCommission(restaurant);
+                              const activeLoc = effectiveDeliveryLocation || profile?.location;
+                              const dist = (activeLoc?.lat && activeLoc?.lng && restaurant.lat && restaurant.lng)
+                                ? getDistance(activeLoc.lat, activeLoc.lng, restaurant.lat, restaurant.lng)
                                 : null;
 
                               const meetsDistance = dist === null || dist <= 3;
-                              const isBronze = commPercentage >= 13 && commPercentage < 16 && meetsDistance;
-                              const isSilver = commPercentage >= 16 && commPercentage < 18 && meetsDistance;
-                              const isGold = commPercentage >= 18 && meetsDistance;
+                              const isBronze = !isKotaSpot && commPercentage >= 13 && commPercentage < 16 && meetsDistance;
+                              const isSilver = !isKotaSpot && commPercentage >= 16 && commPercentage < 18 && meetsDistance;
+                              const isGold = !isKotaSpot && commPercentage >= 18 && meetsDistance;
 
                               return (
                                 <motion.div
                                   key={restaurant.id}
-                                  initial={{ opacity: 0, scale: 0.95 }}
+                                  initial={{ opacity: 0, scale: 0.98 }}
                                   animate={{ opacity: 1, scale: 1 }}
-                                  whileHover={isOpen ? { scale: 1.01 } : {}}
+                                  transition={{ duration: 0.15 }}
+                                  whileHover={{ scale: 1.01 }}
                                   className={cn(
-                                    "group bg-white/5 border border-white/10 rounded-[2rem] overflow-hidden transition-all flex flex-col min-h-[420px]",
-                                    isOpen ? "hover:bg-white/[0.08] cursor-pointer" : "opacity-80"
+                                    "group bg-white/5 border border-white/10 rounded-[2rem] overflow-hidden transition-all flex flex-col min-h-[420px] hover:bg-white/[0.08] cursor-pointer",
+                                    !isOpen && "opacity-85"
                                   )}
-                                  onClick={() => {
-                                    if (!isOpen) return;
-                                    setSelectedRestaurant(restaurant);
-                                    setView('menu');
-                                  }}
+                                  onClick={() => openRestaurantMenu(restaurant, null)}
                                 >
                                   <div className={cn(
                                     "relative h-48",
                                     !isOpen && "grayscale brightness-50"
                                   )}>
-                                    {isOpen && isBronze && (
+                                    {isOpen && isKotaSpot && (
+                                      <div className="absolute top-4 left-4 z-10 px-3 py-1 bg-amber-500 text-stone-950 font-black text-[9px] uppercase rounded-full tracking-wider shadow-lg flex items-center gap-1">
+                                        <span>🥪</span>
+                                        Kota Spot • In-House Delivery
+                                      </div>
+                                    )}
+                                    {isOpen && !hideCustomerBenefits && isBronze && (
                                       <div className="absolute top-4 left-4 z-10 px-3 py-1 bg-amber-800 text-amber-100 border border-amber-600 font-black text-[9px] uppercase rounded-full tracking-wider shadow-lg flex items-center gap-1">
                                         <Sparkles size={10} className="text-amber-300 shrink-0" />
-                                        Bronze Credits Tag
+                                        Bronze Tier • R15 Off / Free Delivery
                                       </div>
                                     )}
-                                    {isOpen && isSilver && (
+                                    {isOpen && !hideCustomerBenefits && isSilver && (
                                       <div className="absolute top-4 left-4 z-10 px-3 py-1 bg-slate-200 text-slate-900 border border-slate-300 font-black text-[9px] uppercase rounded-full tracking-wider shadow-lg flex items-center gap-1">
                                         <Sparkles size={10} className="text-slate-700 shrink-0" />
-                                        Silver Credits Tag
+                                        Silver Tier • R15 Off / Free Delivery
                                       </div>
                                     )}
-                                    {isOpen && isGold && (
+                                    {isOpen && !hideCustomerBenefits && isGold && (
                                       <div className="absolute top-4 left-4 z-10 px-3 py-1 bg-amber-400 text-amber-950 border border-amber-300 font-black text-[9px] uppercase rounded-full tracking-wider shadow-lg flex items-center gap-1 animate-pulse">
                                         <Sparkles size={10} className="text-amber-950 shrink-0" />
-                                        Gold Credits Tag
+                                        Gold Tier • R15 Off / Free Delivery
                                       </div>
                                     )}
                                     {restaurant.imageUrl ? (
                                       <img 
                                         src={restaurant.imageUrl} 
                                         alt={restaurant.name} 
+                                        loading="lazy"
+                                        decoding="async"
                                         className={cn(
                                           "w-full h-full object-cover transition-transform duration-700",
                                           isOpen && "group-hover:scale-110"
@@ -2556,43 +5410,74 @@ export default function Order() {
                                         <Utensils size={48} />
                                       </div>
                                     )}
-                                    {!isOpen && (
-                                      <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/30 backdrop-blur-[1px]">
-                                        <div className="p-2.5 bg-red-500 rounded-full text-white mb-2 shadow-lg">
-                                          <Lock size={16} />
+                                    {!isOpen && (() => {
+                                      const closedInfo = getRestaurantOperatingStatus(restaurant);
+                                      return (
+                                        <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/45 backdrop-blur-[1px] px-3 text-center">
+                                          <div className="p-2.5 bg-red-500 rounded-full text-white mb-2 shadow-lg">
+                                            <Lock size={16} />
+                                          </div>
+                                          <span className="text-red-400 font-black uppercase tracking-widest text-[9px] drop-shadow-md">
+                                            Closed
+                                          </span>
+                                          {closedInfo.usesSchedule && (
+                                            <span className="text-white/85 font-bold text-[10px] mt-1 drop-shadow-md">
+                                              {closedInfo.nextChangeText}
+                                            </span>
+                                          )}
                                         </div>
-                                        <span className="text-red-500 font-black uppercase tracking-widest text-[9px] drop-shadow-md">Closed Today</span>
+                                      );
+                                    })()}
+                                    {isOpen && (restaurant.weatherEmergencyLockOrders || restaurant.weatherEmergencyDelayWarning) && (
+                                      <div className={cn(
+                                        "absolute top-4 right-4 z-10 px-2.5 py-1 rounded-full font-black text-[9px] uppercase tracking-wider shadow-lg flex items-center gap-1 border",
+                                        restaurant.weatherEmergencyLockOrders
+                                          ? "bg-red-600/90 text-white border-red-400/60"
+                                          : "bg-amber-500/95 text-stone-950 border-amber-300"
+                                      )}>
+                                        <CloudRain size={10} className="shrink-0" />
+                                        {restaurant.weatherEmergencyLockOrders ? 'Weather Lock' : 'Weather Delay'}
                                       </div>
                                     )}
                                     <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-transparent opacity-60 group-hover:opacity-40 transition-opacity" />
-                                    {isOpen && commPercentage === 18 && (
+                                    {isOpen && !hideCustomerBenefits && commPercentage >= 18 && (
                                       <motion.div
                                         initial={{ scale: 0.7, y: 12, opacity: 0 }}
                                         animate={{ scale: [0.7, 1.2, 1], y: [12, -6, 0], opacity: 1 }}
                                         transition={{ duration: 0.5, times: [0, 0.6, 1], ease: "easeOut" }}
                                         className="absolute bottom-2.5 left-2 right-2 z-10 text-center font-black text-[10px] uppercase tracking-wider text-slate-950 [text-shadow:_0_0_6px_#fff,_0_0_12px_#fff,_0_0_18px_#fff,_0_0_24px_#fff] pointer-events-none"
                                       >
-                                        R15.00 delivery discount on R190+ orders
+                                        R15.00 delivery discount on R120+ orders
                                       </motion.div>
                                     )}
-                                    {isOpen && commPercentage === 16 && (
+                                    {isOpen && !hideCustomerBenefits && commPercentage >= 16 && commPercentage < 18 && (
                                       <motion.div
                                         initial={{ scale: 0.7, y: 12, opacity: 0 }}
                                         animate={{ scale: [0.7, 1.2, 1], y: [12, -6, 0], opacity: 1 }}
                                         transition={{ duration: 0.5, times: [0, 0.6, 1], ease: "easeOut" }}
                                         className="absolute bottom-2.5 left-2 right-2 z-10 text-center font-black text-[10px] uppercase tracking-wider text-slate-950 [text-shadow:_0_0_6px_#fff,_0_0_12px_#fff,_0_0_18px_#fff,_0_0_24px_#fff] pointer-events-none"
                                       >
-                                        R15.00 delivery discount on R240+ orders
+                                        R15.00 delivery discount on R160+ orders
                                       </motion.div>
                                     )}
-                                    {isOpen && commPercentage === 13 && (
+                                    {isOpen && !hideCustomerBenefits && commPercentage >= 13 && commPercentage < 16 && (
                                       <motion.div
                                         initial={{ scale: 0.7, y: 12, opacity: 0 }}
                                         animate={{ scale: [0.7, 1.2, 1], y: [12, -6, 0], opacity: 1 }}
                                         transition={{ duration: 0.5, times: [0, 0.6, 1], ease: "easeOut" }}
                                         className="absolute bottom-2.5 left-2 right-2 z-10 text-center font-black text-[10px] uppercase tracking-wider text-slate-950 [text-shadow:_0_0_6px_#fff,_0_0_12px_#fff,_0_0_18px_#fff,_0_0_24px_#fff] pointer-events-none"
                                       >
-                                        R15.00 delivery discount on R300+ orders
+                                        R15.00 delivery discount on R220+ orders
+                                      </motion.div>
+                                    )}
+                                    {isOpen && !hideCustomerBenefits && commPercentage < 13 && commPercentage >= 10 && (
+                                      <motion.div
+                                        initial={{ scale: 0.7, y: 12, opacity: 0 }}
+                                        animate={{ scale: [0.7, 1.2, 1], y: [12, -6, 0], opacity: 1 }}
+                                        transition={{ duration: 0.5, times: [0, 0.6, 1], ease: "easeOut" }}
+                                        className="absolute bottom-2.5 left-2 right-2 z-10 text-center font-black text-[10px] uppercase tracking-wider text-slate-950 [text-shadow:_0_0_6px_#fff,_0_0_12px_#fff,_0_0_18px_#fff,_0_0_24px_#fff] pointer-events-none"
+                                      >
+                                        R15.00 delivery discount on R280+ orders
                                       </motion.div>
                                     )}
                                   </div>
@@ -2614,7 +5499,7 @@ export default function Order() {
                                       <div className="flex items-center gap-2 my-2.5 flex-wrap">
                                         <div className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-400/10 border border-amber-400/20 rounded-xl text-amber-400 text-[10px] font-extrabold">
                                           <Star size={11} className="fill-amber-400 text-amber-400 shrink-0" />
-                                          <span>{restaurant.rating ? restaurant.rating.toFixed(1) : '4.5'}</span>
+                                          <span>{formatRestaurantRating(restaurant)}</span>
                                           {restaurant.ratingCount && restaurant.ratingCount > 0 ? (
                                             <span className="text-amber-400/60 font-semibold text-[9px]">({restaurant.ratingCount})</span>
                                           ) : null}
@@ -2624,6 +5509,13 @@ export default function Order() {
                                           <MapPin size={11} className="text-primary shrink-0" />
                                           <span>{dist !== null ? `${dist.toFixed(1)} km away` : 'Distance N/A'}</span>
                                         </div>
+
+                                        {(restaurant.visibilityPerimeter ?? 6) >= 99999 && (
+                                          <div className="inline-flex items-center gap-1 px-2.5 py-1 bg-blue-500/15 border border-blue-500/25 rounded-xl text-blue-300 text-[10px] font-extrabold">
+                                            <Globe size={11} className="text-blue-400 shrink-0" />
+                                            <span>Global {dist !== null && dist > 6 ? '• In-Store Collection' : '• Worldwide'}</span>
+                                          </div>
+                                        )}
                                       </div>
 
                                       <p className="text-white/40 text-[10px] font-medium leading-relaxed line-clamp-2">
@@ -2631,7 +5523,7 @@ export default function Order() {
                                       </p>
 
                                       {/* Benefits Dropdown */}
-                                      {isOpen && (isBronze || isSilver || isGold || commPercentage === 13 || commPercentage === 16 || commPercentage === 18) && (
+                                      {isOpen && !hideCustomerBenefits && (isBronze || isSilver || isGold || commPercentage === 13 || commPercentage === 16 || commPercentage === 18) && (
                                         <details className="mt-3 group cursor-pointer" onClick={(e) => e.stopPropagation()}>
                                           <summary className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-400 hover:bg-amber-300 text-black font-black text-[10px] uppercase tracking-wider rounded-xl transition-all shadow-md list-none select-none">
                                             <Gift size={12} className="text-black shrink-0" />
@@ -2642,37 +5534,37 @@ export default function Order() {
                                             {isBronze && (
                                               <div className="flex items-start gap-1.5 text-black">
                                                 <span className="w-1.5 h-1.5 rounded-full bg-amber-800 mt-1 shrink-0" />
-                                                <span>order from R200+ worth of food and use your credits to get a free delivery with R15 discount on the delivery</span>
+                                                <span>Order from R220+ worth of food to get a R15 discount or free delivery</span>
                                               </div>
                                             )}
                                             {isSilver && (
                                               <div className="flex items-start gap-1.5 text-black">
                                                 <span className="w-1.5 h-1.5 rounded-full bg-slate-900 mt-1 shrink-0" />
-                                                <span>order from R150+ worth of food and use your credits to get a free delivery with R15 discount on the delivery</span>
+                                                <span>Order from R160+ worth of food to get a R15 discount or free delivery</span>
                                               </div>
                                             )}
                                             {isGold && (
                                               <div className="flex items-start gap-1.5 text-black">
                                                 <span className="w-1.5 h-1.5 rounded-full bg-amber-600 mt-1 shrink-0" />
-                                                <span>order from R110+ worth of food and use your credits to get a free delivery with R15 discount on the delivery</span>
+                                                <span>Order from R120+ worth of food to get a R15 discount or free delivery</span>
                                               </div>
                                             )}
                                             {commPercentage === 13 && (
                                               <div className="flex items-start gap-1.5 text-black">
                                                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 mt-1 shrink-0" />
-                                                <span>R5.00 delivery discount if batched with another order (R200+ subtotal)</span>
+                                                <span>R5.00 delivery discount if batched with another order (or R100+ subtotal)</span>
                                               </div>
                                             )}
                                             {commPercentage === 16 && (
                                               <div className="flex items-start gap-1.5 text-black">
                                                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 mt-1 shrink-0" />
-                                                <span>R5.00 delivery discount if batched with another order (R140+ subtotal)</span>
+                                                <span>R5.00 delivery discount if batched with another order (or R90+ subtotal)</span>
                                               </div>
                                             )}
                                             {commPercentage === 18 && (
                                               <div className="flex items-start gap-1.5 text-black">
                                                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 mt-1 shrink-0" />
-                                                <span>spend R100+ and get a R5.00 delivery discount if you order gets batched with another order for delivery</span>
+                                                <span>spend R80+ and get a R5.00 delivery discount if your order gets batched with another order for delivery</span>
                                               </div>
                                             )}
                                           </div>
@@ -2685,8 +5577,8 @@ export default function Order() {
                                         isOpen ? "text-primary" : "text-white/20"
                                       )}>{restaurant.category || "CATERING"}</span>
                                       <div className={cn(
-                                        "p-2 rounded-xl transition-all bg-white/5 text-white/40",
-                                        isOpen ? "group-hover:bg-primary group-hover:text-white" : "text-white/5"
+                                        "p-2 rounded-xl transition-all bg-white/5 group-hover:bg-primary group-hover:text-white",
+                                        isOpen ? "text-white/40" : "text-white/30"
                                       )}>
                                         <ArrowRight size={16} />
                                       </div>
@@ -2696,6 +5588,26 @@ export default function Order() {
                               );
                             })}
                           </div>
+                        ) : !hasLoadedRestaurants ? (
+                          <div className="text-center py-16 bg-white/5 border border-white/10 rounded-[2.5rem] p-8 flex flex-col items-center justify-center gap-3">
+                            <Loader2 className="animate-spin text-primary" size={32} />
+                            <p className="text-white/50 text-xs font-bold uppercase tracking-widest">
+                              Loading kitchens near you...
+                            </p>
+                            {isSlowRestaurantLoad && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setIsSlowRestaurantLoad(false);
+                                  setRestaurantRetryNonce(n => n + 1);
+                                }}
+                                className="mt-2 px-5 py-2 bg-primary/20 hover:bg-primary text-primary hover:text-white border border-primary/40 rounded-xl font-black text-[10px] uppercase tracking-widest transition-all cursor-pointer flex items-center gap-1.5"
+                              >
+                                <RefreshCw size={12} />
+                                <span>Retry Loading Kitchens</span>
+                              </button>
+                            )}
+                          </div>
                         ) : (
                           <div className="text-center py-16 bg-white/5 border border-white/10 rounded-[2.5rem] p-8">
                             <span className="text-4xl block mb-4">🏪</span>
@@ -2703,16 +5615,17 @@ export default function Order() {
                             <p className="text-white/45 text-xs max-w-sm mx-auto leading-relaxed">
                               We couldn't locate any restaurants matching your filters. Please try resetting variables.
                             </p>
-                            <button
-                              onClick={() => { setSearchQuery(''); setSelectedCuisine('all'); }}
-                              className="mt-6 px-6 py-2.5 bg-primary rounded-xl text-white font-black text-[10px] uppercase tracking-widest hover:opacity-90 transition-all cursor-pointer"
-                            >
-                              Reset filters
-                            </button>
+                            <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+                              <button
+                                onClick={() => { setSearchQuery(''); setSelectedCuisine('all'); }}
+                                className="px-6 py-2.5 bg-primary rounded-xl text-white font-black text-[10px] uppercase tracking-widest hover:opacity-90 transition-all cursor-pointer"
+                              >
+                                Reset filters
+                              </button>
+                            </div>
                           </div>
                         )}
                       </div>
-                    )}
                   </div>
 
                   {/* Right Column sticky Sidebar (Rendered if Cart has items) */}
@@ -2728,8 +5641,10 @@ export default function Order() {
 
                         <div className="space-y-4">
                           <div className="max-h-[250px] overflow-y-auto space-y-3 pr-1 custom-scrollbar">
-                            {cart.map((item) => (
-                              <div key={item.productId} className="flex justify-between items-center bg-white/5 p-3 rounded-2xl">
+                            {cart.map((item) => {
+                              const itemKey = item.cartItemId || item.productId;
+                              return (
+                              <div key={itemKey} className="flex justify-between items-center bg-white/5 p-3 rounded-2xl">
                                 <div className="flex-1 min-w-0 pr-2">
                                   <span className="block text-white font-bold text-[11px] truncate">{item.name}</span>
                                   {item.selectedAddOns && item.selectedAddOns.length > 0 && (
@@ -2743,17 +5658,18 @@ export default function Order() {
                                     </div>
                                   )}
                                   <div className="flex items-center gap-2.5 mt-1">
-                                    <button onClick={() => updateQuantity(item.productId, item.quantity - 1)} className="text-white/40 hover:text-white cursor-pointer"><Minus size={10} /></button>
+                                    <button onClick={() => updateQuantity(itemKey, item.quantity - 1)} className="text-white/40 hover:text-white cursor-pointer"><Minus size={10} /></button>
                                     <span className="text-white/80 font-mono text-[10px] font-bold">{item.quantity}</span>
-                                    <button onClick={() => updateQuantity(item.productId, item.quantity + 1)} className="text-white/40 hover:text-white cursor-pointer"><Plus size={10} /></button>
+                                    <button onClick={() => updateQuantity(itemKey, item.quantity + 1)} className="text-white/40 hover:text-white cursor-pointer"><Plus size={10} /></button>
                                   </div>
                                 </div>
                                 <div className="text-right shrink-0">
                                   <div className="text-white font-bold text-[11px]">{formatCurrency(item.price * item.quantity)}</div>
-                                  <button onClick={() => removeFromCart(item.productId)} className="text-red-400 hover:text-red-300 text-[9px] font-bold uppercase tracking-wider mt-1 block ml-auto cursor-pointer">Remove</button>
+                                  <button onClick={() => removeFromCart(itemKey)} className="text-red-400 hover:text-red-300 text-[9px] font-bold uppercase tracking-wider mt-1 block ml-auto cursor-pointer">Remove</button>
                                 </div>
                               </div>
-                            ))}
+                            );
+                            })}
                           </div>
 
                           <div className="pt-4 border-t border-white/10">
@@ -2785,58 +5701,557 @@ export default function Order() {
             {view === 'menu' && selectedRestaurant && (
               <div className="grid grid-cols-1 lg:grid-cols-4 gap-12 pb-8">
                 <div className="lg:col-span-3 space-y-8">
-                  {renderBatchCountdownBanner()}
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                    {filteredProducts.map((product) => (
-                      <div 
-                        key={product.id}
-                        className="bg-white/5 border border-white/10 rounded-3xl p-6 hover:bg-white/[0.08] transition-all flex flex-col justify-between"
-                      >
-                        <div className="flex gap-4">
-                          {product.imageUrl && (
-                            <div className="w-20 h-20 rounded-2xl overflow-hidden shrink-0 bg-white/5 relative">
-                              <img 
-                                src={product.imageUrl} 
-                                alt={product.name} 
-                                className="w-full h-full object-cover" 
-                                referrerPolicy="no-referrer" 
-                              />
-                              {getSaleInfo(product).isOnSale && (
-                                <div className="absolute top-0 right-0 bg-amber-500 text-amber-950 font-black text-[9px] uppercase tracking-tighter px-2 py-0.5 rounded-bl-lg shadow-md">
-                                  SALE
-                                </div>
-                              )}
+                  {(() => {
+                    const activeMenuRest = liveSelectedRestaurant || selectedRestaurant;
+                    const menuRestStatus = getRestaurantOperatingStatus(activeMenuRest);
+                    const hasWeatherLock = Boolean(activeMenuRest.weatherEmergencyLockOrders);
+                    const hasWeatherCars = Boolean(activeMenuRest.weatherEmergencyCarsOnly);
+                    const hasWeatherDelay = Boolean(activeMenuRest.weatherEmergencyDelayWarning);
+
+                    return (
+                      <>
+                        {!menuRestStatus.isOpen && (
+                          <div className="bg-red-500/15 border border-red-500/35 rounded-3xl p-5 flex items-center gap-4 shadow-xl">
+                            <div className="p-3 rounded-2xl bg-red-500/20 text-red-400 shrink-0 border border-red-500/30">
+                              <Clock size={22} />
                             </div>
-                          )}
-                          <div className="flex-1 min-w-0">
-                            <div className="flex items-start justify-between gap-2 mb-1">
-                              <h4 className="text-lg font-bold text-white leading-tight">{product.name}</h4>
-                              <ProductPriceBadge product={product} size="lg" />
+                            <div>
+                              <h4 className="text-sm font-black text-red-300 uppercase tracking-tight">
+                                {activeMenuRest.name} is Currently Closed
+                              </h4>
+                              <p className="text-xs text-red-200/85 font-medium mt-0.5">
+                                Today&apos;s Hours: {menuRestStatus.todayHoursText} • {menuRestStatus.nextChangeText}
+                              </p>
                             </div>
-                            <p className="text-[11px] text-white/40 line-clamp-2 leading-relaxed mb-2">{product.description}</p>
-                            <ProductSaleBanner product={product} />
+                          </div>
+                        )}
+
+                        {hasWeatherLock && (
+                          <div className="bg-red-500/15 border border-red-400/40 rounded-3xl p-5 flex items-center gap-4 shadow-xl">
+                            <div className="p-3 rounded-2xl bg-red-500/20 text-red-300 shrink-0 border border-red-400/30">
+                              <CloudRain size={22} />
+                            </div>
+                            <div>
+                              <h4 className="text-sm font-black text-red-300 uppercase tracking-tight">
+                                Ordering Temporarily Paused — Emergency Weather
+                              </h4>
+                              <p className="text-xs text-red-100/85 font-medium mt-0.5">
+                                You can browse all menus, while &quot;+ Add to Selection&quot; is temporarily locked by {activeMenuRest.name}.
+                              </p>
+                            </div>
+                          </div>
+                        )}
+
+                        {hasWeatherDelay && (
+                          <div className="bg-amber-500/15 border border-amber-400/45 rounded-3xl p-5 flex items-center gap-4 shadow-xl">
+                            <div className="p-3 rounded-2xl bg-amber-500/20 text-amber-300 shrink-0 border border-amber-400/35">
+                              <CloudRain size={22} className="animate-pulse" />
+                            </div>
+                            <div>
+                              <h4 className="text-sm font-black text-amber-300 uppercase tracking-tight">
+                                Bad Weather Delivery Delay Notice
+                              </h4>
+                              <p className="text-xs text-amber-100/90 font-medium mt-0.5">
+                                Order arrivals from {activeMenuRest.name} will be delayed due to bad weather. Thank you for your patience.
+                              </p>
+                            </div>
+                          </div>
+                        )}
+
+                        {hasWeatherCars && (
+                          <div className="bg-sky-500/15 border border-sky-400/40 rounded-3xl p-4 sm:p-5 flex items-center gap-4 shadow-xl">
+                            <div className="p-3 rounded-2xl bg-sky-500/20 text-sky-300 shrink-0 border border-sky-400/30">
+                              <Car size={22} />
+                            </div>
+                            <div>
+                              <h4 className="text-sm font-black text-sky-300 uppercase tracking-tight">
+                                Weather Mode: Only Cars Delivering
+                              </h4>
+                              <p className="text-xs text-sky-100/85 font-medium mt-0.5">
+                                For courier safety in bad weather, only car deliveries and vehicle rates apply regardless of distance.
+                              </p>
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
+                  {/* Delivery Verification Banner for direct menu link / QR code visitors */}
+                  {(() => {
+                    if (!user) {
+                      return (
+                        <div className="bg-gradient-to-r from-amber-500/20 via-amber-600/10 to-amber-500/20 border border-amber-500/30 rounded-3xl p-5 flex flex-col sm:flex-row items-center justify-between gap-4 shadow-xl">
+                          <div className="flex items-center gap-3.5">
+                            <div className="p-3 rounded-2xl bg-amber-500/20 text-amber-400 shrink-0 border border-amber-500/30">
+                              <Lock size={22} />
+                            </div>
+                            <div>
+                              <h4 className="text-sm font-black text-amber-200 uppercase tracking-tight">Sign In Required to Verify Delivery & Order</h4>
+                              <p className="text-xs text-amber-200/80 font-medium">Please sign in or create an account to check if your location is within {selectedRestaurant.name}'s delivery area and add items to your cart.</p>
+                            </div>
+                          </div>
+                          <button
+                            onClick={() => navigate(`/login?redirect=${encodeURIComponent(`/order?restaurantId=${selectedRestaurant.id}`)}`)}
+                            className="px-5 py-3 rounded-xl bg-primary hover:bg-primary/90 text-white font-bold text-xs shadow-lg transition-all shrink-0 cursor-pointer flex items-center gap-2"
+                          >
+                            <LogIn size={16} />
+                            Sign In or Register
+                          </button>
+                        </div>
+                      );
+                    }
+
+                    const activeLoc = effectiveDeliveryLocation || profile?.location;
+                    const dist = (activeLoc?.lat && activeLoc?.lng && selectedRestaurant.lat && selectedRestaurant.lng)
+                      ? getDistance(activeLoc.lat, activeLoc.lng, selectedRestaurant.lat, selectedRestaurant.lng)
+                      : null;
+                    const maxRadius = selectedRestaurant.visibilityPerimeter ?? 6;
+                    const isGlobal = maxRadius >= 99999;
+
+                    // Global Visibility: Accessible worldwide with In-Store Collection if over 6km
+                    if (isGlobal && (dist === null || dist > 6)) {
+                      return (
+                        <div className="bg-amber-500/10 border border-amber-500/30 rounded-3xl p-5 flex flex-col sm:flex-row items-center justify-between gap-4 shadow-xl">
+                          <div className="flex items-center gap-3.5">
+                            <div className="p-3 rounded-2xl bg-amber-500/20 text-amber-400 shrink-0 border border-amber-500/30">
+                              <Store size={22} />
+                            </div>
+                            <div>
+                              <div className="flex items-center gap-2">
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-300 font-extrabold text-[9px] uppercase tracking-wider border border-blue-500/30">
+                                  <Globe size={10} />
+                                  Global Ordering Enabled
+                                </span>
+                                <h4 className="text-sm font-black text-amber-300 uppercase tracking-tight">
+                                  In-Store Collection {dist !== null ? `(${dist.toFixed(1)} km away)` : ''}
+                                </h4>
+                              </div>
+                              <p className="text-xs text-amber-200/90 font-medium mt-1">
+                                not eligible for delivery because your location is over 6km of the restaurant
+                              </p>
+                              <p className="text-xs font-bold text-white mt-1 flex items-center gap-1.5">
+                                <MapPin size={13} className="text-amber-400 shrink-0" />
+                                <span>collect your food at this location: <strong className="text-amber-300 underline">{selectedRestaurant.address || selectedRestaurant.name || 'Restaurant Premises'}</strong></span>
+                              </p>
+                              <p className="text-[10px] font-bold text-amber-300/80 mt-1">
+                                Payment does not include a delivery fee. Only includes a {formatCurrency(serviceFee)} service fee.
+                              </p>
+                            </div>
+                          </div>
+                          <div className="flex flex-col sm:flex-row items-end sm:items-center gap-2 shrink-0">
+                            <button
+                              onClick={() => openFullScreenMap()}
+                              className="px-3.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-stone-300 font-bold text-xs transition-all shrink-0 cursor-pointer flex items-center gap-1.5"
+                            >
+                              <MapPin size={13} />
+                              {activeLoc?.address ? 'Update Location' : 'Set Location'}
+                            </button>
                           </div>
                         </div>
-                        <button
-                          disabled={!isRestaurantOpen(selectedRestaurant)}
-                          onClick={() => handleOpenCustomizeModal(product, selectedRestaurant)}
-                          className="mt-6 w-full py-3 bg-white/10 hover:bg-primary disabled:hover:bg-white/5 disabled:opacity-30 disabled:cursor-not-allowed text-white font-black text-[10px] uppercase tracking-[0.2em] rounded-2xl transition-all flex items-center justify-center gap-2 cursor-pointer"
-                        >
-                          {!isRestaurantOpen(selectedRestaurant) ? (
-                            <>
-                              <Lock size={14} />
-                              Restaurant Closed
-                            </>
-                          ) : (
-                            <>
-                              <Plus size={14} />
-                              Add to Selection
-                            </>
+                      );
+                    }
+
+                    if (!isGlobal && dist !== null && dist > maxRadius) {
+                      return (
+                        <div className="bg-red-500/10 border border-red-500/30 rounded-3xl p-5 flex flex-col sm:flex-row items-center justify-between gap-4 shadow-xl">
+                          <div className="flex items-center gap-3.5">
+                            <div className="p-3 rounded-2xl bg-red-500/20 text-red-400 shrink-0 border border-red-500/30">
+                              <AlertCircle size={22} />
+                            </div>
+                            <div>
+                              <h4 className="text-sm font-black text-red-300 uppercase tracking-tight">Outside Delivery Area ({dist.toFixed(1)} km away)</h4>
+                              <p className="text-xs text-red-200/80 font-medium">{selectedRestaurant.name} delivers within {maxRadius} km of their outlet. Food items cannot be added for delivery to this location.</p>
+                            </div>
+                          </div>
+                          <button
+                            onClick={() => openFullScreenMap()}
+                            className="px-4 py-2.5 rounded-xl bg-red-500/20 hover:bg-red-500/30 border border-red-500/40 text-red-200 font-bold text-xs transition-all shrink-0 cursor-pointer flex items-center gap-2"
+                          >
+                            <MapPin size={14} />
+                            Change Delivery Address
+                          </button>
+                        </div>
+                      );
+                    }
+
+                    if (dist !== null && (dist <= maxRadius || (isGlobal && dist <= 6))) {
+                      return (
+                        <div className="bg-emerald-500/10 border border-emerald-500/20 rounded-2xl p-4 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
+                          <div className="flex items-center gap-3 text-emerald-300 font-extrabold">
+                            <ShieldCheck size={20} className="text-emerald-400 shrink-0" />
+                            <span>Eligible for Delivery! Your active location is {dist.toFixed(1)} km from {selectedRestaurant.name}{isGlobal ? ' (Within 6 km local delivery zone)' : ` (Max radius ${maxRadius} km)`}.</span>
+                          </div>
+                          <button
+                            onClick={() => openFullScreenMap()}
+                            className="text-xs text-emerald-400 hover:underline font-bold flex items-center gap-1.5 shrink-0 bg-emerald-500/20 px-3 py-1.5 rounded-xl border border-emerald-500/30 cursor-pointer"
+                          >
+                            <MapPin size={14} />
+                            {activeLoc?.address ? 'Change Address' : 'Location Set'}
+                          </button>
+                        </div>
+                      );
+                    }
+
+                    return null;
+                  })()}
+
+                  {renderBatchCountdownBanner()}
+
+                    <div className="space-y-6">
+                      {restaurantMenus.length > 0 && !selectedMenuId ? (
+                        /* Dedicated Menu Category Selection Page */
+                        <div className="grid grid-cols-2 md:grid-cols-3 gap-4 sm:gap-6">
+                          {restaurantMenus.map((menu) => {
+                            const itemCount = menuProductCounts[menu.id] ?? 0;
+                            const menuAvail = getMenuPageAvailability(menu);
+                            return (
+                              <button
+                                key={menu.id}
+                                type="button"
+                                onClick={() => setSelectedMenuId(menu.id)}
+                                className={cn(
+                                  "group relative aspect-square text-left rounded-[2rem] p-5 sm:p-6 transition-all flex flex-col justify-between overflow-hidden shadow-lg border cursor-pointer",
+                                  menuAvail.isAvailable
+                                    ? "bg-white/5 hover:bg-white/[0.09] border-white/10 hover:border-primary/50 hover:shadow-primary/10"
+                                    : "bg-white/[0.04] hover:bg-white/[0.08] border-amber-500/30 hover:border-amber-400/60 opacity-85"
+                                )}
+                              >
+                                <div className="flex items-start justify-between gap-2 w-full">
+                                  {menu.imageUrl ? (
+                                    <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl overflow-hidden shrink-0 bg-white/5 border border-white/10 shadow-md">
+                                      <img
+                                        src={menu.imageUrl}
+                                        alt={menu.name}
+                                        className={cn(
+                                          "w-full h-full object-cover transition-transform duration-300",
+                                          menuAvail.isAvailable ? "group-hover:scale-105" : "grayscale-[40%]"
+                                        )}
+                                        referrerPolicy="no-referrer"
+                                      />
+                                    </div>
+                                  ) : (
+                                    <div className={cn(
+                                      "w-16 h-16 sm:w-20 sm:h-20 rounded-2xl border flex items-center justify-center text-3xl sm:text-4xl shrink-0 transition-transform duration-300",
+                                      menuAvail.isAvailable
+                                        ? "bg-primary/15 border-primary/25 group-hover:scale-105"
+                                        : "bg-white/5 border-white/10"
+                                    )}>
+                                      {menu.emoji || '🍽️'}
+                                    </div>
+                                  )}
+                                  <div className="flex flex-col items-end gap-1.5 shrink-0">
+                                    <span className="text-[10px] sm:text-[11px] font-black uppercase tracking-widest text-white/80 bg-white/10 border border-white/15 px-2.5 py-1 rounded-xl">
+                                      {!isSelectedRestaurantProductsLoaded && itemCount === 0
+                                        ? 'Loading...'
+                                        : `${itemCount} ${itemCount === 1 ? 'Dish' : 'Dishes'}`}
+                                    </span>
+                                    {menuAvail.hasSchedule && (
+                                      <span className={cn(
+                                        "text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded-lg border flex items-center gap-1",
+                                        menuAvail.isAvailable
+                                          ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                                          : "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                                      )}>
+                                        <Clock size={9} />
+                                        {menuAvail.windowLabel}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+
+                                <div className="flex items-end justify-between gap-2 w-full mt-4">
+                                  <div className="min-w-0">
+                                    <h3 className={cn(
+                                      "text-base sm:text-xl font-black uppercase italic tracking-tight leading-tight line-clamp-2 transition-colors",
+                                      menuAvail.isAvailable ? "text-white group-hover:text-primary" : "text-white/70"
+                                    )}>
+                                      {menu.name}
+                                    </h3>
+                                    {!menuAvail.isAvailable ? (
+                                      <p className="text-[11px] sm:text-xs font-bold text-amber-300 line-clamp-2 mt-1 leading-snug">
+                                        {menuAvail.statusLabel}
+                                      </p>
+                                    ) : menu.description ? (
+                                      <p className="text-[11px] sm:text-xs text-white/50 line-clamp-2 mt-1 leading-snug">
+                                        {menu.description}
+                                      </p>
+                                    ) : null}
+                                  </div>
+                                  <div className={cn(
+                                    "p-2.5 rounded-2xl transition-all shrink-0",
+                                    menuAvail.isAvailable
+                                      ? "bg-white/5 text-white/50 group-hover:bg-primary group-hover:text-white"
+                                      : "bg-amber-500/15 text-amber-300 border border-amber-500/30"
+                                  )}>
+                                    {menuAvail.isAvailable ? <ArrowRight size={18} /> : <Lock size={16} />}
+                                  </div>
+                                </div>
+                              </button>
+                            );
+                          })}
+
+                          {unassignedMenuProducts.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setSelectedMenuId('unassigned')}
+                              className="group relative aspect-square text-left bg-amber-500/10 hover:bg-amber-500/15 border border-amber-400/25 hover:border-amber-400/60 rounded-[2rem] p-5 sm:p-6 transition-all flex flex-col justify-between overflow-hidden cursor-pointer shadow-lg hover:shadow-amber-500/10"
+                            >
+                              <div className="flex items-start justify-between gap-2 w-full">
+                                <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-amber-500/20 border border-amber-400/30 flex items-center justify-center text-3xl sm:text-4xl shrink-0 group-hover:scale-105 transition-transform duration-300">
+                                  ✨
+                                </div>
+                                <span className="text-[10px] sm:text-[11px] font-black uppercase tracking-widest text-amber-200 bg-amber-500/20 border border-amber-400/30 px-2.5 py-1 rounded-xl shrink-0">
+                                  {unassignedMenuProducts.length} {unassignedMenuProducts.length === 1 ? 'Dish' : 'Dishes'}
+                                </span>
+                              </div>
+
+                              <div className="flex items-end justify-between gap-2 w-full mt-4">
+                                <div className="min-w-0">
+                                  <h3 className="text-base sm:text-xl font-black text-amber-200 uppercase italic tracking-tight leading-tight line-clamp-2 group-hover:text-amber-100 transition-colors">
+                                    More Specials
+                                  </h3>
+                                  <p className="text-[11px] sm:text-xs text-amber-200/60 line-clamp-2 mt-1 leading-snug">
+                                    Signature specials &amp; extras
+                                  </p>
+                                </div>
+                                <div className="p-2.5 rounded-2xl bg-amber-500/20 text-amber-200 group-hover:bg-amber-500 group-hover:text-stone-950 transition-all shrink-0">
+                                  <ArrowRight size={18} />
+                                </div>
+                              </div>
+                            </button>
                           )}
-                        </button>
-                      </div>
-                    ))}
-                  </div>
+                        </div>
+                      ) : (
+                        <>
+                          {restaurantMenus.length > 0 && (
+                            <div className="space-y-4">
+                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white/5 border border-white/10 rounded-3xl p-4 sm:p-5">
+                                <div className="flex items-center gap-3.5 min-w-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelectedMenuId(null)}
+                                    className="p-2.5 rounded-2xl bg-white/5 hover:bg-white/10 border border-white/10 text-white/70 hover:text-white transition-all shrink-0 cursor-pointer flex items-center gap-1.5 text-xs font-bold"
+                                    title="Back to Menu Categories"
+                                  >
+                                    <ArrowLeft size={16} />
+                                    <span>Categories</span>
+                                  </button>
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-2">
+                                      <span className="text-xl">
+                                        {activeSelectedMenu ? (activeSelectedMenu.emoji || '🍽️') : '✨'}
+                                      </span>
+                                      <h2 className="text-xl font-black text-white uppercase italic tracking-tight truncate">
+                                        {activeSelectedMenu
+                                          ? activeSelectedMenu.name
+                                          : 'More Specials'}
+                                      </h2>
+                                    </div>
+                                    {activeSelectedMenu?.description && (
+                                      <p className="text-xs text-white/50 line-clamp-1 mt-0.5">{activeSelectedMenu.description}</p>
+                                    )}
+                                  </div>
+                                </div>
+                                <span className="text-[11px] font-black uppercase tracking-widest text-indigo-300 bg-indigo-500/15 border border-indigo-400/25 px-3 py-1.5 rounded-xl shrink-0 self-start sm:self-center">
+                                  {!isSelectedRestaurantProductsLoaded && filteredProducts.length === 0
+                                    ? 'Loading menu...'
+                                    : `${filteredProducts.length} ${filteredProducts.length === 1 ? 'Item' : 'Items'}`}
+                                </span>
+                              </div>
+
+                              {/* Quick switcher tabs between dedicated menu categories */}
+                              <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar">
+                                {restaurantMenus.map((menu) => {
+                                  const tabAvail = getMenuPageAvailability(menu);
+                                  return (
+                                    <button
+                                      key={menu.id}
+                                      type="button"
+                                      onClick={() => setSelectedMenuId(menu.id)}
+                                      title={tabAvail.statusLabel}
+                                      className={cn(
+                                        "px-3.5 py-2 rounded-2xl text-xs font-black uppercase tracking-wider border transition-all shrink-0 flex items-center gap-1.5 cursor-pointer",
+                                        selectedMenuId === menu.id
+                                          ? !tabAvail.isAvailable
+                                            ? "bg-amber-600/80 text-white border-amber-400 shadow-md"
+                                            : "bg-primary text-white border-primary shadow-md"
+                                          : !tabAvail.isAvailable
+                                            ? "bg-white/5 text-white/55 border-amber-500/25 hover:text-white hover:bg-white/10"
+                                            : "bg-white/5 text-white/60 border-white/10 hover:text-white hover:bg-white/10"
+                                      )}
+                                    >
+                                      <span>{menu.emoji || '🍽️'}</span>
+                                      <span>{menu.name}</span>
+                                      {!tabAvail.isAvailable && <Lock size={11} className="text-amber-400" />}
+                                    </button>
+                                  );
+                                })}
+                                {unassignedMenuProducts.length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelectedMenuId('unassigned')}
+                                    className={cn(
+                                      "px-3.5 py-2 rounded-2xl text-xs font-black uppercase tracking-wider border transition-all shrink-0 cursor-pointer",
+                                      selectedMenuId === 'unassigned'
+                                        ? "bg-amber-600 text-white border-amber-400 shadow-md"
+                                        : "bg-white/5 text-white/60 border-white/10 hover:text-white hover:bg-white/10"
+                                    )}
+                                  >
+                                    ✨ More Specials
+                                  </button>
+                                )}
+                              </div>
+
+                              {(() => {
+                                if (!activeSelectedMenu) return null;
+                                const activeMenuAvail = getMenuPageAvailability(activeSelectedMenu);
+                                if (!activeMenuAvail.hasSchedule) return null;
+                                return (
+                                  <div className={cn(
+                                    "rounded-2xl px-4 py-3 border flex items-center gap-3 text-xs font-bold",
+                                    activeMenuAvail.isAvailable
+                                      ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-300"
+                                      : "bg-amber-500/15 border-amber-500/35 text-amber-200"
+                                  )}>
+                                    {activeMenuAvail.isAvailable ? <Clock size={16} className="shrink-0" /> : <Lock size={16} className="shrink-0 text-amber-400" />}
+                                    <span>
+                                      {activeMenuAvail.isAvailable
+                                        ? `${activeSelectedMenu.name} menu is open now (${activeMenuAvail.windowLabel}).`
+                                        : `${activeSelectedMenu.name} menu is currently locked. Available daily from ${activeMenuAvail.startTime} until ${activeMenuAvail.endTime}.`}
+                                    </span>
+                                  </div>
+                                );
+                              })()}
+                            </div>
+                          )}
+
+                          {filteredProducts.length === 0 ? (
+                            !isSelectedRestaurantProductsLoaded ? (
+                              <div className="space-y-4">
+                                <div className="bg-white/5 border border-white/10 rounded-3xl p-8 text-center space-y-2.5">
+                                  <Loader2 size={28} className="mx-auto text-[#f58220] animate-spin" />
+                                  <h3 className="text-base font-black text-white uppercase italic">Loading menu...</h3>
+                                  <p className="text-xs text-white/50">Fetching fresh dishes and prices for {liveSelectedRestaurant.name}.</p>
+                                </div>
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                                  {[0, 1, 2, 3].map((idx) => (
+                                    <div
+                                      key={idx}
+                                      className="bg-white/5 border border-white/10 rounded-3xl p-6 animate-pulse flex gap-4"
+                                    >
+                                      <div className="w-20 h-20 rounded-2xl bg-white/10 shrink-0" />
+                                      <div className="flex-1 space-y-3 py-1">
+                                        <div className="h-4 bg-white/10 rounded-lg w-2/3" />
+                                        <div className="h-3 bg-white/10 rounded-lg w-full" />
+                                        <div className="h-4 bg-white/10 rounded-lg w-1/3" />
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="bg-white/5 border border-dashed border-white/15 rounded-3xl p-12 text-center space-y-3">
+                                <Utensils size={36} className="mx-auto text-white/25" />
+                                <h3 className="text-lg font-black text-white uppercase italic">No Dishes Available Yet</h3>
+                                <p className="text-xs text-white/50">
+                                  {restaurantMenus.length > 0 && selectedMenuId
+                                    ? 'No dishes have been added to this category yet.'
+                                    : 'This kitchen has not listed any dishes yet.'}
+                                </p>
+                                {restaurantMenus.length > 0 && selectedMenuId && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelectedMenuId(null)}
+                                    className="mt-2 inline-flex items-center gap-2 px-5 py-2.5 bg-primary text-white rounded-2xl text-xs font-black uppercase tracking-wider cursor-pointer"
+                                  >
+                                    <ArrowLeft size={14} />
+                                    All Categories
+                                  </button>
+                                )}
+                              </div>
+                            )
+                          ) : (
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                              {filteredProducts.map((product) => (
+                                <div 
+                                  key={product.id}
+                                  className="bg-white/5 border border-white/10 rounded-3xl p-6 hover:bg-white/[0.08] transition-all flex flex-col justify-between"
+                                >
+                                  <div className="flex gap-4">
+                                    {product.imageUrl && (
+                                      <div className="w-20 h-20 rounded-2xl overflow-hidden shrink-0 bg-white/5 relative">
+                                        <img 
+                                          src={product.imageUrl} 
+                                          alt={product.name} 
+                                          className="w-full h-full object-cover" 
+                                          referrerPolicy="no-referrer" 
+                                        />
+                                        {getSaleInfo(product).isOnSale && (
+                                          <div className="absolute top-0 right-0 bg-amber-500 text-amber-950 font-black text-[9px] uppercase tracking-tighter px-2 py-0.5 rounded-bl-lg shadow-md">
+                                            SALE
+                                          </div>
+                                        )}
+                                      </div>
+                                    )}
+                                    <div className="flex-1 min-w-0">
+                                      <div className="flex items-start justify-between gap-2 mb-1">
+                                        <div className="flex items-center gap-2 min-w-0">
+                                          <h4 className="text-lg font-bold text-white leading-tight">{product.name}</h4>
+                                          {isProductAdultOnly(product) && (
+                                            <span className="px-2 py-0.5 bg-red-600 text-white font-black text-[10px] rounded-md uppercase shrink-0 shadow-sm">
+                                              +18
+                                            </span>
+                                          )}
+                                        </div>
+                                        <ProductPriceBadge product={product} size="lg" />
+                                      </div>
+                                      <p className="text-[11px] text-white/40 line-clamp-2 leading-relaxed mb-2">{product.description}</p>
+                                      <ProductSaleBanner product={product} />
+                                    </div>
+                                  </div>
+                                  {(() => {
+                                    const targetRest = liveSelectedRestaurant || selectedRestaurant;
+                                    const restOpen = isRestaurantOpen(targetRest);
+                                    const isWeatherLocked = Boolean(targetRest?.weatherEmergencyLockOrders);
+                                    const prodMenuAvail = getProductMenuAvailability(product, targetRest);
+                                    const canSelectItem = restOpen && !isWeatherLocked && prodMenuAvail.isAvailable;
+                                    return (
+                                      <button
+                                        disabled={!canSelectItem}
+                                        onClick={() => handleOpenCustomizeModal(product, targetRest)}
+                                        className="mt-6 w-full py-3 bg-white/10 hover:bg-primary disabled:hover:bg-white/5 disabled:opacity-30 disabled:cursor-not-allowed text-white font-black text-[10px] uppercase tracking-[0.2em] rounded-2xl transition-all flex items-center justify-center gap-2 cursor-pointer"
+                                      >
+                                        {!restOpen ? (
+                                          <>
+                                            <Lock size={14} />
+                                            Restaurant Closed
+                                          </>
+                                        ) : isWeatherLocked ? (
+                                          <>
+                                            <CloudRain size={14} />
+                                            Paused • Weather Lock
+                                          </>
+                                        ) : !prodMenuAvail.isAvailable ? (
+                                          <>
+                                            <Clock size={14} />
+                                            Locked • {prodMenuAvail.windowLabel}
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Plus size={14} />
+                                            Add to Selection
+                                          </>
+                                        )}
+                                      </button>
+                                    );
+                                  })()}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
                 </div>
 
                 <div className="lg:col-span-1">
@@ -2998,8 +6413,10 @@ export default function Order() {
 
                         {/* Cart List */}
                         <div className="flex-1 overflow-y-auto space-y-3 mb-6 pr-1 custom-scrollbar">
-                          {cart.map((item) => (
-                            <div key={item.productId} className="flex justify-between items-center bg-white/[0.03] p-3 rounded-2xl border border-white/5">
+                          {cart.map((item) => {
+                            const itemKey = item.cartItemId || item.productId;
+                            return (
+                            <div key={itemKey} className="flex justify-between items-center bg-white/[0.03] p-3 rounded-2xl border border-white/5">
                               <div className="flex items-center gap-3 flex-1 min-w-0">
                                 {item.imageUrl && (
                                   <img src={item.imageUrl} alt="" className="w-11 h-11 rounded-xl object-cover shrink-0 border border-white/5" referrerPolicy="no-referrer" />
@@ -3018,14 +6435,14 @@ export default function Order() {
                                   )}
                                   <div className="flex items-center gap-2 mt-1">
                                     <button
-                                      onClick={() => updateQuantity(item.productId, item.quantity - 1)}
+                                      onClick={() => updateQuantity(itemKey, item.quantity - 1)}
                                       className="w-6 h-6 rounded-lg bg-white/5 hover:bg-white/10 text-white/60 hover:text-white flex items-center justify-center transition-all cursor-pointer border border-white/5"
                                     >
                                       <Minus size={10} />
                                     </button>
                                     <span className="text-white/80 font-mono text-[10px] font-bold min-w-[14px] text-center">{item.quantity}</span>
                                     <button
-                                      onClick={() => updateQuantity(item.productId, item.quantity + 1)}
+                                      onClick={() => updateQuantity(itemKey, item.quantity + 1)}
                                       className="w-6 h-6 rounded-lg bg-white/5 hover:bg-white/10 text-white/60 hover:text-white flex items-center justify-center transition-all cursor-pointer border border-white/5"
                                     >
                                       <Plus size={10} />
@@ -3038,14 +6455,15 @@ export default function Order() {
                                   <div className="text-white font-black text-xs">{formatCurrency(item.price * item.quantity)}</div>
                                 </div>
                                 <button
-                                  onClick={() => removeFromCart(item.productId)}
+                                  onClick={() => removeFromCart(itemKey)}
                                   className="p-1.5 bg-red-500/10 hover:bg-red-500/20 text-red-400 hover:text-red-300 rounded-lg transition-all cursor-pointer"
                                 >
                                   <Trash2 size={12} />
                                 </button>
                               </div>
                             </div>
-                          ))}
+                          );
+                          })}
                         </div>
 
                         {/* Footer Totals & Action */}
@@ -3086,8 +6504,10 @@ export default function Order() {
                   <section>
                     <h2 className="text-white/30 font-black uppercase tracking-[0.3em] text-[10px] mb-6">1. Review Your Order</h2>
                     <div className="bg-white/5 border border-white/10 rounded-[2.5rem] overflow-hidden">
-                      {cart.map((item, idx) => (
-                        <div key={item.productId} className={`p-8 flex items-center justify-between ${idx !== cart.length - 1 ? 'border-b border-white/10' : ''}`}>
+                      {cart.map((item, idx) => {
+                        const itemKey = item.cartItemId || item.productId;
+                        return (
+                        <div key={itemKey} className={`p-8 flex items-center justify-between ${idx !== cart.length - 1 ? 'border-b border-white/10' : ''}`}>
                           <div className="flex items-center gap-6">
                             {item.imageUrl && (
                               <div className="w-16 h-16 rounded-2xl overflow-hidden hidden sm:block">
@@ -3109,19 +6529,154 @@ export default function Order() {
                               <p className="text-primary font-black text-xs uppercase tracking-widest">{formatCurrency(item.price)} each</p>
                             </div>
                           </div>
-                          <div className="flex items-center gap-8">
+                          <div className="flex items-center gap-4 sm:gap-8">
                             <div className="flex items-center bg-white/5 rounded-2xl p-2 px-4 gap-4">
-                              <button onClick={() => updateQuantity(item.productId, item.quantity - 1)} className="text-white/40 hover:text-white"><Minus size={16} /></button>
+                              <button onClick={() => updateQuantity(itemKey, item.quantity - 1)} className="text-white/40 hover:text-white cursor-pointer"><Minus size={16} /></button>
                               <span className="text-white font-mono font-bold text-lg">{item.quantity}</span>
-                              <button onClick={() => updateQuantity(item.productId, item.quantity + 1)} className="text-white/40 hover:text-white"><Plus size={16} /></button>
+                              <button onClick={() => updateQuantity(itemKey, item.quantity + 1)} className="text-white/40 hover:text-white cursor-pointer"><Plus size={16} /></button>
                             </div>
-                            <div className="text-right min-w-[100px]">
+                            <div className="text-right min-w-[100px] flex items-center gap-3">
                               <div className="text-white font-black text-xl">{formatCurrency(item.price * item.quantity)}</div>
+                              <button 
+                                onClick={() => removeFromCart(itemKey)} 
+                                className="p-2 bg-red-500/10 hover:bg-red-500/20 text-red-400 hover:text-red-300 rounded-xl transition-all cursor-pointer"
+                                title="Remove item"
+                              >
+                                <Trash2 size={16} />
+                              </button>
                             </div>
                           </div>
                         </div>
-                      ))}
+                      );
+                      })}
                     </div>
+                  </section>
+
+                  <section className="bg-white/5 border border-white/10 rounded-[2.5rem] p-8 space-y-5">
+                    <div className="flex items-center justify-between gap-4 flex-wrap">
+                      <div>
+                        <h2 className="text-white/30 font-black uppercase tracking-[0.3em] text-[10px] mb-1">2. Choose Pick Up or Delivery</h2>
+                        <p className="text-xs text-white/60 font-medium">
+                          Select how you would like to receive your order. A delivery fee is only added if you choose delivery.
+                        </p>
+                      </div>
+                      {fulfillmentChoice && (
+                        <span className={cn(
+                          "px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-wider border",
+                          isPickupOrder
+                            ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-300"
+                            : "bg-primary/15 border-primary/30 text-primary"
+                        )}>
+                          {isPickupOrder ? 'Pick Up Selected (R0.00 Delivery Fee)' : 'Delivery Selected'}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <button
+                        type="button"
+                        disabled={isGlobalCollectionOrder}
+                        onClick={() => {
+                          setFulfillmentChoice('delivery');
+                          setPickupDeliveryValidationError(null);
+                        }}
+                        className={cn(
+                          "p-5 rounded-3xl border-2 text-left transition-all flex flex-col justify-between gap-3 cursor-pointer",
+                          isGlobalCollectionOrder
+                            ? "bg-white/[0.02] border-white/10 opacity-45 cursor-not-allowed"
+                            : fulfillmentChoice === 'delivery'
+                            ? "bg-primary/15 border-primary shadow-xl shadow-primary/15"
+                            : "bg-black/40 border-white/10 hover:border-white/25"
+                        )}
+                      >
+                        <div className="flex items-center justify-between gap-3 w-full">
+                          <div className="flex items-center gap-3">
+                            <div className={cn(
+                              "w-11 h-11 rounded-2xl flex items-center justify-center shrink-0",
+                              fulfillmentChoice === 'delivery' && !isGlobalCollectionOrder
+                                ? "bg-primary text-white"
+                                : "bg-white/10 text-white/70"
+                            )}>
+                              <Navigation size={20} />
+                            </div>
+                            <div>
+                              <div className="text-sm font-black uppercase tracking-wide text-white">Delivery</div>
+                              <div className="text-[11px] text-white/50 font-medium">Delivered to your door</div>
+                            </div>
+                          </div>
+                          <span className={cn(
+                            "text-xs font-black font-mono px-2.5 py-1 rounded-xl border",
+                            isGlobalCollectionOrder
+                              ? "border-white/10 text-white/40"
+                              : fulfillmentChoice === 'delivery'
+                              ? "bg-primary/20 border-primary/40 text-primary"
+                              : "bg-white/5 border-white/10 text-white/70"
+                          )}>
+                            {isGlobalCollectionOrder
+                              ? 'Over 6km'
+                              : isCalculatingFee && osmDistance === null
+                              ? 'Calc...'
+                              : `+${formatCurrency(estimatedDeliveryFee)}`}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-white/55 leading-snug">
+                          {isGlobalCollectionOrder
+                            ? 'Your location is over 6 km away. Only in-store pick up is available.'
+                            : (effectiveDeliveryLocation?.address || profile?.location?.address)
+                            ? `Deliver to: ${effectiveDeliveryLocation?.address || profile?.location?.address}`
+                            : 'You can set or confirm your delivery address before paying.'}
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFulfillmentChoice('pickup');
+                          setPickupDeliveryValidationError(null);
+                        }}
+                        className={cn(
+                          "p-5 rounded-3xl border-2 text-left transition-all flex flex-col justify-between gap-3 cursor-pointer",
+                          isPickupOrder
+                            ? "bg-emerald-500/15 border-emerald-500 shadow-xl shadow-emerald-500/15"
+                            : "bg-black/40 border-white/10 hover:border-white/25"
+                        )}
+                      >
+                        <div className="flex items-center justify-between gap-3 w-full">
+                          <div className="flex items-center gap-3">
+                            <div className={cn(
+                              "w-11 h-11 rounded-2xl flex items-center justify-center shrink-0",
+                              isPickupOrder
+                                ? "bg-emerald-500 text-stone-950"
+                                : "bg-white/10 text-white/70"
+                            )}>
+                              <Store size={20} />
+                            </div>
+                            <div>
+                              <div className="text-sm font-black uppercase tracking-wide text-white">Pick Up</div>
+                              <div className="text-[11px] text-white/50 font-medium">Collect directly at store</div>
+                            </div>
+                          </div>
+                          <span className={cn(
+                            "text-xs font-black font-mono px-2.5 py-1 rounded-xl border",
+                            isPickupOrder
+                              ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-300"
+                              : "bg-white/5 border-white/10 text-emerald-400"
+                          )}>
+                            R0.00 fee
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-white/55 leading-snug">
+                          Pick up at: {targetRestaurantForOrder?.address || targetRestaurantForOrder?.name || 'Restaurant counter'}. We&apos;ll notify you when it&apos;s ready!
+                        </div>
+                      </button>
+                    </div>
+
+                    {pickupDeliveryValidationError && (
+                      <div className="p-3.5 bg-amber-500/15 border border-amber-500/30 rounded-2xl text-xs font-bold text-amber-300 flex items-center gap-2">
+                        <AlertCircle size={16} className="shrink-0" />
+                        <span>{pickupDeliveryValidationError}</span>
+                      </div>
+                    )}
                   </section>
 
                   <section className="bg-white/5 border border-white/10 rounded-[2.5rem] p-8 space-y-4">
@@ -3130,7 +6685,7 @@ export default function Order() {
                         <AlertCircle size={20} />
                       </div>
                       <div>
-                        <h3 className="text-sm font-black text-white uppercase tracking-wider">Allergies & Special Requests for Kitchen</h3>
+                        <h3 className="text-sm font-black text-white uppercase tracking-wider">3. Allergies & Special Requests for Kitchen</h3>
                         <p className="text-xs text-white/50">Let the restaurant know if you or anyone in your group has food allergies or specific preparation requests.</p>
                       </div>
                     </div>
@@ -3144,7 +6699,7 @@ export default function Order() {
                   </section>
 
                   <section>
-                    <h2 className="text-white/30 font-black uppercase tracking-[0.3em] text-[10px] mb-6">2. Secure Payment Gateway</h2>
+                    <h2 className="text-white/30 font-black uppercase tracking-[0.3em] text-[10px] mb-6">4. Secure Payment Gateway</h2>
                     <div className="grid grid-cols-1 gap-6">
                       <div
                         className="group p-8 rounded-[2rem] border-2 border-primary bg-primary/5 transition-all flex flex-col gap-4 text-left"
@@ -3165,6 +6720,16 @@ export default function Order() {
                   <div className="sticky bottom-8 bg-white/[0.03] border border-white/10 backdrop-blur-xl rounded-[3rem] p-10">
                     <h3 className="text-2xl font-black text-white italic uppercase tracking-tight leading-tight mb-8">Final Summary</h3>
 
+                    {activeCartRestaurant?.weatherEmergencyDelayWarning && (
+                      <div className="mb-6 p-4 bg-amber-500/15 border border-amber-400/45 rounded-2xl flex items-start gap-3 text-amber-200 text-left">
+                        <CloudRain size={20} className="shrink-0 text-amber-300 mt-0.5" />
+                        <div className="text-xs font-bold leading-relaxed">
+                          <span className="uppercase tracking-wider text-amber-300 block font-black mb-0.5">Bad Weather Delay Notice</span>
+                          Order arrivals will be delayed due to bad weather.
+                        </div>
+                      </div>
+                    )}
+
                     {cartTotal < 25 && (
                       <div className="mb-6 p-4 bg-amber-500/15 border border-amber-500/30 rounded-2xl flex items-center gap-3 text-amber-300 text-left">
                         <AlertCircle size={20} className="shrink-0 text-amber-400" />
@@ -3174,15 +6739,145 @@ export default function Order() {
                       </div>
                     )}
 
-                    <CheckoutCraveCredits 
-                      user={user} 
-                      profile={profile} 
-                      creditsApplied={creditsApplied} 
-                      setCreditsApplied={setCreditsApplied} 
-                      cartTotal={cartTotal}
-                      selectedRestaurant={selectedRestaurant}
-                      osmDistance={osmDistance}
-                    />
+                    {/* Automatic Delivery Fee Discount Banner */}
+                    {!hideCustomerBenefits && fulfillmentChoice === 'delivery' && !isGlobalCollectionOrder && (() => {
+                      const commRate = commissionRate;
+                      const isKota = Boolean(selectedRestaurant?.isInformalSpot || selectedRestaurant?.spotType === 'kota_spot');
+                      if (isKota) return null;
+                      
+                      let threshold = 220;
+                      if (commRate >= 18) { threshold = 120; }
+                      else if (commRate >= 16) { threshold = 160; }
+                      else if (commRate >= 13) { threshold = 220; }
+                      else { threshold = 280; }
+
+                      const isUnlocked = cartTotal >= threshold;
+                      if (isUnlocked) {
+                        return (
+                          <div className="mb-6 text-left">
+                            <div className="p-3.5 bg-emerald-500/15 border border-emerald-500/30 rounded-2xl flex items-center justify-between text-emerald-400 font-extrabold text-xs uppercase tracking-wider shadow-sm">
+                              <div className="flex items-center gap-2">
+                                <Check size={16} className="text-emerald-400 shrink-0" />
+                                <span>R15.00 Delivery Discount Unlocked &amp; Applied!</span>
+                              </div>
+                              <Sparkles size={14} className="animate-pulse shrink-0" />
+                            </div>
+                          </div>
+                        );
+                      } else {
+                        const diff = threshold - cartTotal;
+                        return (
+                          <div className="mb-6 text-left">
+                            <div className="p-3.5 bg-amber-500/10 border border-amber-500/20 rounded-2xl flex items-center justify-between text-amber-300 font-bold text-xs leading-snug">
+                              <div className="flex items-center gap-2">
+                                <Sparkles size={16} className="text-amber-400 shrink-0" />
+                                <span>Add <strong className="text-white font-black underline">R{diff.toFixed(2)}</strong> more to get R15.00 OFF delivery!</span>
+                              </div>
+                              <button 
+                                type="button"
+                                onClick={() => setShowTutorialModal(true)}
+                                className="text-[10px] text-amber-400 hover:underline uppercase font-black shrink-0 cursor-pointer"
+                              >
+                                Details
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      }
+                    })()}
+
+                    {/* Courier Tip Option (only for Delivery orders) */}
+                    {fulfillmentChoice === 'delivery' && !isGlobalCollectionOrder && (
+                      <div className="bg-white/5 border border-white/10 rounded-3xl p-5 mb-6 text-left">
+                        <div className="flex items-center gap-2 mb-3">
+                          <Heart className="w-4 h-4 text-rose-400 fill-rose-400/20" />
+                          <span className="text-xs font-black text-white uppercase tracking-wider">Courier Tip</span>
+                        </div>
+                        <div className="grid grid-cols-5 gap-1.5 mb-2">
+                          {[0, 10, 20, 30, 50].map((preset) => (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() => {
+                                setIsCustomTip(false);
+                                setTipAmount(preset);
+                                setCustomTipInput('');
+                              }}
+                              className={cn(
+                                "py-2 px-1 rounded-xl text-xs font-bold transition-all border text-center",
+                                !isCustomTip && tipAmount === preset
+                                  ? "bg-amber-500 border-amber-400 text-black shadow-lg shadow-amber-500/20"
+                                  : "bg-black/30 border-white/10 text-white/70 hover:bg-white/10"
+                              )}
+                            >
+                              {preset === 0 ? 'No tip' : `R${preset}`}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="flex items-center gap-2 mt-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsCustomTip(true);
+                            }}
+                            className={cn(
+                              "py-1.5 px-3 rounded-xl text-xs font-bold transition-all border shrink-0",
+                              isCustomTip
+                                ? "bg-amber-500 border-amber-400 text-black shadow-lg shadow-amber-500/20"
+                                : "bg-black/30 border-white/10 text-white/70 hover:bg-white/10"
+                            )}
+                          >
+                            Custom Amount
+                          </button>
+                          {isCustomTip && (
+                            <div className="relative flex-1">
+                              <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-white/40">R</span>
+                              <input
+                                type="number"
+                                min="0"
+                                step="1"
+                                placeholder="e.g. 25"
+                                value={customTipInput}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setCustomTipInput(val);
+                                  const num = parseFloat(val);
+                                  setTipAmount(isNaN(num) || num < 0 ? 0 : num);
+                                }}
+                                className="w-full bg-black/40 border border-white/20 rounded-xl py-1.5 pl-7 pr-3 text-xs text-white placeholder-white/30 focus:outline-none focus:border-amber-400 font-bold"
+                              />
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {isPickupOrder && (
+                      <div className={cn(
+                        "mb-6 p-4 rounded-2xl border text-xs",
+                        isGlobalCollectionOrder ? "bg-amber-500/15 border-amber-500/30" : "bg-emerald-500/10 border-emerald-500/30"
+                      )}>
+                        <div className={cn(
+                          "flex items-center gap-2 font-bold uppercase tracking-tight mb-1",
+                          isGlobalCollectionOrder ? "text-amber-300" : "text-emerald-300"
+                        )}>
+                          <Store size={16} className={isGlobalCollectionOrder ? "text-amber-400 shrink-0" : "text-emerald-400 shrink-0"} />
+                          <span>{isGlobalCollectionOrder ? 'In-Store Collection Order' : 'Pick Up Order Selected'}</span>
+                        </div>
+                        {isGlobalCollectionOrder && (
+                          <p className="text-amber-200/90 leading-relaxed text-[11px]">
+                            Not eligible for delivery because your location is over 6km from the restaurant.
+                          </p>
+                        )}
+                        <p className="text-white font-black mt-1.5 text-[11px] flex items-center gap-1">
+                          <MapPin size={12} className={isGlobalCollectionOrder ? "text-amber-400 shrink-0" : "text-emerald-400 shrink-0"} />
+                          <span>Pick up your food at: <span className="underline">{targetRestaurantForOrder?.address || targetRestaurantForOrder?.name || 'Restaurant Premises'}</span></span>
+                        </p>
+                        <p className={cn("font-extrabold text-[10px] mt-2", isGlobalCollectionOrder ? "text-amber-300" : "text-emerald-300")}>
+                          Delivery fee waived (R0.00). Only {formatCurrency(serviceFee)} service fee applies.
+                        </p>
+                      </div>
+                    )}
 
                     <div className="space-y-4 mb-10 pb-10 border-b border-white/10">
                       <div className="flex justify-between text-sm">
@@ -3191,70 +6886,107 @@ export default function Order() {
                       </div>
                       <div className="flex justify-between text-sm items-start">
                         <div className="flex flex-col text-left">
-                          <span className="text-white/40 font-bold uppercase tracking-widest text-[10px]">Logistics Fee</span>
-                          {osmDistance !== null && (
-                            <span className="text-emerald-400 font-mono text-[9px] mt-0.5 uppercase tracking-wider">
-                              OSM Route ({osmDistance.toFixed(2)} km)
+                          <span className="text-white/40 font-bold uppercase tracking-widest text-[10px]">
+                            {isPickupOrder ? 'Delivery Fee' : 'Logistics Fee'}
+                          </span>
+                          {isPickupOrder ? (
+                            <span className="text-emerald-400 font-mono text-[9px] mt-0.5 uppercase tracking-wider font-bold">
+                              Waived for Pick Up / Collection
                             </span>
-                          )}
-                          {isCalculatingFee && !creditsApplied && (
-                            <span className="text-white/40 font-mono text-[9px] mt-0.5 animate-pulse">
-                              Optimizing Route...
+                          ) : fulfillmentChoice === null ? (
+                            <span className="text-amber-300 font-mono text-[9px] mt-0.5 uppercase tracking-wider font-bold">
+                              Choose Pick Up or Delivery above
                             </span>
+                          ) : (
+                            <>
+                              <div className="flex items-center gap-1.5 min-h-[16px] mt-0.5">
+                                {isCalculatingFee && osmDistance === null ? (
+                                  <span className="text-white/40 font-mono text-[9px] animate-pulse">
+                                    Calculating route...
+                                  </span>
+                                ) : osmDistance !== null ? (
+                                  <span className="text-emerald-400 font-mono text-[9px] uppercase tracking-wider flex items-center gap-1.5 flex-wrap">
+                                    <span>
+                                      OSM Route ({osmDistance < 0.1 ? '< 0.1 km (Store Vicinity)' : `${osmDistance.toFixed(2)} km`})
+                                    </span>
+                                    {hasOnlyInHouseBicycleDrivers(targetRestaurantForOrder) && osmDistance > 3 ? (
+                                      <span className="px-1.5 py-0.5 rounded text-[8px] font-black border bg-amber-500/15 border-amber-500/30 text-amber-300">
+                                        🛵 Platform Courier Rate (&gt;3km)
+                                      </span>
+                                    ) : targetRestaurantForOrder?.weatherEmergencyCarsOnly ? (
+                                      <span className="px-1.5 py-0.5 rounded text-[8px] font-black border bg-sky-500/15 border-sky-400/35 text-sky-300">
+                                        🚗 Weather Mode • Cars &amp; Scooters Rate
+                                      </span>
+                                    ) : targetRestaurantForOrder?.inHouseDeliveryFeeMode === 'bicycle_vehicle' && (
+                                      <span className={cn(
+                                        "px-1.5 py-0.5 rounded text-[8px] font-black border",
+                                        osmDistance <= 3
+                                          ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-300"
+                                          : "bg-blue-500/15 border-blue-500/30 text-blue-300"
+                                      )}>
+                                        {osmDistance <= 3 ? '🚲 Bicycle Rate (≤3km)' : '🚗/🛵 Vehicle Rate (>3km)'}
+                                      </span>
+                                    )}
+                                    {isCalculatingFee && (
+                                      <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" title="Updating in background..." />
+                                    )}
+                                  </span>
+                                ) : null}
+                              </div>
+                              <div className="flex flex-col gap-0.5 mt-1 font-mono text-[8px] uppercase tracking-wider">
+                                {!hideCustomerBenefits && commissionRate >= 10 && (
+                                  <>
+                                    {isBatchDiscountEligible && (
+                                      <span className="text-emerald-400 font-bold">
+                                        - R5.00 Batch discount applied
+                                      </span>
+                                    )}
+                                    {commissionRate < 13 && cartTotal >= 280 && (
+                                      <span className="text-emerald-400 font-bold">
+                                        - R15.00 Franchise delivery discount applied
+                                      </span>
+                                    )}
+                                    {commissionRate >= 13 && commissionRate < 16 && cartTotal >= 220 && (
+                                      <span className="text-emerald-400 font-bold">
+                                        - R15.00 Basic tier delivery discount applied
+                                      </span>
+                                    )}
+                                    {commissionRate >= 16 && commissionRate < 18 && cartTotal >= 160 && (
+                                      <span className="text-emerald-400 font-bold">
+                                        - R15.00 Silver tier delivery discount applied
+                                      </span>
+                                    )}
+                                    {commissionRate >= 18 && cartTotal >= 120 && (
+                                      <span className="text-emerald-400 font-bold">
+                                        - R15.00 Gold tier delivery discount applied
+                                      </span>
+                                    )}
+                                  </>
+                                )}
+                              </div>
+                            </>
                           )}
-                          <div className="flex flex-col gap-0.5 mt-1 font-mono text-[8px] uppercase tracking-wider">
-                            {creditsApplied && (
-                              <span className="text-emerald-400 font-bold">
-                                - R15.00 Crave Credits discount applied
-                              </span>
-                            )}
-                            {(commissionRate === 13 || commissionRate === 16 || commissionRate === 18) && !creditsApplied && (
-                              <>
-                                {isBatchDiscountEligible && (
-                                  <span className="text-emerald-400 font-bold">
-                                    - R5.00 Batch discount applied
-                                  </span>
-                                )}
-                                {commissionRate === 13 && cartTotal >= 300 && (
-                                  <span className="text-emerald-400 font-bold">
-                                    - R15.00 Large order discount applied
-                                  </span>
-                                )}
-                                {commissionRate === 16 && cartTotal >= 240 && (
-                                  <span className="text-emerald-400 font-bold">
-                                    - R15.00 Large order discount applied
-                                  </span>
-                                )}
-                                {commissionRate === 18 && cartTotal >= 190 && (
-                                  <span className="text-emerald-400 font-bold">
-                                    - R15.00 Large order discount applied
-                                  </span>
-                                )}
-                              </>
-                            )}
-                          </div>
                         </div>
-                        <span className={cn("font-bold", creditsApplied ? "text-emerald-400" : "text-primary")}>
-                          {formatCurrency(deliveryFee)}
+                        <span className={cn("font-bold", isPickupOrder ? "text-emerald-400" : fulfillmentChoice === null ? "text-white/40" : "text-primary")}>
+                          {isPickupOrder ? "R0.00" : fulfillmentChoice === null ? "R0.00" : formatCurrency(deliveryFee)}
                         </span>
                       </div>
-                      <div className="flex justify-between text-sm">
-                        <span className="text-white/40 font-bold uppercase tracking-widest text-[10px]">Service Fee</span>
+                      <div className="flex justify-between text-sm items-center">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-white/40 font-bold uppercase tracking-widest text-[10px]">Service Fee</span>
+                          <span className="text-[8px] bg-white/10 border border-white/15 text-white/75 px-1.5 py-0.5 rounded-md uppercase font-extrabold tracking-wider">
+                            {cartTotal < 50 ? 'Under R50 Order (R2.70)' : 'R50+ Order (R3.00)'}
+                          </span>
+                        </div>
                         <span className="text-white font-bold">{formatCurrency(serviceFee)}</span>
                       </div>
-                      {smallOrderFee > 0 && (
-                        <div className="flex justify-between text-sm">
-                          <span className="text-amber-400 font-bold uppercase tracking-widest text-[10px]">Small Order Fee</span>
-                          <span className="text-amber-400 font-bold">{formatCurrency(smallOrderFee)}</span>
-                        </div>
-                      )}
-                      {isBatchActive && baseSmallOrderFee > 0 && (
-                        <div className="flex justify-between text-sm items-center text-emerald-400">
-                          <span className="font-bold uppercase tracking-widest text-[10px]">Small Order Fee</span>
-                          <div className="flex items-center gap-1.5 font-bold">
-                            <span className="line-through text-white/30 text-[11px]">R5.00</span>
-                            <span className="text-[10px] uppercase tracking-wider bg-emerald-500/15 border border-emerald-500/35 px-2 py-0.5 rounded-lg text-emerald-400">Waived (Batch)</span>
+                      {effectiveTipAmount > 0 && (
+                        <div className="flex justify-between text-sm items-center">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-rose-300 font-bold uppercase tracking-widest text-[10px]">Courier Tip</span>
+                            <span className="text-[8px] bg-rose-500/15 border border-rose-500/30 text-rose-300 px-1.5 py-0.5 rounded-md uppercase font-extrabold tracking-wider">100% to Driver</span>
                           </div>
+                          <span className="text-rose-300 font-bold">{formatCurrency(effectiveTipAmount)}</span>
                         </div>
                       )}
                       <div className="pt-6 flex justify-between items-end">
@@ -3267,23 +6999,243 @@ export default function Order() {
                     </div>
 
                     <div className="space-y-6">
-                      {paymentMethod === 'online' && paystackPublicKey ? (
+                      {paymentErrorNotice && (
+                        <div className="p-4 rounded-2xl border bg-red-500/15 border-red-400/30 text-red-200 flex items-start gap-3 text-xs">
+                          <AlertCircle size={16} className="text-red-300 shrink-0 mt-0.5" />
+                          <div className="flex-1">
+                            <p className="font-bold leading-relaxed">{paymentErrorNotice}</p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setPaymentErrorNotice(null)}
+                            className="text-white/60 hover:text-white cursor-pointer"
+                          >
+                            <X size={14} />
+                          </button>
+                        </div>
+                      )}
+
+                      {/* Payment Method Selector (when COD is enabled on the restaurant) */}
+                      {(() => {
+                        const targetRestForCod = selectedRestaurant || restaurants.find(r => r.id === cart[0]?.restaurantId);
+                        const isCodEnabledOnRest = Boolean(targetRestForCod?.codEnabled);
+                        const userEmailNorm = (profile?.email || user?.email || '').toLowerCase().trim();
+                        const isAllowedCodForCustomer = isCodEnabledOnRest && (
+                          !targetRestForCod?.codMode || 
+                          targetRestForCod.codMode === 'all' || 
+                          (targetRestForCod.codMode === 'selected' && (targetRestForCod.allowedCodEmails || []).some(e => e.toLowerCase().trim() === userEmailNorm))
+                        );
+
+                        if (!isAllowedCodForCustomer || !isCustomerProfileComplete || (!isGlobalCollectionOrder && fulfillmentChoice === null)) return null;
+
+                        return (
+                          <div className="space-y-3 p-5 bg-stone-900/90 border border-white/10 rounded-3xl mb-4">
+                            <label className="text-[10px] font-black uppercase tracking-widest text-white/50 block mb-1">
+                              Payment Option
+                            </label>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (paystackPublicKey) {
+                                    setPaymentMethod('online');
+                                  }
+                                }}
+                                disabled={!paystackPublicKey}
+                                className={cn(
+                                  "p-3.5 rounded-2xl border flex items-center justify-between transition-all cursor-pointer text-left",
+                                  paymentMethod === 'online'
+                                    ? "bg-primary/20 border-primary text-white shadow-lg shadow-primary/10 font-bold"
+                                    : "bg-white/5 border-white/10 text-white/60 hover:border-white/20",
+                                  !paystackPublicKey && "opacity-40 cursor-not-allowed"
+                                )}
+                              >
+                                <div className="flex items-center gap-2.5">
+                                  <div className={cn("p-2 rounded-xl", paymentMethod === 'online' ? "bg-primary text-stone-950 font-bold" : "bg-white/10 text-white")}>
+                                    <CreditCard size={18} />
+                                  </div>
+                                  <div>
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                      <span className="font-extrabold text-xs text-white uppercase">Online Card</span>
+                                      {isTargetTheCrave && isAuthorizedTestUser && (
+                                        <span className="px-1.5 py-0.5 rounded text-[8px] font-black uppercase bg-amber-500 text-stone-950">
+                                          TEST GATE
+                                        </span>
+                                      )}
+                                      {!isTargetTheCrave && paystackPublicKey && (
+                                        <span className="px-1.5 py-0.5 rounded text-[8px] font-black uppercase bg-emerald-500 text-stone-950">
+                                          LIVE GATE
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="text-[9px] text-white/50">
+                                      {isTargetTheCrave ? 'Paystack Sandbox (Reviewer Mode)' : paystackPublicKey ? 'Instant Paystack' : 'Online payment unavailable'}
+                                    </div>
+                                  </div>
+                                </div>
+                                <span className={cn("w-4 h-4 rounded-full border flex items-center justify-center shrink-0 text-[10px]", paymentMethod === 'online' ? "border-primary bg-primary text-stone-950 font-black" : "border-white/30")}>
+                                  {paymentMethod === 'online' && '✓'}
+                                </span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => setPaymentMethod('cod')}
+                                className={cn(
+                                  "p-3.5 rounded-2xl border flex items-center justify-between transition-all cursor-pointer text-left",
+                                  paymentMethod === 'cod'
+                                    ? "bg-emerald-500/20 border-emerald-500 text-white shadow-lg shadow-emerald-500/10 font-bold"
+                                    : "bg-white/5 border-white/10 text-white/60 hover:border-white/20"
+                                )}
+                              >
+                                <div className="flex items-center gap-2.5">
+                                  <div className={cn("p-2 rounded-xl", paymentMethod === 'cod' ? "bg-emerald-500 text-stone-950 font-bold" : "bg-white/10 text-white")}>
+                                    <Banknote size={18} />
+                                  </div>
+                                  <div>
+                                    <div className="font-extrabold text-xs text-white uppercase">{isPickupOrder ? 'Cash on Pick Up' : 'Cash on Delivery'}</div>
+                                    <div className="text-[9px] text-white/50">{isPickupOrder ? 'Pay at store counter' : 'Pay driver on arrival'}</div>
+                                  </div>
+                                </div>
+                                <span className={cn("w-4 h-4 rounded-full border flex items-center justify-center shrink-0 text-[10px]", paymentMethod === 'cod' ? "border-emerald-500 bg-emerald-500 text-stone-950 font-black" : "border-white/30")}>
+                                  {paymentMethod === 'cod' && '✓'}
+                                </span>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })()}
+
+                      {activeCartRestaurant && !isRestaurantOpen(activeCartRestaurant) ? (
+                        <div className="p-6 bg-red-950/50 border-2 border-red-500/40 rounded-3xl text-center space-y-3 shadow-2xl">
+                          <div className="w-12 h-12 rounded-2xl bg-red-500/20 border border-red-500/40 text-red-400 flex items-center justify-center mx-auto">
+                            <Clock size={24} />
+                          </div>
+                          <div>
+                            <h3 className="text-lg font-black text-white italic uppercase tracking-tight">Restaurant Currently Closed</h3>
+                            <p className="text-xs text-red-200/90 font-medium mt-1 leading-relaxed">
+                              {activeCartRestaurant.name} is outside its Operating Hours ({getRestaurantOperatingStatus(activeCartRestaurant).todayHoursText}). {getRestaurantOperatingStatus(activeCartRestaurant).nextChangeText}.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setView('restaurants')}
+                            className="w-full py-3 bg-white/10 hover:bg-white/20 text-white rounded-2xl font-black text-xs uppercase tracking-wider transition-all cursor-pointer"
+                          >
+                            Browse Open Restaurants
+                          </button>
+                        </div>
+                      ) : activeCartRestaurant?.weatherEmergencyLockOrders ? (
+                        <div className="p-6 bg-red-950/50 border-2 border-red-500/40 rounded-3xl text-center space-y-3 shadow-2xl">
+                          <div className="w-12 h-12 rounded-2xl bg-red-500/20 border border-red-500/40 text-red-300 flex items-center justify-center mx-auto">
+                            <CloudRain size={24} />
+                          </div>
+                          <div>
+                            <h3 className="text-lg font-black text-white italic uppercase tracking-tight">Ordering Temporarily Paused</h3>
+                            <p className="text-xs text-red-200/90 font-medium mt-1 leading-relaxed">
+                              {activeCartRestaurant.name} has temporarily locked new orders due to emergency weather. Please try again shortly or browse other kitchens.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setView('restaurants')}
+                            className="w-full py-3 bg-white/10 hover:bg-white/20 text-white rounded-2xl font-black text-xs uppercase tracking-wider transition-all cursor-pointer"
+                          >
+                            Browse Other Restaurants
+                          </button>
+                        </div>
+                      ) : !isGlobalCollectionOrder && fulfillmentChoice === null ? (
+                        <div className="p-6 bg-stone-900 border-2 border-amber-500/40 rounded-3xl text-center space-y-4 shadow-2xl">
+                          <div className="w-12 h-12 rounded-2xl bg-amber-500/20 border border-amber-500/40 text-amber-400 flex items-center justify-center mx-auto">
+                            <Store size={24} />
+                          </div>
+                          <div>
+                            <h3 className="text-lg font-black text-white italic uppercase tracking-tight">Pick Up or Delivery?</h3>
+                            <p className="text-xs text-stone-300 font-medium mt-1 leading-relaxed">
+                              Choose whether you want to pick up your order in store (R0.00 fee) or have it delivered.
+                            </p>
+                          </div>
+                          <div className="grid grid-cols-2 gap-3">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFulfillmentChoice('pickup');
+                                setPickupDeliveryValidationError(null);
+                              }}
+                              className="py-3.5 px-3 bg-emerald-500 hover:bg-emerald-400 text-stone-950 rounded-2xl font-black text-xs uppercase tracking-wider transition-all cursor-pointer flex flex-col items-center justify-center gap-0.5 shadow-lg shadow-emerald-500/20"
+                            >
+                              <span>Pick Up</span>
+                              <span className="text-[10px] font-bold opacity-80">R0.00 Fee</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFulfillmentChoice('delivery');
+                                setPickupDeliveryValidationError(null);
+                              }}
+                              className="py-3.5 px-3 bg-primary hover:opacity-90 text-white rounded-2xl font-black text-xs uppercase tracking-wider transition-all cursor-pointer flex flex-col items-center justify-center gap-0.5 shadow-lg shadow-primary/30"
+                            >
+                              <span>Delivery</span>
+                              <span className="text-[10px] font-bold opacity-90">+{formatCurrency(estimatedDeliveryFee)}</span>
+                            </button>
+                          </div>
+                        </div>
+                      ) : !isCustomerProfileComplete ? (
+                        <div className="p-6 bg-stone-900 border-2 border-amber-500/40 rounded-3xl text-center space-y-4 shadow-2xl">
+                          <div className="w-14 h-14 rounded-2xl bg-amber-500/20 border border-amber-500/40 text-amber-400 flex items-center justify-center mx-auto shadow-inner">
+                            <UserPlus size={28} />
+                          </div>
+                          <div>
+                            <h3 className="text-xl font-black text-white italic uppercase tracking-tight">Create Profile Before Payment</h3>
+                            <p className="text-xs text-stone-300 font-medium mt-1 leading-relaxed">
+                              {isPickupOrder
+                                ? 'Please set up your customer name and phone number before proceeding to payment.'
+                                : 'Please set up your customer profile details (Name, Phone & Delivery Address) before proceeding to payment.'}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setShowProfileRequiredModal(true)}
+                            className="w-full py-4 bg-primary hover:bg-primary-dark text-white rounded-2xl font-black text-sm uppercase tracking-wider transition-all shadow-xl shadow-primary/30 cursor-pointer flex items-center justify-center gap-2"
+                          >
+                            <UserPlus size={18} />
+                            <span>Create / Complete Profile to Pay</span>
+                          </button>
+                        </div>
+                      ) : paymentMethod === 'online' && paystackPublicKey ? (
                         <PaystackGateway 
                           email={profile?.email || user?.email || ''}
                           amount={totalPrice}
                           deliveryFee={deliveryFee}
+                          isInHouseDelivery={Boolean(
+                            !isPickupOrder &&
+                            activeCartRestaurant?.hasInHouseDrivers &&
+                            !(hasOnlyInHouseBicycleDrivers(activeCartRestaurant) && (effectiveOrderDistanceKm ?? 0) > 3)
+                          )}
                           serviceFee={serviceFee}
                           smallOrderFee={smallOrderFee}
+                          tipAmount={effectiveTipAmount}
                           cartTotal={cartTotal}
+                          estimatedCommissionFee={estimatedCartCommissionFee}
+                          restaurantPendingRefundDebt={activeCartRestaurant?.pendingRefundDebt || 0}
+                          restaurantPendingCodDebt={activeCartRestaurant?.pendingCodDebt || 0}
                           subaccountCode={restaurants.find(r => r.id === cart[0]?.restaurantId)?.paystackSubaccountCode}
                           publicKey={paystackPublicKey}
-                          onSuccess={(response: any) => handlePaymentSuccess(response.reference)}
+                          onSuccess={(response: any, recoveredRefundDebt: number, recoveredCodDebt: number) =>
+                            handlePaymentSuccess(response.reference, recoveredRefundDebt, recoveredCodDebt)
+                          }
                           onClose={() => setLoading(false)}
                           loading={loading}
                         />
                       ) : (
                         <button
-                          onClick={handleOrder}
+                          onClick={() => {
+                            if (!isCustomerProfileComplete) {
+                              setShowProfileRequiredModal(true);
+                              return;
+                            }
+                            handleOrder();
+                          }}
                           disabled={loading || cart.length === 0 || cartTotal < 25}
                           className={cn(
                             "w-full py-5 text-white rounded-[2rem] font-black text-lg uppercase tracking-[0.15em] transition-all shadow-2xl flex items-center justify-center gap-3",
@@ -3376,12 +7328,27 @@ export default function Order() {
         const saleInfo = getSaleInfo(prod);
         const effectiveBasePrice = saleInfo.isOnSale ? saleInfo.effectivePrice : prod.price;
 
-        const extrasList = (Object.values(selectedExtrasMap) as { name: string; price: number; quantity: number }[])
-          .filter(item => item && item.quantity > 0);
+        const extrasList = (Object.values(selectedExtrasMap) as { name: string; price: number; originalPrice?: number; quantity: number }[])
+          .filter(item => item && item.quantity > 0)
+          .map(item => ({
+            name: item.name,
+            price: item.price,
+            ...(typeof item.originalPrice === 'number' && item.originalPrice > 0 ? { originalPrice: item.originalPrice } : {}),
+            quantity: item.quantity,
+          }));
         const extrasTotal = extrasList.reduce((sum, item) => sum + (item.price * item.quantity), 0);
         const mainItemTotal = effectiveBasePrice * customizingQuantity;
         const totalPrice = mainItemTotal + extrasTotal;
         const unitPrice = effectiveBasePrice + (extrasTotal / customizingQuantity);
+        const modalPricing = getNormalizedProductPricing(prod, rest);
+        const baseOrigForCart = saleInfo.isOnSale
+          ? Math.round((saleInfo.effectivePrice / (1 + (modalPricing.commissionPercentage / 100))) * 100) / 100
+          : modalPricing.originalPrice;
+        const originalExtrasTotal = extrasList.reduce((sum, item) => {
+          const origItemPrice = typeof item.originalPrice === 'number' && item.originalPrice > 0 ? item.originalPrice : item.price;
+          return sum + (origItemPrice * item.quantity);
+        }, 0);
+        const originalUnitPrice = Math.round((baseOrigForCart + (originalExtrasTotal / customizingQuantity)) * 100) / 100;
 
         const handleConfirmAdd = () => {
           if (!isAddOnsValid) return;
@@ -3429,6 +7396,7 @@ export default function Order() {
             productId: prod.id,
             name: prod.name,
             price: unitPrice,
+            ...(originalUnitPrice !== undefined ? { originalPrice: originalUnitPrice } : {}),
             basePrice: effectiveBasePrice,
             quantity: customizingQuantity,
             restaurantId: rest.id,
@@ -3681,7 +7649,7 @@ export default function Order() {
                                   {qty === 0 ? (
                                     <button
                                       type="button"
-                                      onClick={() => updateExtraQuantity(extra.id, extra.name, extra.price, 1)}
+                                      onClick={() => updateExtraQuantity(extra.id, extra.name, extra.price, 1, extra.originalPrice)}
                                       className="px-3 py-1.5 bg-primary/20 hover:bg-primary/30 border border-primary/40 rounded-xl text-primary font-extrabold text-xs flex items-center gap-1 transition-all cursor-pointer"
                                     >
                                       <Plus size={13} />
@@ -3691,7 +7659,7 @@ export default function Order() {
                                     <div className="flex items-center gap-2 bg-stone-950 border border-primary/40 px-2.5 py-1 rounded-xl shadow-inner">
                                       <button
                                         type="button"
-                                        onClick={() => updateExtraQuantity(extra.id, extra.name, extra.price, qty - 1)}
+                                        onClick={() => updateExtraQuantity(extra.id, extra.name, extra.price, qty - 1, extra.originalPrice)}
                                         className="text-white/70 hover:text-white cursor-pointer p-0.5"
                                       >
                                         <Minus size={13} />
@@ -3699,7 +7667,7 @@ export default function Order() {
                                       <span className="text-white font-mono font-black text-xs min-w-[18px] text-center">{qty}</span>
                                       <button
                                         type="button"
-                                        onClick={() => updateExtraQuantity(extra.id, extra.name, extra.price, qty + 1)}
+                                        onClick={() => updateExtraQuantity(extra.id, extra.name, extra.price, qty + 1, extra.originalPrice)}
                                         className="text-white/70 hover:text-white cursor-pointer p-0.5"
                                       >
                                         <Plus size={13} />
@@ -3716,11 +7684,88 @@ export default function Order() {
                   </div>
                 )}
 
-                {productAddOnGroups.length === 0 && productExtraGroups.length === 0 && (
-                  <p className="text-xs text-white/40 italic text-center py-2">
-                    No custom add-ons or extras configured for this dish. Ready to add to order!
-                  </p>
-                )}
+                {(() => {
+                  const acceptedPopUps = (
+                    Object.entries(selectedExtrasMap) as [
+                      string,
+                      { name: string; price: number; originalPrice?: number; quantity: number; imageUrl?: string; isPopUpExtra?: boolean; isAdultOnly?: boolean }
+                    ][]
+                  ).filter(
+                    ([key, val]) => key.startsWith('popup_') && val && val.quantity > 0
+                  );
+                  return (
+                    <>
+                      {acceptedPopUps.length > 0 && (
+                        <div className="space-y-3 pt-4 border-t border-white/10">
+                          <div className="flex items-center justify-between border-b border-white/10 pb-2">
+                            <h4 className="text-xs font-black text-white uppercase tracking-wider flex items-center gap-1.5">
+                              <Zap size={13} className="text-purple-400" />
+                              Added Pop-Up Extras
+                            </h4>
+                            <span className="text-[10px] text-purple-300 font-bold">Quick Selection</span>
+                          </div>
+                          <div className="grid grid-cols-1 gap-2">
+                            {acceptedPopUps.map(([itemId, item]) => (
+                              <div
+                                key={itemId}
+                                className="w-full p-3 rounded-xl border bg-purple-500/15 border-purple-400/50 text-white flex items-center justify-between gap-3 text-xs font-medium"
+                              >
+                                <div className="flex items-center gap-3 min-w-0">
+                                  {item.imageUrl ? (
+                                    <img
+                                      src={item.imageUrl}
+                                      alt={item.name}
+                                      className="w-10 h-10 rounded-lg object-cover border border-white/15 shrink-0"
+                                      referrerPolicy="no-referrer"
+                                    />
+                                  ) : (
+                                    <div className="w-10 h-10 rounded-lg bg-purple-500/20 border border-purple-400/30 flex items-center justify-center shrink-0">
+                                      <Zap size={15} className="text-purple-300" />
+                                    </div>
+                                  )}
+                                  <div className="min-w-0">
+                                    <span className="text-white font-bold block truncate">{item.name}</span>
+                                    <span className="text-[10px] text-purple-300 font-mono font-bold">
+                                      {formatCurrency(item.price)} each
+                                    </span>
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-3 shrink-0">
+                                  <span className="text-xs font-mono font-black text-emerald-400">
+                                    {formatCurrency(item.price * item.quantity)}
+                                  </span>
+                                  <div className="flex items-center gap-2 bg-stone-950 border border-purple-400/40 px-2.5 py-1 rounded-xl shadow-inner">
+                                    <button
+                                      type="button"
+                                      onClick={() => updateExtraQuantity(itemId, item.name, item.price, item.quantity - 1, item.originalPrice)}
+                                      className="text-white/70 hover:text-white cursor-pointer p-0.5"
+                                    >
+                                      <Minus size={13} />
+                                    </button>
+                                    <span className="text-white font-mono font-black text-xs min-w-[18px] text-center">{item.quantity}</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => updateExtraQuantity(itemId, item.name, item.price, item.quantity + 1, item.originalPrice)}
+                                      className="text-white/70 hover:text-white cursor-pointer p-0.5"
+                                    >
+                                      <Plus size={13} />
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {productAddOnGroups.length === 0 && productExtraGroups.length === 0 && acceptedPopUps.length === 0 && (
+                        <p className="text-xs text-white/40 italic text-center py-2">
+                          No custom add-ons or extras configured for this dish. Ready to add to order!
+                        </p>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
 
               {/* Popup Prompt Overlay for Add-on Selected */}
@@ -3885,6 +7930,132 @@ export default function Order() {
         );
       })()}
 
+      {/* Pop-Up Extra Question Modal (triggered immediately on "+ Add to Selection") */}
+      {popUpExtraPromptQueue && (() => {
+        const currentPopUp = popUpExtraPromptQueue.queue[popUpExtraPromptQueue.index];
+        if (!currentPopUp) return null;
+
+        const finishOrAdvance = (nextAccepted: { [extraItemId: string]: { name: string; price: number; originalPrice?: number; quantity: number; imageUrl?: string; isPopUpExtra?: boolean; isAdultOnly?: boolean } }) => {
+          const nextIndex = popUpExtraPromptQueue.index + 1;
+          if (nextIndex < popUpExtraPromptQueue.queue.length) {
+            setPopUpExtraPromptQueue({
+              ...popUpExtraPromptQueue,
+              index: nextIndex,
+              acceptedExtras: nextAccepted
+            });
+          } else {
+            const { product, restaurant } = popUpExtraPromptQueue;
+            setPopUpExtraPromptQueue(null);
+            setCustomizingProduct({ product, restaurant });
+            setCustomizingQuantity(1);
+            setActiveItemIndex(0);
+            setItemAddOnsMap({ 0: {} });
+            setSelectedExtrasMap(nextAccepted);
+            setAddOnPromptState(null);
+          }
+        };
+
+        const handleAcceptPopUp = () => {
+          const key = `popup_${currentPopUp.id}`;
+          const prevEntry = popUpExtraPromptQueue.acceptedExtras[key];
+          const nextAccepted = {
+            ...popUpExtraPromptQueue.acceptedExtras,
+            [key]: {
+              name: currentPopUp.productName,
+              price: currentPopUp.price,
+              ...(typeof currentPopUp.originalPrice === 'number' && currentPopUp.originalPrice > 0 ? { originalPrice: currentPopUp.originalPrice } : {}),
+              quantity: (prevEntry?.quantity || 0) + 1,
+              imageUrl: currentPopUp.imageUrl,
+              isPopUpExtra: true,
+              isAdultOnly: currentPopUp.isAdultOnly
+            }
+          };
+          finishOrAdvance(nextAccepted);
+        };
+
+        const handleDeclinePopUp = () => {
+          finishOrAdvance(popUpExtraPromptQueue.acceptedExtras);
+        };
+
+        return (
+          <div className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.94, y: 12 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.94, y: 12 }}
+              className="bg-[#121212] border border-purple-500/35 rounded-[2.25rem] max-w-md w-full overflow-hidden shadow-2xl relative"
+            >
+              <button
+                type="button"
+                onClick={() => setPopUpExtraPromptQueue(null)}
+                aria-label="Close pop-up extra"
+                className="absolute top-3.5 right-3.5 z-10 p-2 rounded-full bg-black/60 hover:bg-black/80 text-white/80 hover:text-white border border-white/10 transition-colors cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+
+              <div className="h-52 w-full bg-gradient-to-br from-purple-950/60 via-stone-900 to-stone-950 relative overflow-hidden flex items-center justify-center">
+                {currentPopUp.imageUrl ? (
+                  <img
+                    src={currentPopUp.imageUrl}
+                    alt={currentPopUp.productName}
+                    className="w-full h-full object-cover"
+                    referrerPolicy="no-referrer"
+                  />
+                ) : (
+                  <div className="flex flex-col items-center gap-2 text-purple-300/70">
+                    <div className="w-16 h-16 rounded-2xl bg-purple-500/20 border border-purple-400/30 flex items-center justify-center">
+                      <Zap size={30} />
+                    </div>
+                  </div>
+                )}
+                <div className="absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-[#121212] to-transparent pointer-events-none" />
+                {currentPopUp.isAdultOnly && (
+                  <span className="absolute top-3.5 left-3.5 px-2.5 py-1 rounded-lg bg-red-600 text-white text-[10px] font-black uppercase tracking-wider shadow">
+                    +18
+                  </span>
+                )}
+              </div>
+
+              <div className="p-6 pt-3 text-center space-y-5">
+                <div className="flex items-center justify-center gap-2 flex-wrap">
+                  <span className="text-[10px] font-black uppercase tracking-widest text-purple-300 bg-purple-500/15 border border-purple-500/30 px-2.5 py-1 rounded-lg">
+                    Adding to {popUpExtraPromptQueue.product.name}
+                  </span>
+                  {popUpExtraPromptQueue.queue.length > 1 && (
+                    <span className="text-[10px] font-bold text-white/50 font-mono">
+                      {popUpExtraPromptQueue.index + 1} of {popUpExtraPromptQueue.queue.length}
+                    </span>
+                  )}
+                </div>
+
+                <h3 className="text-xl font-black text-white leading-snug">
+                  Would you like to add {currentPopUp.productName} for {formatCurrency(currentPopUp.price)}?
+                </h3>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={handleDeclinePopUp}
+                    className="w-full py-3.5 px-4 bg-white/10 hover:bg-white/15 border border-white/10 text-white font-bold text-xs uppercase tracking-wider rounded-2xl transition-all cursor-pointer"
+                  >
+                    No Thanks
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleAcceptPopUp}
+                    className="w-full py-3.5 px-4 bg-purple-600 hover:bg-purple-500 text-white font-black text-xs uppercase tracking-wider rounded-2xl transition-all shadow-lg shadow-purple-600/25 flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Plus size={15} />
+                    <span>Yes, Add ({formatCurrency(currentPopUp.price)})</span>
+                  </button>
+                </div>
+              </div>
+            </motion.div>
+          </div>
+        );
+      })()}
+
       {/* Post-Order Allergy & Special Request Modal */}
       {postOrderModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
@@ -3941,7 +8112,7 @@ export default function Order() {
                     });
                     setPostOrderModal(null);
                     setSpecialInstructions('');
-                    navigate('/track-order');
+                    navigate(`/track?orderId=${postOrderModal.id}`);
                   } catch (err) {
                     console.error("Error saving special instructions:", err);
                     alert("Failed to update special instructions.");
@@ -3967,9 +8138,10 @@ export default function Order() {
               <button
                 type="button"
                 onClick={() => {
+                  const targetId = postOrderModal.id;
                   setPostOrderModal(null);
                   setSpecialInstructions('');
-                  navigate('/track-order');
+                  navigate(`/track?orderId=${targetId}`);
                 }}
                 className="w-full sm:w-auto px-5 py-3.5 bg-white/5 hover:bg-white/10 text-white/70 hover:text-white font-bold text-xs uppercase tracking-wider rounded-2xl transition-all border border-white/10 cursor-pointer"
               >
@@ -3979,6 +8151,147 @@ export default function Order() {
           </div>
         </div>
       )}
+
+      {/* Customer Lock Screen Phone Notification Popup for Active Ad Banners */}
+      {/* Customer Lock Screen Phone Notification Popup for Active Ad Banners */}
+      <AnimatePresence>
+        {notificationAdImages.length > 0 && isAdNotificationOpen && !hasDismissedAdNotification && (() => {
+          const activeAd = notificationAdImages[activeAdNotificationIndex] || notificationAdImages[0];
+          if (!activeAd) return null;
+          const associatedRestaurant = activeAd.restaurantId ? restaurants.find(r => r.id === activeAd.restaurantId) : null;
+
+          return (
+            <motion.div
+              initial={{ opacity: 0, y: -60, scale: 0.95 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -40, scale: 0.95 }}
+              transition={{ type: "spring", stiffness: 350, damping: 25 }}
+              className="fixed top-4 left-4 right-4 md:left-auto md:right-6 md:max-w-md z-[100] cursor-pointer group"
+              onClick={() => {
+                handleDismissNotification(activeAd.id);
+                if (associatedRestaurant) {
+                  openRestaurantMenu(associatedRestaurant, null);
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }
+              }}
+            >
+              <div className="bg-[#121215]/95 backdrop-blur-2xl border border-white/20 rounded-3xl p-4 shadow-[0_20px_60px_rgba(0,0,0,0.85)] relative overflow-hidden transition-all duration-300 group-hover:border-primary/60 group-hover:shadow-primary/20">
+                {/* Phone lockscreen top header bar */}
+                <div className="flex items-center justify-between border-b border-white/10 pb-2.5 mb-3">
+                  <div className="flex items-center gap-2">
+                    <div className="w-5 h-5 rounded-md bg-primary flex items-center justify-center text-white text-[10px] font-black shadow-sm">
+                      C
+                    </div>
+                    <span className="text-[10px] font-black uppercase tracking-widest text-white/70">
+                      THE CRAVE • PUSH NOTIFICATION
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[10px] font-bold font-mono text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-full border border-emerald-500/20">
+                      NOW
+                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleDismissNotification(activeAd.id);
+                      }}
+                      className="p-1 hover:bg-white/10 text-white/50 hover:text-white rounded-full transition-all cursor-pointer"
+                      title="Dismiss Notification"
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Main Notification Content */}
+                <div className="flex items-start gap-3.5">
+                  {/* Restaurant Avatar / Image */}
+                  <div className="relative w-12 h-12 rounded-2xl overflow-hidden border border-white/15 bg-black/60 shrink-0 shadow-md">
+                    <img
+                      src={associatedRestaurant?.imageUrl || activeAd.imageUrl}
+                      alt={activeAd.restaurantName}
+                      className="w-full h-full object-cover"
+                      referrerPolicy="no-referrer"
+                    />
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/50 to-transparent" />
+                  </div>
+
+                  {/* Notification Body Text */}
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <h4 className="text-xs sm:text-sm font-black text-white italic uppercase tracking-wider truncate">
+                        {activeAd.restaurantName}
+                      </h4>
+                      <span className="text-[9px] font-black uppercase tracking-widest px-2 py-0.5 bg-primary/20 text-primary border border-primary/30 rounded-full shrink-0">
+                        Ad Special
+                      </span>
+                    </div>
+
+                    {/* The custom message typed by the restaurant on the ad banner */}
+                    <p className="text-xs text-stone-200 font-medium leading-snug line-clamp-2">
+                      {activeAd.message || `🔥 Special offer posted on our ad banner! Tap to view full menu and order.`}
+                    </p>
+
+                    {/* Tap Instruction Button */}
+                    <div className="pt-2 flex items-center justify-between text-[10px] text-primary font-black uppercase tracking-wider">
+                      <span className="flex items-center gap-1 group-hover:translate-x-1 transition-transform">
+                        Tap to view menu & order ➔
+                      </span>
+                      {notificationAdImages.length > 1 && (
+                        <span className="text-[9px] text-white/40 normal-case font-normal">
+                          ({activeAdNotificationIndex + 1} of {notificationAdImages.length})
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Next/Prev pagination control if multiple ad banners exist */}
+                {notificationAdImages.length > 1 && (
+                  <div className="flex justify-end gap-1 mt-2.5 pt-2 border-t border-white/10" onClick={(e) => e.stopPropagation()}>
+                    <button
+                      type="button"
+                      onClick={() => setActiveAdNotificationIndex((prev) => (prev - 1 + notificationAdImages.length) % notificationAdImages.length)}
+                      className="px-2.5 py-1 text-[9px] font-bold text-white/60 hover:text-white bg-white/5 hover:bg-white/10 rounded-lg transition-all"
+                    >
+                      ◀ Prev Promo
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveAdNotificationIndex((prev) => (prev + 1) % notificationAdImages.length)}
+                      className="px-2.5 py-1 text-[9px] font-bold text-white/60 hover:text-white bg-white/5 hover:bg-white/10 rounded-lg transition-all"
+                    >
+                      Next Promo ▶
+                    </button>
+                  </div>
+                )}
+              </div>
+            </motion.div>
+          );
+        })()}
+      </AnimatePresence>
+
+      {/* Floating Push Notification Bell Trigger when unread ad banner notifications exist */}
+      {notificationAdImages.length > 0 && !isAdNotificationOpen && !hasDismissedAdNotification && (
+        <button
+          type="button"
+          onClick={() => {
+            setIsAdNotificationOpen(true);
+            setHasDismissedAdNotification(false);
+          }}
+          className="fixed bottom-24 right-5 z-40 p-3.5 bg-primary hover:bg-primary-dark text-white rounded-2xl shadow-[0_10px_30px_rgba(230,57,70,0.5)] border border-white/20 transition-all hover:scale-110 active:scale-95 flex items-center gap-2 group cursor-pointer"
+          title="View Store Push Notifications"
+        >
+          <div className="relative">
+            <Bell size={20} className="animate-bounce" />
+            <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-emerald-400 rounded-full border-2 border-primary animate-ping" />
+          </div>
+          <span className="text-xs font-black uppercase tracking-wider hidden sm:inline">
+            {notificationAdImages.length} Store Notification{notificationAdImages.length > 1 ? 's' : ''}
+          </span>
+        </button>
+      )}
     </div>
   );
 }
@@ -3987,9 +8300,14 @@ const PaystackGateway = memo(({
   email,
   amount,
   deliveryFee,
+  isInHouseDelivery = false,
   serviceFee,
   smallOrderFee,
+  tipAmount = 0,
   cartTotal = 0,
+  estimatedCommissionFee = 0,
+  restaurantPendingRefundDebt = 0,
+  restaurantPendingCodDebt = 0,
   subaccountCode,
   publicKey,
   onSuccess,
@@ -3999,16 +8317,21 @@ const PaystackGateway = memo(({
   email: string;
   amount: number;
   deliveryFee: number;
+  isInHouseDelivery?: boolean;
   serviceFee: number;
   smallOrderFee?: number;
+  tipAmount?: number;
   cartTotal?: number;
+  estimatedCommissionFee?: number;
+  restaurantPendingRefundDebt?: number;
+  restaurantPendingCodDebt?: number;
   subaccountCode?: string;
   publicKey: string;
-  onSuccess: (response: any) => void;
+  onSuccess: (response: any, recoveredRefundDebt: number, recoveredCodDebt: number) => void;
   onClose: () => void;
   loading: boolean;
 }) => {
-  const config = useMemo(() => {
+  const { config, plannedRefundDebtRecovery, plannedCodDebtRecovery } = useMemo(() => {
     const baseConfig: any = {
       reference: (new Date()).getTime().toString(),
       email: email || 'customer@thecrave.co.za',
@@ -4017,40 +8340,93 @@ const PaystackGateway = memo(({
       currency: 'ZAR',
     };
 
+    const restaurantPaystackShare = calculateRestaurantPaystackFeeShare(amount);
+    const commissionShare = Math.max(0, Math.round((Number(estimatedCommissionFee) || 0) * 100) / 100);
+    const platformDeliveryShare = isInHouseDelivery
+      ? calculateInHousePlatformDeliveryFee(deliveryFee || 0)
+      : (deliveryFee || 0);
+    // Paystack overrides subaccount percentage_charge whenever transaction_charge is provided,
+    // so platform commission/markup must be included explicitly in transaction_charge.
+    const basePlatformShare =
+      platformDeliveryShare +
+      (serviceFee || 0) +
+      (smallOrderFee || 0) +
+      (tipAmount || 0) +
+      commissionShare +
+      restaurantPaystackShare;
+    const estimatedRestaurantNet = Math.max(
+      0,
+      Math.round((amount - basePlatformShare) * 100) / 100
+    );
+
+    const refundRecoveryAmount = Math.round(
+      Math.min(
+        Math.max(0, Number(restaurantPendingRefundDebt) || 0),
+        estimatedRestaurantNet
+      ) * 100
+    ) / 100;
+
+    const remainingForCodDebt = Math.max(0, Math.round((estimatedRestaurantNet - refundRecoveryAmount) * 100) / 100);
+    const codRecoveryAmount = Math.round(
+      Math.min(
+        Math.max(0, Number(restaurantPendingCodDebt) || 0),
+        remainingForCodDebt
+      ) * 100
+    ) / 100;
+
     if (subaccountCode) {
-      baseConfig.subaccount = subaccountCode;
-      baseConfig.bearer = "subaccount"; // Subaccount pays the Paystack fee
-      const platformShare = deliveryFee + (serviceFee || 0) + (smallOrderFee || 0);
-      if (platformShare > 0) {
-        baseConfig.transaction_charge = Math.round(platformShare * 100);
+      const totalTransactionCharge = basePlatformShare + refundRecoveryAmount + codRecoveryAmount;
+      // Paystack rejects split payments if transaction_charge + subaccount share reaches/exceeds order amount.
+      // Leave a safe margin for the subaccount when splitting; otherwise capture 100% into the main platform account cleanly.
+      const maxSafeSubaccountCharge = Math.max(0, amount - Math.max(5, Math.round(amount * 0.25 * 100) / 100));
+
+      if (
+        totalTransactionCharge >= amount - 0.01 ||
+        ((refundRecoveryAmount > 0 || codRecoveryAmount > 0) && totalTransactionCharge > maxSafeSubaccountCharge)
+      ) {
+        // Omit subaccount so 100% settles directly to platform account safely
+      } else {
+        baseConfig.subaccount = subaccountCode;
+        baseConfig.bearer = "account"; // Platform absorbs 65% of Paystack fee; collects restaurant's 35% share via transaction_charge
+        if (totalTransactionCharge > 0) {
+          baseConfig.transaction_charge = Math.round(totalTransactionCharge * 100);
+        }
       }
     }
 
-    return baseConfig;
-  }, [email, amount, deliveryFee, serviceFee, smallOrderFee, subaccountCode, publicKey]);
+    return {
+      config: baseConfig,
+      plannedRefundDebtRecovery: refundRecoveryAmount,
+      plannedCodDebtRecovery: codRecoveryAmount
+    };
+  }, [email, amount, deliveryFee, isInHouseDelivery, serviceFee, smallOrderFee, tipAmount, estimatedCommissionFee, restaurantPendingRefundDebt, restaurantPendingCodDebt, subaccountCode, publicKey]);
 
   const initializePayment = usePaystackPayment(config);
 
   return (
-    <div className="p-6 bg-white border-2 border-primary/10 rounded-2xl shadow-sm mb-6">
-      <div className="flex items-center justify-between mb-8">
+    <div 
+      className="p-6 bg-white border-2 border-primary/20 rounded-3xl shadow-xl mb-6 text-left relative overflow-hidden transition-all"
+    >
+      <div className="flex items-center justify-between mb-6">
         <div>
-          <h3 className="font-black text-text-main text-lg italic uppercase tracking-tight">Secure Payment</h3>
+          <div className="flex items-center gap-2">
+            <h3 className="font-black text-text-main text-lg italic uppercase tracking-tight">Paystack Gateway</h3>
+          </div>
           <p className="text-[10px] text-text-dim uppercase font-bold tracking-widest">
-            via Paystack Gateway
+            Card, EFT, Bank &amp; Mobile Checkout
           </p>
         </div>
-        <div className="flex gap-1">
-          <div className="h-6 w-10 bg-stone-50 border border-stone-100 rounded flex items-center justify-center p-1">
-            <img src="https://upload.wikimedia.org/wikipedia/commons/thumb/2/2a/Mastercard-logo.svg/1280px-Mastercard-logo.svg.png" alt="Mastercard" className="h-full object-contain" referrerPolicy="no-referrer" />
+        <div className="flex items-center gap-1.5">
+          <div className="h-7 w-11 bg-white border border-stone-200 rounded-md flex items-center justify-center p-1 shadow-xs">
+            <MastercardLogo className="h-4 w-auto" />
           </div>
-          <div className="h-6 w-10 bg-stone-50 border border-stone-100 rounded flex items-center justify-center p-1">
-            <img src="https://upload.wikimedia.org/wikipedia/commons/thumb/5/5e/Visa_Inc._logo.svg/2560px-Visa_Inc._logo.svg.png" alt="Visa" className="h-full object-contain" referrerPolicy="no-referrer" />
+          <div className="h-7 w-11 bg-white border border-stone-200 rounded-md flex items-center justify-center p-1 shadow-xs">
+            <VisaLogo className="h-3.5 w-auto" />
           </div>
         </div>
       </div>
 
-      <div className="bg-stone-50 rounded-2xl p-6 mb-8 border border-stone-100 text-center">
+      <div className="bg-stone-50 rounded-2xl p-6 mb-8 border border-stone-100 text-center relative overflow-hidden">
         <p className="text-[10px] text-text-dim uppercase font-bold tracking-widest mb-1">Total Amount Payable</p>
         <div className="text-4xl font-black text-primary font-mono tracking-tighter">
           {formatCurrency(amount)}
@@ -4058,13 +8434,16 @@ const PaystackGateway = memo(({
         <div className="mt-2 text-[10px] text-text-dim font-bold flex items-center justify-center gap-2">
           <span className="px-2 py-0.5 bg-stone-200 rounded text-stone-600">ZAR</span>
           <ShieldCheck size={12} className="text-emerald-500" />
-          <span className="text-emerald-500">Secure</span>
+          <span className="text-emerald-500">256-Bit SSL Encrypted</span>
         </div>
       </div>
 
       <button
         onClick={() => {
-          initializePayment({ onSuccess, onClose });
+          initializePayment({
+            onSuccess: (resp: any) => onSuccess(resp, plannedRefundDebtRecovery, plannedCodDebtRecovery),
+            onClose,
+          });
         }}
         disabled={loading}
         className="w-full py-4 bg-primary text-white rounded-xl font-bold text-lg hover:opacity-90 transition-all flex items-center justify-center gap-2 shadow-lg shadow-primary/20 disabled:opacity-50"
@@ -4077,203 +8456,46 @@ const PaystackGateway = memo(({
         <p className="text-[10px] text-text-dim uppercase font-bold tracking-widest mb-4">
           Trusted by thousands of African businesses
         </p>
-        <div className="flex justify-center items-center gap-4">
-           <img 
-             src="https://upload.wikimedia.org/wikipedia/commons/x/x1/Paystack_logo.png" 
-             alt="Paystack" 
-             className="h-6" 
-             referrerPolicy="no-referrer"
-             onError={(e) => {
-               (e.target as HTMLImageElement).src = 'https://paystack.com/assets/img/logos/paystack-logo-blue.png';
-             }}
-           />
-           <img src="https://static.vecteezy.com/system/resources/previews/020/975/573/non_2x/pci-dss-icon-pci-dss-certified-payment-protection-and-security-icons-set-free-png.png" alt="PCI DSS" className="h-6" referrerPolicy="no-referrer" />
+        <div className="flex justify-center items-center gap-4 flex-wrap">
+          <div className="px-3 py-1.5 bg-stone-50 border border-stone-200 rounded-xl shadow-xs flex items-center justify-center">
+            <PaystackLogo className="h-5" />
+          </div>
+          <PciDssBadge className="h-7" />
         </div>
       </div>
     </div>
   );
 });
 
-function CraveCreditsWallet({ 
-  user, 
-  profile, 
-  onOpenTutorial
-}: { 
-  user: any; 
-  profile: any; 
-  onOpenTutorial?: () => void;
-}) {
-  const currentCredits = profile ? (profile.craveCredits ?? 0) : 0;
-  const [loading, setLoading] = useState(false);
-
-  const handleAddDemoCredits = async () => {
-    if (!user) return;
-    if (profile?.email !== '236lack@gmail.com' && user?.email !== '236lack@gmail.com') {
-      alert("Demo credits can only be claimed by authorized admin accounts.");
-      return;
-    }
-    setLoading(true);
-    try {
-      const userRef = doc(db, 'users', user.uid);
-      await updateDoc(userRef, {
-        craveCredits: currentCredits + 5
-      });
-      alert("🎁 5 Demo Crave Credits claimed successfully!");
-    } catch (err) {
-      console.error("Error adding demo credits:", err);
-      alert("Failed to add demo credits.");
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  if (!user) {
-    return (
-      <div id="crave-credits-wallet" className="bg-white/5 border border-white/10 rounded-2xl p-4 flex items-center gap-3 self-start md:self-auto">
-        <div className="w-10 h-10 rounded-xl bg-white/5 flex items-center justify-center text-white/40">
-          <Wallet size={18} />
-        </div>
-        <div className="text-left">
-          <span className="text-white/30 font-black text-[9px] uppercase tracking-widest block">Crave Credits</span>
-          <span className="text-white/50 text-[10px] font-bold">Sign in to check credits</span>
-        </div>
-      </div>
-    );
-  }
-
+function CustomerBenefitsGuideBadge({ onOpenTutorial }: { onOpenTutorial?: () => void }) {
   return (
-    <div id="crave-credits-wallet" className="bg-white/5 border border-white/10 rounded-3xl p-4 px-5 flex flex-col sm:flex-row items-center gap-4 self-start md:self-auto min-w-[280px]">
-      <div className="flex items-center gap-3 w-full sm:w-auto">
-        <div className="w-10 h-10 rounded-xl bg-primary/10 flex items-center justify-center text-primary relative">
-          <Coins size={18} className="animate-pulse" />
-          <span className="absolute -top-1 -right-1 flex h-2.5 w-2.5">
-            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-primary opacity-75"></span>
-            <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-primary"></span>
-          </span>
+    <div 
+      id="customer-benefits-guide-badge" 
+      onClick={onOpenTutorial}
+      className="bg-white/5 border border-white/10 hover:border-amber-500/40 hover:bg-white/10 rounded-3xl p-4 px-5 flex items-center justify-between gap-4 self-start md:self-auto min-w-[280px] max-w-full transition-all cursor-pointer shadow-md group select-none"
+    >
+      <div className="flex items-center gap-3 min-w-0">
+        <div className="w-10 h-10 rounded-2xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400 shrink-0 group-hover:bg-amber-500/20 transition-colors">
+          <Sparkles size={18} className="animate-pulse" />
         </div>
-        <div className="text-left flex-1">
-          <span className="text-white/40 font-black text-[9px] uppercase tracking-widest block">Crave Credits Wallet</span>
-          <div className="flex items-baseline gap-1.5">
-            <span className="text-white font-mono font-black text-xl">{currentCredits}</span>
-            <span className="text-white/40 text-[9px] font-bold uppercase tracking-wider">Credits</span>
-          </div>
+        <div className="text-left min-w-0">
+          <span className="text-white/40 font-black text-[9px] uppercase tracking-widest block">Customer Perks</span>
+          <span className="text-white font-extrabold text-xs sm:text-sm truncate block">Get R15 OFF Delivery</span>
         </div>
       </div>
-
-      <div className="flex gap-2 w-full sm:w-auto">
-        {onOpenTutorial && (
-          <button
-            onClick={onOpenTutorial}
-            className="px-3 py-2.5 bg-white/5 border border-white/10 hover:bg-white/10 text-white/80 hover:text-white rounded-xl font-black text-[9px] uppercase tracking-wider transition-all flex items-center gap-1 cursor-pointer"
-            title="Show Credits Rules"
-          >
-            <Info size={11} className="text-primary shrink-0" />
-            Rules
-          </button>
-        )}
-        {(profile?.email === '236lack@gmail.com' || user?.email === '236lack@gmail.com') && (
-          <button
-            disabled={loading}
-            onClick={handleAddDemoCredits}
-            className="flex-1 sm:flex-none px-4 py-2.5 bg-white/5 border border-white/10 hover:bg-white/10 text-white rounded-xl font-black text-[9px] uppercase tracking-wider transition-all flex items-center gap-1 cursor-pointer"
-          >
-            <Gift size={11} className="text-primary" />
-            Claim +5 Demo
-          </button>
-        )}
-      </div>
-    </div>
-  );
-}
-
-function CheckoutCraveCredits({
-  user,
-  profile,
-  creditsApplied,
-  setCreditsApplied,
-  cartTotal,
-  selectedRestaurant,
-  osmDistance
-}: {
-  user: any;
-  profile: any;
-  creditsApplied: boolean;
-  setCreditsApplied: (applied: boolean) => void;
-  cartTotal: number;
-  selectedRestaurant: Restaurant | null;
-  osmDistance: number | null;
-}) {
-  const currentCredits = profile ? (profile.craveCredits ?? 0) : 0;
-  const [loading, setLoading] = useState(false);
-
-  const commissionRate = selectedRestaurant?.commissionPercentage ?? 13;
-  const isEligibleRestaurant = commissionRate >= 13;
-
-  let isCartEligible = false;
-
-  if (commissionRate >= 18) {
-    if (cartTotal >= 110) {
-      isCartEligible = true;
-    }
-  } else if (commissionRate >= 16) {
-    if (cartTotal >= 150) {
-      isCartEligible = true;
-    }
-  } else if (commissionRate >= 13) {
-    if (cartTotal >= 200) {
-      isCartEligible = true;
-    }
-  }
-
-  const handleUseCredits = async () => {
-    if (!user) return;
-    if (currentCredits < 5 || !isEligibleRestaurant || !isCartEligible) return;
-    setLoading(true);
-    try {
-      const userRef = doc(db, 'users', user.uid);
-      await updateDoc(userRef, {
-        craveCredits: currentCredits - 5
-      });
-      setCreditsApplied(true);
-    } catch (err) {
-      console.error("Error using credits:", err);
-      alert("Failed to apply credits. Please try again.");
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  if (!user) return null;
-
-  if (creditsApplied) {
-    return (
-      <div id="checkout-crave-credits" className="mb-6 text-left">
-        <div className="p-3 bg-emerald-500/10 border border-emerald-500/20 rounded-xl flex items-center justify-between text-emerald-400 font-bold text-xs uppercase tracking-wider">
-          <div className="flex items-center gap-2">
-            <Check size={14} className="text-emerald-400 shrink-0" />
-            <span>5 Credits Applied — R15.00 Delivery Discount Active!</span>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  const canUseCredits = isEligibleRestaurant && isCartEligible && currentCredits >= 5;
-
-  if (!canUseCredits) {
-    return null;
-  }
-
-  return (
-    <div id="checkout-crave-credits" className="mb-6 text-left">
-      <button
-        disabled={loading}
-        onClick={handleUseCredits}
-        className="w-full py-3 px-4 bg-primary hover:opacity-90 text-white rounded-xl font-black text-xs uppercase tracking-widest flex items-center justify-center gap-2 transition-all cursor-pointer shadow-lg shadow-primary/20"
-      >
-        <Sparkles size={14} className="animate-pulse shrink-0" />
-        <span>Use 5 Credits for R15 Delivery Discount</span>
-      </button>
+      {onOpenTutorial && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpenTutorial();
+          }}
+          className="px-3.5 py-2.5 bg-amber-500 hover:bg-amber-400 text-black font-black text-[10px] uppercase tracking-wider rounded-xl transition-all shadow-md shadow-amber-500/20 flex items-center gap-1.5 cursor-pointer shrink-0"
+        >
+          <Info size={12} className="stroke-[2.5]" />
+          Benefits
+        </button>
+      )}
     </div>
   );
 }

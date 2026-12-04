@@ -1,4 +1,26 @@
-import { FoodProduct } from './types';
+import { FoodProduct, Restaurant, CuisineOption } from './types';
+
+export const DEFAULT_RESTAURANTS: Restaurant[] = [
+  {
+    id: 'the-crave',
+    name: 'The Crave',
+    description: 'Signature flame-grilled BBQ beef ribs, succulent T-bones, burgers and golden fries.',
+    imageUrl: 'https://images.unsplash.com/photo-1544025162-d76694265947?w=800&auto=format&fit=crop&q=80',
+    category: 'Grill & Steaks',
+    address: 'Vilakazi Precinct & Central Operations Hub, Soweto / Johannesburg',
+    lat: -26.2384,
+    lng: 27.9088,
+    rating: 4.9,
+    ratingCount: 184,
+    totalRatings: 184,
+    deliveryTime: '25-40 min',
+    isOpen: true,
+    visibilityPerimeter: 99999,
+    commissionPercentage: 7,
+    commissionRate: 7,
+    createdAt: '2026-01-01T00:00:00.000Z'
+  }
+];
 
 export const FOOD_PRODUCTS: FoodProduct[] = [
   {
@@ -43,4 +65,14 @@ export const FOOD_PRODUCTS: FoodProduct[] = [
   },
 ];
 
-export const WHATSAPP_NUMBER = '27123456789';
+export const DEFAULT_CUISINES: CuisineOption[] = [
+  { id: 'all', name: 'All Cuisines', emoji: '🍽️', keywords: [] },
+  { id: 'grill', name: 'Grill & Steaks', emoji: '🥩', keywords: ['grill', 'steak', 'bbq', 'ribs', 'meat'] },
+  { id: 'burgers', name: 'Burgers', emoji: '🍔', keywords: ['burger', 'smash', 'patty'] },
+  { id: 'wings', name: 'Wings & Chicken', emoji: '🍗', keywords: ['chicken', 'wings', 'peri-peri'] }
+];
+
+export const WHATSAPP_NUMBER = '27721234567';
+
+export const DEFAULT_ADMIN_DRIVE_FOLDER_ID = '1ifhynD9I0fk5P0i_hVMUOA87a-_v8xbX';
+export const DEFAULT_ADMIN_DRIVE_FOLDER_URL = 'https://drive.google.com/drive/folders/1ifhynD9I0fk5P0i_hVMUOA87a-_v8xbX?usp=sharing';

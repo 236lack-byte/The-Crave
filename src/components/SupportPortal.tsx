@@ -136,12 +136,12 @@ const SupportPortal: React.FC<SupportPortalProps> = ({ onBack }) => {
   return (
     <div className="relative min-h-screen text-white font-sans pb-20 overflow-x-hidden bg-[#0a0a0a]">
       {/* Background Layer */}
-      <div className="fixed inset-0 z-0 bg-[#0a0a0a]">
+      <div className="fixed inset-0 z-0 bg-[#0a0a0a] pointer-events-none">
         <div 
-          className="absolute inset-0 bg-cover bg-center bg-no-repeat opacity-20 mix-blend-overlay"
+          className="absolute inset-0 bg-cover bg-center bg-no-repeat opacity-25"
           style={{ backgroundImage: `url('https://images.unsplash.com/photo-1555396273-367ea4eb4db5?auto=format&fit=crop&q=80&w=2074')` }}
         />
-        <div className="absolute inset-0 bg-gradient-to-t from-black via-black/95 to-transparent" />
+        <div className="absolute inset-0 bg-gradient-to-b from-black/75 via-stone-950/85 to-black/95" />
       </div>
 
       <div className="relative z-10">

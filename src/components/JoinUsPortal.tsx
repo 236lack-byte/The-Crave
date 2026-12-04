@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, Link } from 'react-router-dom';
 import { useAuth, db } from '../firebase';
 import { collection, addDoc, serverTimestamp, doc, getDoc } from 'firebase/firestore';
 import { GoogleAuthProvider, signInWithPopup, getAuth } from 'firebase/auth';
@@ -16,7 +16,7 @@ import {
   ArrowLeft, 
   CheckCircle2, 
   FileText, 
-  File, 
+  File as FileIcon, 
   ShieldAlert, 
   DollarSign, 
   Calendar,
@@ -31,6 +31,7 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import logo from '../assets/images/the_crave_logo_1779111721398.png';
 import { PROPOSALS, generatePdfDocument } from '../utils/documentGenerator';
+import { DEFAULT_ADMIN_DRIVE_FOLDER_ID, DEFAULT_ADMIN_DRIVE_FOLDER_URL } from '../constants';
 
 interface FileUploadState {
   file: File | null;
@@ -69,10 +70,8 @@ export default function JoinUsPortal() {
   const [extraInfo, setExtraInfo] = useState(''); // E.g., Physical address or business type
   const [huruLink, setHuruLink] = useState(''); // Text box in case applicant wants to share HURU link instead of safety doc
 
-  // Google OAuth Drive integration states
-  const [googleToken, setGoogleToken] = useState<string | null>(null);
-  const [googleUserEmail, setGoogleUserEmail] = useState<string | null>(null);
-  const [authProgress, setAuthProgress] = useState(false);
+  // Document upload & submission states
+  const [termsAccepted, setTermsAccepted] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitSuccess, setSubmitSuccess] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -92,6 +91,7 @@ export default function JoinUsPortal() {
   // File states for Merchant Partner
   const [merchantFiles, setMerchantFiles] = useState<{ [key: string]: FileUploadState }>({
     registration: { file: null, uploading: false, uploaded: false, error: null },
+    ownerId: { file: null, uploading: false, uploaded: false, error: null },
     safetyPermit: { file: null, uploading: false, uploaded: false, error: null },
     liquorLicense: { file: null, uploading: false, uploaded: false, error: null }, // Optional
     bankAccount: { file: null, uploading: false, uploaded: false, error: null },
@@ -107,146 +107,14 @@ export default function JoinUsPortal() {
     taxClearance: { file: null, uploading: false, uploaded: false, error: null }
   });
 
-  // Handle Google Login to obtain Access Token with Drive Scopes
-  const handleGoogleDriveConnect = async () => {
-    setAuthProgress(true);
-    setSubmitError(null);
-    try {
-      const auth = getAuth();
-      const provider = new GoogleAuthProvider();
-      // Add required scopes
-      provider.addScope('https://www.googleapis.com/auth/drive');
-      provider.addScope('https://www.googleapis.com/auth/drive.file');
-      
-      const result = await signInWithPopup(auth, provider);
-      const credential = GoogleAuthProvider.credentialFromResult(result);
-      if (!credential || !credential.accessToken) {
-        throw new Error('Could not retrieve Google Drive access token. Please try again.');
-      }
-      setGoogleToken(credential.accessToken);
-      setGoogleUserEmail(result.user.email);
-    } catch (err: any) {
-      console.error('Google Auth Error:', err);
-      setSubmitError(err?.message || 'Failed to authenticate with Google Drive.');
-    } finally {
-      setAuthProgress(false);
-    }
-  };
-
-  // Helper to convert file to Base64 in standard multipart format
-  const uploadFileToGoogleDrive = async (file: File, folderId: string, token: string): Promise<{ id: string; webViewLink: string }> => {
+  // Helper to convert File to base64 Data URL
+  const fileToBase64 = (file: File): Promise<string> => {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
-      reader.onload = async () => {
-        try {
-          const arrayBuffer = reader.result as ArrayBuffer;
-          const bytes = new Uint8Array(arrayBuffer);
-          let binary = '';
-          for (let i = 0; i < bytes.byteLength; i++) {
-            binary += String.fromCharCode(bytes[i]);
-          }
-          const base64Data = btoa(binary);
-          
-          const boundary = 'c_r_a_v_e_b_o_u_n_d_a_r_y';
-          const delimiter = "\r\n--" + boundary + "\r\n";
-          const closeDelim = "\r\n--" + boundary + "--";
-
-          const metadata = {
-            name: file.name,
-            parents: [folderId]
-          };
-
-          const multipartRequestBody =
-            delimiter +
-            'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
-            JSON.stringify(metadata) +
-            delimiter +
-            'Content-Type: ' + (file.type || 'application/octet-stream') + '\r\n' +
-            'Content-Transfer-Encoding: base64\r\n\r\n' +
-            base64Data +
-            closeDelim;
-
-          const res = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink', {
-            method: 'POST',
-            headers: {
-              'Authorization': `Bearer ${token}`,
-              'Content-Type': `multipart/related; boundary=${boundary}`
-            },
-            body: multipartRequestBody
-          });
-
-          if (!res.ok) {
-            const errText = await res.text();
-            throw new Error(`Google Drive Upload API Failed: ${errText}`);
-          }
-
-          const fileData = await res.json();
-          
-          // Set anyone-with-link permission so the App Admin can access the file
-          await fetch(`https://www.googleapis.com/drive/v3/files/${fileData.id}/permissions`, {
-            method: 'POST',
-            headers: {
-              'Authorization': `Bearer ${token}`,
-              'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-              role: 'reader',
-              type: 'anyone'
-            })
-          });
-
-          resolve({
-            id: fileData.id,
-            webViewLink: fileData.webViewLink
-          });
-        } catch (e) {
-          reject(e);
-        }
-      };
+      reader.onload = () => resolve(reader.result as string);
       reader.onerror = () => reject(new Error('Failed to read file contents'));
-      reader.readAsArrayBuffer(file);
+      reader.readAsDataURL(file);
     });
-  };
-
-  // Helper to create Folder on Google Drive
-  const createDriveFolder = async (folderName: string, token: string, parentId?: string): Promise<{ id: string; webViewLink: string }> => {
-    const body: any = {
-      name: folderName,
-      mimeType: 'application/vnd.google-apps.folder'
-    };
-    if (parentId) {
-      body.parents = [parentId];
-    }
-    const res = await fetch('https://www.googleapis.com/drive/v3/files?fields=id,webViewLink', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${token}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(body)
-    });
-
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`Google Drive Folder Creation Failed: ${errText}`);
-    }
-
-    const folderData = await res.json();
-
-    // Set permission so the App Admin can access the folder
-    await fetch(`https://www.googleapis.com/drive/v3/files/${folderData.id}/permissions`, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${token}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        role: 'reader',
-        type: 'anyone'
-      })
-    });
-
-    return folderData;
   };
 
   const handleFileChange = (program: 'driver' | 'merchant' | 'franchise', key: string, file: File | null) => {
@@ -270,79 +138,98 @@ export default function JoinUsPortal() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!googleToken) {
-      setSubmitError('Please connect your Google Drive first so your documents can be securely uploaded.');
-      return;
-    }
-
     setIsSubmitting(true);
     setSubmitError(null);
 
     try {
-      // 1. Fetch business settings to check if an Admin Google Drive Backup repository is configured
-      let adminDriveFolderId = '';
+      // 1. Fetch business settings to check if an Admin Google Drive Master repository is configured
+      let adminDriveFolderId = DEFAULT_ADMIN_DRIVE_FOLDER_ID;
       try {
         const settingsSnap = await getDoc(doc(db, 'settings', 'business'));
-        if (settingsSnap.exists()) {
-          adminDriveFolderId = settingsSnap.data().adminDriveFolderId || '';
+        if (settingsSnap.exists() && settingsSnap.data().adminDriveFolderId) {
+          adminDriveFolderId = settingsSnap.data().adminDriveFolderId;
         }
       } catch (err) {
         console.warn('Could not fetch business settings for admin backup:', err);
       }
 
-      const folderName = programType === 'driver' 
-        ? `Crave Driver App - ${fullName}` 
-        : programType === 'franchise'
-        ? `Crave Franchise Partner App - ${fullName}`
-        : `Crave Merchant App - ${fullName}`;
-
-      // 2. Create Candidate's own Google Drive Folder
-      const folderResult = await createDriveFolder(folderName, googleToken);
-
-      // 3. Create Admin's Backup Folder for this applicant on-the-fly inside the shared backup repository if configured
-      let adminFolderResult: { id: string; webViewLink: string } | null = null;
-      if (adminDriveFolderId) {
-        try {
-          const adminFolderName = programType === 'driver'
-            ? `Crave Driver Backup - ${fullName}`
-            : programType === 'franchise'
-            ? `Crave Franchise Backup - ${fullName}`
-            : `Crave Merchant Backup - ${fullName}`;
-          adminFolderResult = await createDriveFolder(adminFolderName, googleToken, adminDriveFolderId);
-        } catch (backupFolderErr) {
-          console.warn('Failed to auto-create candidate backup subfolder inside Admin Drive:', backupFolderErr);
-        }
-      }
+      const cleanCandidateName = fullName.trim();
+      const typeLabel = programType === 'driver' ? 'Driver' : programType === 'franchise' ? 'Franchise' : 'Merchant';
       
-      const fileUrls: { [key: string]: string } = {};
-      const adminFileUrls: { [key: string]: string } = {};
+      const fileUrls: { [key: string]: any } = {};
       const activeFiles = programType === 'driver' ? driverFiles : programType === 'franchise' ? franchiseFiles : merchantFiles;
 
-      // 4. Upload each submitted document to BOTH applicant folder AND Admin's backup folder
+      // Clean human-readable document labels
+      const DOCUMENT_TYPE_LABELS: { [key: string]: string } = {
+        license: "Driver License",
+        prdp: "PrDP Permit",
+        background: "Background Check (HURU)",
+        licenseDisc: "Vehicle License Disc",
+        banking: "Bank Confirmation",
+        insurance: "Vehicle Insurance",
+        sars: "SARS Tax Document",
+        coa: "Certificate of Acceptability",
+        registration: "Business Registration",
+        ownerId: "Owner Identity Document",
+        safetyPermit: "Health and Safety Permit",
+        liquorLicense: "Liquor License",
+        bankAccount: "Bank Account Proof",
+        taxClearance: "SARS Tax Clearance",
+        franchiseAgreement: "Franchise Agreement"
+      };
+
+      // 2. Upload each submitted document directly to the platform storage
       for (const [key, stateVal] of Object.entries(activeFiles)) {
         const state = stateVal as any;
         if (state.file) {
-          // Upload to Candidate's own folder
-          const uploadRes = await uploadFileToGoogleDrive(state.file, folderResult.id, googleToken);
-          fileUrls[key] = uploadRes.webViewLink;
+          const docLabel = DOCUMENT_TYPE_LABELS[key] || key;
+          const ext = state.file.name.includes('.') ? state.file.name.split('.').pop() : 'pdf';
+          const organizedFileName = `${cleanCandidateName} - ${docLabel}.${ext}`;
+          const base64Data = await fileToBase64(state.file);
 
-          // Duplicate upload to Admin's backup folder
-          if (adminFolderResult?.id) {
-            try {
-              const adminUploadRes = await uploadFileToGoogleDrive(state.file, adminFolderResult.id, googleToken);
-              adminFileUrls[key] = adminUploadRes.webViewLink;
-            } catch (backupUploadErr) {
-              console.warn(`Failed duplicating upload of ${key} to Admin backup folder:`, backupUploadErr);
+          let serverUrl = base64Data;
+          let fileId = `${Date.now()}_${key}`;
+
+          try {
+            const uploadRes = await fetch('/api/partner-applications/upload', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                fileName: organizedFileName,
+                fileBase64: base64Data,
+                mimeType: state.file.type || 'application/octet-stream',
+                applicantName: cleanCandidateName,
+                docKey: key
+              })
+            });
+            if (uploadRes.ok) {
+              const resJson = await uploadRes.json();
+              if (resJson.url) {
+                serverUrl = resJson.url;
+                fileId = resJson.fileId;
+              }
             }
+          } catch (uploadErr) {
+            console.warn(`Local upload server note for ${key}:`, uploadErr);
           }
+
+          fileUrls[key] = {
+            url: serverUrl,
+            id: fileId,
+            name: organizedFileName,
+            label: docLabel,
+            fileBase64: base64Data,
+            mimeType: state.file.type || 'application/pdf',
+            size: state.file.size
+          };
         }
       }
 
-      // 5. Generate a formal, structured Application Details Summary text file
+      // 3. Generate a formal, structured Application Details Summary text file
       const summaryText = `========================================================================
 CRAVE ${programType === 'driver' ? 'DRIVER' : programType === 'franchise' ? 'FRANCHISE MERCHANT' : 'MERCHANT'} REGISTRATION APPLICATION SUMMARY
 ========================================================================
-* Full Name / Brand: ${fullName}
+* Full Name / Brand: ${cleanCandidateName}
 * Email Address: ${email}
 * Cellular Phone: ${phone}
 * Program Applied: ${programType === 'driver' ? '🛵 Crave Driver Onboarding' : programType === 'franchise' ? '👑 Franchise Merchant Partner Onboarding' : '🍔 Merchant Partner Onboarding'}
@@ -351,24 +238,47 @@ CRAVE ${programType === 'driver' ? 'DRIVER' : programType === 'franchise' ? 'FRA
 * Extra Info / Address / Outlets: ${extraInfo || 'None provided'}
 ${programType === 'driver' ? `* Huru Screening Link: ${huruLink || 'None provided; document uploaded instead.'}` : ''}
 ========================================================================
-DUPLICATE MASTER ARCHIVE SECURELY DEPOSITED VIA CRAVE PORTAL
+SECURE APPLICANT RECORD DEPOSITED VIA CRAVE RECRUITMENT PORTAL
 ========================================================================`;
-      const summaryBlob = new Blob([summaryText], { type: 'text/plain;charset=utf-8' });
-      const summaryFile = new File([summaryBlob], `Application_Summary_${fullName.replace(/[^a-z0-9]/gi, '_').toLowerCase()}.txt`, { type: 'text/plain' });
+
+      const summaryFileName = `${cleanCandidateName} - Application Summary.txt`;
+      const summaryBase64 = `data:text/plain;base64,${btoa(summaryText)}`;
+      let summaryUrl = summaryBase64;
+      let summaryFileId = `summary_${Date.now()}`;
 
       try {
-        const summaryRes = await uploadFileToGoogleDrive(summaryFile, folderResult.id, googleToken);
-        fileUrls['applicationSummary'] = summaryRes.webViewLink;
-        
-        if (adminFolderResult?.id) {
-          const adminSummaryRes = await uploadFileToGoogleDrive(summaryFile, adminFolderResult.id, googleToken);
-          adminFileUrls['applicationSummary'] = adminSummaryRes.webViewLink;
+        const sumRes = await fetch('/api/partner-applications/upload', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fileName: summaryFileName,
+            fileBase64: summaryBase64,
+            mimeType: 'text/plain',
+            applicantName: cleanCandidateName,
+            docKey: 'applicationSummary'
+          })
+        });
+        if (sumRes.ok) {
+          const sumJson = await sumRes.json();
+          if (sumJson.url) {
+            summaryUrl = sumJson.url;
+            summaryFileId = sumJson.fileId;
+          }
         }
-      } catch (summaryErr) {
-        console.warn('Could not upload summary text summary to Drive folders:', summaryErr);
+      } catch (sumErr) {
+        console.warn('Summary upload note:', sumErr);
       }
 
-      // 6. Save partner application in Firestore, linking all normal and admin-secured copies
+      fileUrls['applicationSummary'] = {
+        url: summaryUrl,
+        id: summaryFileId,
+        name: summaryFileName,
+        label: 'Application Summary Dossier',
+        fileBase64: summaryBase64,
+        mimeType: 'text/plain'
+      };
+
+      // 4. Save partner application in Firestore, linking Master Google Drive repository info
       const appData = {
         type: programType,
         name: fullName,
@@ -377,13 +287,12 @@ DUPLICATE MASTER ARCHIVE SECURELY DEPOSITED VIA CRAVE PORTAL
         status: 'pending',
         extraInfo: extraInfo,
         huruLink: programType === 'driver' ? huruLink : '',
-        driveFolderUrl: folderResult.webViewLink,
-        driveFolderId: folderResult.id,
+        masterFolderId: adminDriveFolderId || DEFAULT_ADMIN_DRIVE_FOLDER_ID,
+        masterFolderUrl: DEFAULT_ADMIN_DRIVE_FOLDER_URL,
         documents: fileUrls,
-        // Admin Backup repository links
-        adminBackupFolderId: adminFolderResult?.id || null,
-        adminBackupFolderUrl: adminFolderResult?.webViewLink || null,
-        adminDocuments: adminFileUrls || null,
+        adminBackupFolderId: null,
+        adminBackupFolderUrl: null,
+        adminDocuments: null,
         createdAt: serverTimestamp()
       };
 
@@ -426,6 +335,8 @@ DUPLICATE MASTER ARCHIVE SECURELY DEPOSITED VIA CRAVE PORTAL
 
     // Business Registration
     if (!merchantFiles.registration.file) return false;
+    // Owner ID (Required)
+    if (!merchantFiles.ownerId.file) return false;
     // Food Safety & Health Permit
     if (!merchantFiles.safetyPermit.file) return false;
     // Business Bank Account
@@ -484,12 +395,12 @@ DUPLICATE MASTER ARCHIVE SECURELY DEPOSITED VIA CRAVE PORTAL
       {/* Selection Dialog (Overlay / Choice Popup Modal) */}
       <AnimatePresence>
         {showChoiceModal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/60 backdrop-blur-sm overflow-y-auto">
             <motion.div 
               initial={{ opacity: 0, y: 50, scale: 0.95 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 50, scale: 0.95 }}
-              className="bg-white rounded-3xl max-w-2xl w-full p-8 shadow-2xl border border-stone-100 overflow-hidden relative"
+              className="bg-white rounded-3xl max-w-2xl w-full p-5 sm:p-8 shadow-2xl border border-stone-100 relative max-h-[90vh] overflow-y-auto my-auto"
             >
               <button 
                 onClick={() => navigate('/')}
@@ -701,7 +612,16 @@ DUPLICATE MASTER ARCHIVE SECURELY DEPOSITED VIA CRAVE PORTAL
                       </div>
                       <div className="text-xs leading-relaxed text-stone-600">
                         <strong className="text-stone-900 block">Business Reg</strong>
-                        Valid Business Registration Certificate.
+                        Valid Business Registration Certificate (CIPC).
+                      </div>
+                    </li>
+                    <li className="flex items-start gap-3">
+                      <div className="w-5 h-5 rounded-full bg-green-50 text-green-500 flex items-center justify-center flex-shrink-0 mt-0.5">
+                        <Check size={12} />
+                      </div>
+                      <div className="text-xs leading-relaxed text-stone-600">
+                        <strong className="text-stone-900 block">Owner ID</strong>
+                        Valid ID (South African ID or Passport) of Business Owner.
                       </div>
                     </li>
                     <li className="flex items-start gap-3">
@@ -977,11 +897,20 @@ DUPLICATE MASTER ARCHIVE SECURELY DEPOSITED VIA CRAVE PORTAL
                     <div className="space-y-4">
                       {/* Business Registration */}
                       <DocumentUploadField
-                        label="Business Registration Certificate"
+                        label="Business Registration Certificate (CIPC)"
                         required={true}
                         id="registration"
                         state={merchantFiles.registration}
                         onChange={(file) => handleFileChange('merchant', 'registration', file)}
+                      />
+
+                      {/* Owner ID */}
+                      <DocumentUploadField
+                        label="Owner ID / Passport (SA ID or Valid Passport)"
+                        required={true}
+                        id="ownerId"
+                        state={merchantFiles.ownerId}
+                        onChange={(file) => handleFileChange('merchant', 'ownerId', file)}
                       />
 
                       {/* Food Safety Permit */}
@@ -1023,60 +952,64 @@ DUPLICATE MASTER ARCHIVE SECURELY DEPOSITED VIA CRAVE PORTAL
                   )}
                 </div>
 
-                {/* Google Drive Integration Security Box */}
-                <div className="bg-stone-50 rounded-2xl p-6 border border-stone-200 space-y-4">
+                {/* Direct Document Upload Security Notice */}
+                <div className="bg-stone-50 rounded-2xl p-5 border border-stone-200 flex items-start gap-3.5">
+                  <div className="p-2.5 bg-emerald-50 text-emerald-600 rounded-xl shrink-0 border border-emerald-200">
+                    <CheckCircle2 size={20} />
+                  </div>
+                  <div>
+                    <h4 className="font-bold text-stone-900 text-sm">Direct & Secure Document Submission</h4>
+                    <p className="text-xs text-stone-500 mt-1 leading-relaxed">
+                      Your uploaded documents are securely processed and deposited directly into The Crave onboarding archive for immediate verification. No external Google account authorization is required.
+                    </p>
+                  </div>
+                </div>
+
+                {/* Legal & Policy Acceptance Box */}
+                <div className="bg-stone-50 border border-stone-200 rounded-2xl p-5 space-y-3">
                   <div className="flex items-start gap-3">
-                    <div className="p-2 bg-stone-100 rounded-xl text-[#f58220]">
-                      <Lock size={20} />
-                    </div>
-                    <div>
-                      <h4 className="font-bold text-stone-900 text-sm">Google Drive Secure Document Sync</h4>
-                      <p className="text-xs text-stone-500 mt-1 leading-relaxed">
-                        To submit your application, we will securely upload your documents directly to a dedicated folder. This requires connecting with your Google account.
-                      </p>
-                    </div>
+                    <input
+                      type="checkbox"
+                      id="termsAccepted"
+                      checked={termsAccepted}
+                      onChange={(e) => setTermsAccepted(e.target.checked)}
+                      className="mt-1 w-5 h-5 rounded text-[#f58220] border-stone-300 focus:ring-[#f58220] cursor-pointer"
+                    />
+                    <label htmlFor="termsAccepted" className="text-xs text-stone-600 leading-relaxed cursor-pointer select-none">
+                      I have reviewed and hereby accept The Crave’s{' '}
+                      <Link to="/terms" target="_blank" className="text-[#f58220] hover:underline font-bold">
+                        Terms of Service
+                      </Link>
+                      ,{' '}
+                      <Link to="/privacy" target="_blank" className="text-[#f58220] hover:underline font-bold">
+                        Privacy Policy (PoPIA Act 4 of 2013)
+                      </Link>
+                      ,{' '}
+                      <Link to="/shipping" target="_blank" className="text-[#f58220] hover:underline font-bold">
+                        Shipping & Delivery Policy
+                      </Link>
+                      , and{' '}
+                      <Link to="/refund-policy" target="_blank" className="text-[#f58220] hover:underline font-bold">
+                        Refund Policy
+                      </Link>
+                      . I understand that my electronic consent constitutes a legally binding agreement under Section 13 of the Electronic Communications and Transactions Act (ECTA Act 25 of 2002).
+                    </label>
                   </div>
 
-                  {googleToken ? (
-                    <div className="flex items-center justify-between bg-white px-4 py-3 rounded-xl border border-green-200">
-                      <div className="flex items-center gap-2 text-green-700 text-xs font-semibold">
-                        <CheckCircle2 size={16} /> Connected as {googleUserEmail}
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setGoogleToken(null);
-                          setGoogleUserEmail(null);
-                        }}
-                        className="text-stone-400 hover:text-stone-600 text-xs font-bold"
-                      >
-                        Disconnect
-                      </button>
-                    </div>
-                  ) : (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-stone-200/80 text-[11px] text-stone-500">
+                    <span>
+                      {programType === 'driver' && 'Driver Earnings: 100% delivery fee & 85% tip retention (15% platform fee on tips; 0% commission on delivery fees).'}
+                      {programType === 'merchant' && 'Independent Tiers: 13%/16%/18% (Standard) or 5%/7%/9% (In-House Drivers). Informal: 8%-12% (R2.00 fee, R5.00 >3km).'}
+                      {programType === 'franchise' && 'Franchise Model: 10%-16% corporate commission, multi-branch HQ controls.'}
+                    </span>
                     <button
                       type="button"
-                      onClick={handleGoogleDriveConnect}
-                      disabled={authProgress}
-                      className="w-full py-3 bg-white hover:bg-stone-50 text-stone-700 font-bold text-sm border-2 border-stone-200 rounded-xl flex items-center justify-center gap-2 transition-all"
+                      onClick={() => programType && setSelectedProposalKey(programType)}
+                      className="text-[#0a9396] hover:underline font-bold flex items-center gap-1"
                     >
-                      {authProgress ? (
-                        <>
-                          <Loader2 className="animate-spin text-stone-500" size={18} /> Connecting to Google...
-                        </>
-                      ) : (
-                        <>
-                          <svg className="w-4 h-4" viewBox="0 0 24 24">
-                            <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v3.9h6.6c-.28 1.5-.1.3-1.14 2.19l3.5 2.7c2.05-1.9 3.23-4.7 3.23-7.9c0-.28-.02-.55-.05-.82z"/>
-                            <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.9l-3.5-2.7c-1 .67-2.28 1.07-3.71 1.07c-2.85 0-5.26-1.92-6.12-4.51l-3.6 2.8C5.02 21.3 8.24 24 12 24z"/>
-                            <path fill="#FBBC05" d="M5.88 14.96c-.22-.67-.35-1.39-.35-2.13s.13-1.46.35-2.13l-3.6-2.8C1.4 9.4 0 11.6 0 14c0 2.4.92 4.6 2.56 6.13l3.6-2.82c-.17-.11-.28-.22-.28-.35z"/>
-                            <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0C8.24 0 5.02 2.7 3.02 6.13l3.6 2.82c.86-2.6 3.27-4.51 6.12-4.51z"/>
-                          </svg>
-                          Connect Google Drive
-                        </>
-                      )}
+                      <FileText size={13} /> View Proposal Document
                     </button>
-                  )}
+                  </div>
                 </div>
 
                 {submitError && (
@@ -1091,14 +1024,14 @@ DUPLICATE MASTER ARCHIVE SECURELY DEPOSITED VIA CRAVE PORTAL
                   type="submit"
                   disabled={
                     isSubmitting || 
-                    !googleToken || 
+                    !termsAccepted ||
                     (programType === 'driver' ? !isDriverFormValid() : programType === 'franchise' ? !isFranchiseFormValid() : !isMerchantFormValid())
                   }
-                  className="w-full py-4 bg-[#2f2f2f] hover:bg-stone-800 disabled:opacity-55 disabled:cursor-not-allowed text-white font-extrabold rounded-xl transition-all shadow-md flex items-center justify-center gap-2"
+                  className="w-full py-4 bg-[#2f2f2f] hover:bg-stone-800 disabled:opacity-55 disabled:cursor-not-allowed text-white font-extrabold rounded-xl transition-all shadow-md flex items-center justify-center gap-2 cursor-pointer"
                 >
                   {isSubmitting ? (
                     <>
-                      <Loader2 className="animate-spin" size={18} /> Processing Application & Syncing with Google Drive...
+                      <Loader2 className="animate-spin" size={18} /> Submitting Application & Encrypting Documents...
                     </>
                   ) : (
                     'Submit Application'

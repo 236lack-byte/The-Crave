@@ -13,6 +13,7 @@ import {
   Info
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
+import { PAYSTACK_PLATFORM_FEE_SHARE_RATIO, PAYSTACK_RESTAURANT_FEE_SHARE_RATIO } from '../lib/payouts';
 
 // Custom format helper for Rands (ZAR)
 const formatZAR = (amount: number) => {
@@ -49,13 +50,17 @@ export default function FormulaCalculator() {
   const [restCommissionRate, setRestCommissionRate] = useState<number>(18);
   const [restBatchDiscount, setRestBatchDiscount] = useState<number>(3);
   const [applyBatchDiscount, setApplyBatchDiscount] = useState<boolean>(true);
-  const [restCardFeeMode, setRestCardFeeMode] = useState<'percentage' | 'paystack' | 'none'>('percentage');
-  const [restMerchantCardRate, setRestMerchantCardRate] = useState<number>(2.5); // 2.5% card processing fee
+  const [restCardFeeMode, setRestCardFeeMode] = useState<'percentage' | 'paystack' | 'none'>('paystack');
+  const [restMerchantCardRate, setRestMerchantCardRate] = useState<number>(2.5); // Optional flat merchant fee mode
   
-  // Paystack parameters (Default to SA Local Card rates: 2.9% + R1.00, excl. VAT)
-  const [paystackPercentage, setPaystackPercentage] = useState<number>(2.9);
-  const [paystackFlat, setPaystackFlat] = useState<number>(1.00);
+  // Paystack parameters (Default to Ozow EFT & Capitec Pay: 2.0% + R0.00 flat fee, excl. 15% VAT)
+  const [paystackPercentage, setPaystackPercentage] = useState<number>(2.0);
+  const [paystackFlat, setPaystackFlat] = useState<number>(0);
   const [paystackVat, setPaystackVat] = useState<number>(15);
+  const [paystackRestaurantSplitPct, setPaystackRestaurantSplitPct] = useState<number>(
+    Math.round(PAYSTACK_RESTAURANT_FEE_SHARE_RATIO * 100)
+  );
+  const paystackPlatformSplitPct = Math.max(0, 100 - paystackRestaurantSplitPct);
 
   // ==========================================
   // 3. COURIER (DRIVER) CONFIGURATION VARIABLES
@@ -132,8 +137,9 @@ export default function FormulaCalculator() {
           cardFee = order.subtotal * (restMerchantCardRate / 100);
         } else if (restCardFeeMode === 'paystack') {
           // Paystack charges on the entire transaction (subtotal + deliveryFee + serviceFee + orderExtraDistance)
-          // SPLIT 50/50: Restaurant pays half of the True Paystack fee, and the platform pays the other half
-          cardFee = (calculatePaystackFeeValue(order.subtotal + order.deliveryFee + order.serviceFee + orderExtraDistance)) / 2;
+          // Current live split: 65% Platform / 35% Restaurant (configurable via paystackRestaurantSplitPct)
+          const fullGatewayFee = calculatePaystackFeeValue(order.subtotal + order.deliveryFee + order.serviceFee + orderExtraDistance);
+          cardFee = Math.round(fullGatewayFee * (paystackRestaurantSplitPct / 100) * 100) / 100;
         }
       }
 
@@ -440,17 +446,17 @@ export default function FormulaCalculator() {
                           </button>
                           <button
                             type="button"
-                            onClick={() => setRestCommissionRate(15)}
-                            className={`px-2 py-1 text-[10px] font-bold rounded-lg transition-all ${restCommissionRate === 15 ? 'bg-[#f58220] text-white' : 'bg-stone-100 text-stone-600 hover:bg-stone-200'}`}
+                            onClick={() => setRestCommissionRate(16)}
+                            className={`px-2 py-1 text-[10px] font-bold rounded-lg transition-all ${restCommissionRate === 16 ? 'bg-[#f58220] text-white' : 'bg-stone-100 text-stone-600 hover:bg-stone-200'}`}
                           >
-                            15% Silver (R140+)
+                            16% Silver (R160+)
                           </button>
                           <button
                             type="button"
-                            onClick={() => setRestCommissionRate(12)}
-                            className={`px-2 py-1 text-[10px] font-bold rounded-lg transition-all ${restCommissionRate === 12 ? 'bg-amber-600 text-white' : 'bg-stone-100 text-stone-600 hover:bg-stone-200'}`}
+                            onClick={() => setRestCommissionRate(13)}
+                            className={`px-2 py-1 text-[10px] font-bold rounded-lg transition-all ${restCommissionRate === 13 ? 'bg-amber-600 text-white' : 'bg-stone-100 text-stone-600 hover:bg-stone-200'}`}
                           >
-                            12% Gold (R200+)
+                            13% Basic (R220+)
                           </button>
                         </div>
                       </div>
@@ -514,10 +520,10 @@ export default function FormulaCalculator() {
                               ? 'border-[#f58220] bg-[#f58220]/5 font-black text-stone-800 text-xs shadow-sm'
                               : 'border-stone-200 text-stone-500 text-xs hover:bg-stone-50 font-medium'
                           }`}
-                          title="The actual Paystack transaction cost is split equally: restaurant pays 50%, platform absorbs 50%."
+                          title={`The actual Paystack transaction cost is split ${paystackPlatformSplitPct}% Platform / ${paystackRestaurantSplitPct}% Restaurant.`}
                         >
                           <span>True Paystack Fee</span>
-                          <span className="text-[9px] font-black text-[#f58220]">(50/50 Split)</span>
+                          <span className="text-[9px] font-black text-[#f58220]">({paystackPlatformSplitPct}/{paystackRestaurantSplitPct} Split)</span>
                         </button>
                         <button
                           onClick={() => setRestCardFeeMode('none')}
@@ -551,11 +557,26 @@ export default function FormulaCalculator() {
                         Paystack Gateway Base Constants (Platform Cost / True Merchant Fee)
                       </label>
                       <p className="text-[10px] text-stone-500 mb-3 leading-normal font-semibold">
-                        💡 <strong>50/50 Split Enabled:</strong> The calculated Paystack transaction fee is split equally between the restaurant and the platform (each pays half) when <strong>True Paystack Fee</strong> mode is active.
+                        💡 <strong>{paystackPlatformSplitPct}/{paystackRestaurantSplitPct} Split Active:</strong> Using <strong>Ozow EFT &amp; Capitec Pay ({paystackPercentage}% + R{paystackFlat.toFixed(2)} + {paystackVat}% VAT)</strong>, the platform absorbs <strong>{paystackPlatformSplitPct}%</strong> and the restaurant pays <strong>{paystackRestaurantSplitPct}%</strong> when <strong>True Paystack Fee</strong> mode is active.
                       </p>
 
                       {/* Presets Row */}
-                      <div className="flex gap-2 mb-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 mb-3">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPaystackPercentage(2.0);
+                            setPaystackFlat(0);
+                            setPaystackVat(15);
+                          }}
+                          className={`py-1.5 px-3 rounded-lg border text-xs font-bold transition-all text-center ${
+                            paystackPercentage === 2.0 && paystackFlat === 0
+                              ? 'bg-[#f58220] border-[#f58220] text-white shadow-sm'
+                              : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'
+                          }`}
+                        >
+                          🏦 Ozow / Capitec Pay (2.0% + R0)
+                        </button>
                         <button
                           type="button"
                           onClick={() => {
@@ -563,7 +584,7 @@ export default function FormulaCalculator() {
                             setPaystackFlat(1.00);
                             setPaystackVat(15);
                           }}
-                          className={`flex-1 py-1.5 px-3 rounded-lg border text-xs font-bold transition-all text-center ${
+                          className={`py-1.5 px-3 rounded-lg border text-xs font-bold transition-all text-center ${
                             paystackPercentage === 2.9 && paystackFlat === 1.00
                               ? 'bg-stone-900 border-stone-900 text-white shadow-sm'
                               : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'
@@ -578,13 +599,13 @@ export default function FormulaCalculator() {
                             setPaystackFlat(1.00);
                             setPaystackVat(15);
                           }}
-                          className={`flex-1 py-1.5 px-3 rounded-lg border text-xs font-bold transition-all text-center ${
+                          className={`py-1.5 px-3 rounded-lg border text-xs font-bold transition-all text-center ${
                             paystackPercentage === 3.9 && paystackFlat === 1.00
                               ? 'bg-stone-900 border-stone-900 text-white shadow-sm'
                               : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-50'
                           }`}
                         >
-                          🌐 SA International Card (3.9% + R1.00)
+                          🌐 International Card (3.9% + R1.00)
                         </button>
                       </div>
 
@@ -595,7 +616,7 @@ export default function FormulaCalculator() {
                             type="number"
                             step="0.1"
                             value={paystackPercentage}
-                            onChange={e => setPaystackPercentage(Number(e.target.value))}
+                            onChange={e => setPaystackPercentage(Math.max(0, Number(e.target.value)))}
                             className="w-full px-2 py-1.5 border border-stone-200 rounded-lg text-xs font-bold focus:border-[#f58220] outline-none bg-white"
                           />
                         </div>
@@ -605,7 +626,7 @@ export default function FormulaCalculator() {
                             type="number"
                             step="0.1"
                             value={paystackFlat}
-                            onChange={e => setPaystackFlat(Number(e.target.value))}
+                            onChange={e => setPaystackFlat(Math.max(0, Number(e.target.value)))}
                             className="w-full px-2 py-1.5 border border-stone-200 rounded-lg text-xs font-bold focus:border-[#f58220] outline-none bg-white"
                           />
                         </div>
@@ -615,8 +636,52 @@ export default function FormulaCalculator() {
                             type="number"
                             step="0.5"
                             value={paystackVat}
-                            onChange={e => setPaystackVat(Number(e.target.value))}
+                            onChange={e => setPaystackVat(Math.max(0, Number(e.target.value)))}
                             className="w-full px-2 py-1.5 border border-stone-200 rounded-lg text-xs font-bold focus:border-[#f58220] outline-none bg-white"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Paystack Split Ratio Control */}
+                      <div className="mt-3 bg-stone-50 p-3 rounded-xl border border-stone-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div>
+                          <span className="block text-[10px] font-black text-stone-600 uppercase">Paystack Gateway Fee Split</span>
+                          <span className="text-[10px] text-stone-500 font-semibold">
+                            Platform Share: <strong className="text-stone-800">{paystackPlatformSplitPct}%</strong> &bull; Restaurant Share: <strong className="text-[#f58220]">{paystackRestaurantSplitPct}%</strong>
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setPaystackRestaurantSplitPct(Math.round(PAYSTACK_RESTAURANT_FEE_SHARE_RATIO * 100))}
+                            className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition-all ${
+                              paystackRestaurantSplitPct === Math.round(PAYSTACK_RESTAURANT_FEE_SHARE_RATIO * 100)
+                                ? 'bg-stone-900 border-stone-900 text-white'
+                                : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-100'
+                            }`}
+                          >
+                            {Math.round(PAYSTACK_PLATFORM_FEE_SHARE_RATIO * 100)}/{Math.round(PAYSTACK_RESTAURANT_FEE_SHARE_RATIO * 100)} Current
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPaystackRestaurantSplitPct(50)}
+                            className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition-all ${
+                              paystackRestaurantSplitPct === 50
+                                ? 'bg-stone-900 border-stone-900 text-white'
+                                : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-100'
+                            }`}
+                          >
+                            50/50
+                          </button>
+                          <input
+                            type="number"
+                            min={0}
+                            max={100}
+                            step={1}
+                            value={paystackRestaurantSplitPct}
+                            onChange={e => setPaystackRestaurantSplitPct(Math.min(100, Math.max(0, Number(e.target.value))))}
+                            className="w-16 px-2 py-1 border border-stone-200 rounded-lg text-xs font-bold text-center focus:border-[#f58220] outline-none bg-white"
+                            title="Restaurant Paystack Fee Share (%)"
                           />
                         </div>
                       </div>
@@ -874,11 +939,19 @@ export default function FormulaCalculator() {
                     <span className="font-bold text-white">{formatZAR(restResult.totalCommissionsEarned)}</span>
                   </div>
                   <div className="flex justify-between text-stone-400">
-                    <span>Gateway Fees Charged to Restaurant</span>
+                    <span>
+                      Gateway Fees Charged to Restaurant ({restCardFeeMode === 'paystack' ? `${paystackRestaurantSplitPct}% split` : restCardFeeMode === 'percentage' ? `${restMerchantCardRate}%` : '0%'})
+                    </span>
                     <span className="font-bold text-white">{formatZAR(restResult.totalMerchantCardFees)}</span>
                   </div>
                   <div className="flex justify-between text-stone-400">
-                    <span>Gateway Fees Paid to Paystack</span>
+                    <span>Net Gateway Cost Absorbed by Platform</span>
+                    <span className="font-bold text-rose-400">
+                      -{formatZAR(Math.max(0, platformResult.totalPaystackGatewayCost - restResult.totalMerchantCardFees))}
+                    </span>
+                  </div>
+                  <div className="flex justify-between text-stone-400">
+                    <span>Total Gateway Fees Paid to Paystack ({paystackPercentage}% + R{paystackFlat.toFixed(2)} + {paystackVat}% VAT)</span>
                     <span className="font-bold text-white">{formatZAR(platformResult.totalPaystackGatewayCost)}</span>
                   </div>
                 </div>
@@ -906,7 +979,7 @@ export default function FormulaCalculator() {
                         <div className="flex-1 min-w-0 pr-2">
                           <span className="font-bold text-stone-300 block">Order #{idx + 1} (Subtotal: {formatZAR(o.subtotal)})</span>
                           <span className="text-[10px] text-stone-500 block">
-                            Comm ({restResult.activeCommissionRate}%): -{formatZAR(o.commissionAmount)} | Card: -{formatZAR(o.cardFee)}
+                            Comm ({restResult.activeCommissionRate}%): -{formatZAR(o.commissionAmount)} | Gateway ({restCardFeeMode === 'paystack' ? `${paystackRestaurantSplitPct}% split` : restCardFeeMode === 'percentage' ? `${restMerchantCardRate}%` : '0%'}): -{formatZAR(o.cardFee)}
                           </span>
                           <span className="text-[9px] text-stone-500 block italic leading-normal">
                             Cust paid: {formatZAR(o.subtotal + o.deliveryFee + o.serviceFee + orderExtraDistance)} (incl. Delivery Base: {formatZAR(o.deliveryFee)}, Extra Dist: {formatZAR(orderExtraDistance)}, Service: {formatZAR(o.serviceFee)})
@@ -929,7 +1002,7 @@ export default function FormulaCalculator() {
                       <span className="font-bold text-rose-400">-{formatZAR(restResult.totalCommissionsEarned)}</span>
                     </div>
                     <div className="flex justify-between text-stone-400">
-                      <span>Total Card Fees Deducted</span>
+                      <span>Total Gateway Fees Deducted ({restCardFeeMode === 'paystack' ? `${paystackRestaurantSplitPct}% split` : restCardFeeMode === 'percentage' ? `${restMerchantCardRate}%` : '0%'})</span>
                       <span className="font-bold text-rose-400">-{formatZAR(restResult.totalMerchantCardFees)}</span>
                     </div>
                   </div>

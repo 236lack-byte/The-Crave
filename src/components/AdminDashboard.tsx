@@ -1,19 +1,48 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { useAuth, db, handleFirestoreError, OperationType } from '../firebase';
+import { useLocation } from 'react-router-dom';
+import { useAuth, db, handleFirestoreError, OperationType, isSystemOwnerEmail } from '../firebase';
 import { collection, query, onSnapshot, doc, updateDoc, deleteDoc, orderBy, addDoc, setDoc, getDocs, where } from 'firebase/firestore';
-import { Order, UserProfile, UserRole, FoodProduct, AuthorizedUser, BusinessSettings, BankDetails, SupportTicket, SupportTicketStatus, Restaurant, CancellationAlert, CuisineOption } from '../types';
+import { Order, UserProfile, UserRole, DriverPayoutMode, FoodProduct, AuthorizedUser, BusinessSettings, BankDetails, SupportTicket, SupportTicketStatus, Restaurant, CancellationAlert, CuisineOption, TeamChat, TransportRentalContractor, TransportRentalPayment, TransportRentalVehicleType, MenuExtraGroup, MenuPopUpExtra } from '../types';
 import { sendOrderReceipt } from '../services/emailService';
-import { formatCurrency, cn, getDistance, toDate, toISODate } from '../lib/utils';
-import { calculateDriverDue } from '../lib/payouts';
-import { Truck, CheckCircle, Clock, MapPin, Phone, Users, Package, Settings, Search, ArrowLeft, ArrowRight, CreditCard, Navigation, User, Plus, Trash2, Edit2, Save, X, ShieldCheck, Key, Landmark, Bell, Volume2, MessageCircle, Loader2, Maximize2, ChevronDown, RotateCcw, BarChart3, HelpCircle, RefreshCw, Mail, Store, Upload, TriangleAlert, ImagePlus, Utensils, ExternalLink, Check, AlertCircle, Car, Building, FileText, Folder, Crown, Download, Sparkles } from 'lucide-react';
+import { formatCurrency, cn, getDistance, toDate, toISODate, isRestaurantOpen, calculateCommissionFeeAmount, calculatePriceWithCommission, getEffectiveCommissionPercentage, getExtraPricingWithTenPercentFee } from '../lib/utils';
+import { calculateDriverDue, calculateNetInHouseDeliveryPayout, calculateRestaurantPaystackFeeShare, resolveEffectiveDeliveryRates, DeliveryPricingConfig } from '../lib/payouts';
+import { completeOrderDeliveryWithCodSettlement } from '../utils/codSettlement';
+import { Truck, CheckCircle, Clock, MapPin, Phone, Users, Package, Settings, Search, ArrowLeft, ArrowRight, CreditCard, Navigation, User, Plus, Trash2, Edit2, Save, X, ShieldCheck, ShieldAlert, Key, Landmark, Bell, Volume2, MessageCircle, Loader2, Maximize2, ChevronDown, RotateCcw, BarChart3, HelpCircle, RefreshCw, Mail, Store, Upload, TriangleAlert, ImagePlus, Utensils, ExternalLink, Check, AlertCircle, Car, Building, FileText, Folder, Crown, Download, Sparkles, Server, Bike, ShoppingBag, LocateFixed, Eye, EyeOff, Gift } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import logo from '../assets/images/the_crave_logo_1779111721398.png';
 import { ADMIN_BUSINESS_PLAN, generatePdfDocument, generateDocxBusinessPlan } from '../utils/documentGenerator';
+import { COMPREHENSIVE_MASTER_BUSINESS_PLAN } from '../data/masterEnterprisePlan';
 import imageCompression from 'browser-image-compression';
-import { MapContainer, TileLayer, Marker, useMap, Circle, Tooltip as LeafletTooltip, Popup } from 'react-leaflet';
+import { calculateOrderServiceFee, getEffectiveVisibilityCommission, getInHouseDriverTierInfo } from '../utils/restaurantUtils';
+import { MapContainer, TileLayer, Marker, useMap, Circle, Tooltip as LeafletTooltip, Popup, Polyline } from 'react-leaflet';
+import { getMapTileConfig, MAP_STYLE_OPTIONS, setPreferredMapStyle, MapStylePreset } from '../utils/mapConfig';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, ResponsiveContainer, Brush, Cell, Legend } from 'recharts';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
+import ERPBridgePanel from './ERPBridgePanel';
+import AccountingDashboard from './AccountingDashboard';
+import TeamChatPanel, { emailToSafeKey } from './TeamChatPanel';
+import { generateFullSignedContractDocument } from '../utils/seniorAdminContract';
+import {
+  OWNER_ARCHIVE_EMAIL,
+  archiveAllPendingContractsToOwnerDrive,
+  archiveDriverContractToOwnerDrive,
+  archiveRestaurantContractToOwnerDrive,
+  archiveSeniorAdminContractToOwnerDrive,
+  authorizeOwnerGoogleDrive,
+  buildDriverAgreementFallbackText,
+  buildRestaurantContractFallbackText,
+  getInMemoryOwnerDriveToken,
+  isDriverAgreementPendingDrive,
+  isOwnerArchiveAccount,
+  isRestaurantContractPendingDrive,
+  isSeniorAdminContractPendingDrive,
+  subscribeOwnerDriveTokenChange
+} from '../utils/ownerContractDriveArchive';
+import { useNativeStatusBarPadding } from '../hooks/useNativeStatusBarPadding';
+import { compressImage, compressExistingFirestoreImages } from '../utils/imageCompressor';
+import { requestAdminPushNotificationPermission, playAdminAlertSound, notifyCustomersInRestaurantRadiusForApprovedBanner, notifyNearbyCustomersForApprovedBanner } from '../services/adminNotificationService';
+import { DEFAULT_ADMIN_DRIVE_FOLDER_ID, DEFAULT_ADMIN_DRIVE_FOLDER_URL } from '../constants';
 
 // Default built-in cuisines representation for matching defaults
 const DEFAULT_CUISINES: CuisineOption[] = [
@@ -32,6 +61,147 @@ L.Icon.Default.mergeOptions({
   shadowUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png',
 });
 
+// Helper divIcon generators for Admin Driver Tracking Map
+const createDriverTrackingMarkerIcon = (driverName: string, speed: number = 0) => {
+  const isMoving = speed > 0;
+  return L.divIcon({
+    className: 'custom-driver-tracking-marker',
+    html: `
+      <div style="display: flex; flex-direction: column; align-items: center; transform: translate(-50%, -100%); cursor: pointer;">
+        <div style="
+          background: #0f172a;
+          color: #ffffff;
+          border: 2px solid ${isMoving ? '#10b981' : '#3b82f6'};
+          border-radius: 9999px;
+          width: 38px;
+          height: 38px;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          box-shadow: 0 4px 14px rgba(0,0,0,0.6);
+        ">
+          <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="1" y="3" width="15" height="13" rx="2" ry="2"></rect>
+            <polygon points="16 8 20 8 23 11 23 16 16 16 16 8"></polygon>
+            <circle cx="5.5" cy="18.5" r="2.5"></circle>
+            <circle cx="18.5" cy="18.5" r="2.5"></circle>
+          </svg>
+        </div>
+        <div style="
+          background: #0f172a;
+          color: #ffffff;
+          font-size: 10px;
+          font-weight: 800;
+          font-family: system-ui, sans-serif;
+          padding: 2px 8px;
+          border-radius: 8px;
+          border: 1px solid rgba(255,255,255,0.2);
+          white-space: nowrap;
+          margin-top: 3px;
+          box-shadow: 0 2px 8px rgba(0,0,0,0.5);
+        ">
+          🚚 ${driverName} ${isMoving ? `(${Math.round(speed * 3.6)} km/h)` : ''}
+        </div>
+      </div>
+    `,
+    iconSize: [0, 0],
+    iconAnchor: [0, 0],
+    popupAnchor: [0, -42]
+  });
+};
+
+const createRestaurantPickupIcon = (storeName: string) => {
+  return L.divIcon({
+    className: 'custom-pickup-restaurant-marker',
+    html: `
+      <div style="display: flex; flex-direction: column; align-items: center; transform: translate(-50%, -100%); cursor: pointer;">
+        <div style="
+          background: #d97706;
+          color: #ffffff;
+          border: 2px solid #ffffff;
+          border-radius: 9999px;
+          width: 36px;
+          height: 36px;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          box-shadow: 0 4px 12px rgba(217, 119, 6, 0.6);
+        ">
+          <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m2 7 4.41-4.41A2 2 0 0 1 7.83 2h8.34a2 2 0 0 1 1.42.59L22 7"></path>
+            <path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"></path>
+            <path d="M15 22v-4a2 2 0 0 0-2-2h-2a2 2 0 0 0-2 2v4"></path>
+            <path d="M2 7h20"></path>
+          </svg>
+        </div>
+        <div style="
+          background: #b45309;
+          color: #ffffff;
+          font-size: 10px;
+          font-weight: 800;
+          font-family: system-ui, sans-serif;
+          padding: 2px 8px;
+          border-radius: 8px;
+          white-space: nowrap;
+          margin-top: 3px;
+          box-shadow: 0 2px 8px rgba(0,0,0,0.5);
+          text-transform: uppercase;
+        ">
+          🏪 Pickup: ${storeName}
+        </div>
+      </div>
+    `,
+    iconSize: [0, 0],
+    iconAnchor: [0, 0],
+    popupAnchor: [0, -40]
+  });
+};
+
+const createCustomerDropoffIcon = (customerName: string) => {
+  return L.divIcon({
+    className: 'custom-dropoff-customer-marker',
+    html: `
+      <div style="display: flex; flex-direction: column; align-items: center; transform: translate(-50%, -100%); cursor: pointer;">
+        <div style="
+          background: #059669;
+          color: #ffffff;
+          border: 2px solid #ffffff;
+          border-radius: 9999px;
+          width: 36px;
+          height: 36px;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          box-shadow: 0 4px 12px rgba(5, 150, 105, 0.6);
+        ">
+          <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"></path>
+            <circle cx="12" cy="10" r="3"></circle>
+          </svg>
+        </div>
+        <div style="
+          background: #047857;
+          color: #ffffff;
+          font-size: 10px;
+          font-weight: 800;
+          font-family: system-ui, sans-serif;
+          padding: 2px 8px;
+          border-radius: 8px;
+          white-space: nowrap;
+          margin-top: 3px;
+          box-shadow: 0 2px 8px rgba(0,0,0,0.5);
+          text-transform: uppercase;
+        ">
+          🏡 Dropoff: ${customerName}
+        </div>
+      </div>
+    `,
+    iconSize: [0, 0],
+    iconAnchor: [0, 0],
+    popupAnchor: [0, -40]
+  });
+};
+
 // Component to dynamically update map view
 function ChangeView({ center, zoom }: { center: [number, number], zoom: number }) {
   const map = useMap();
@@ -39,7 +209,7 @@ function ChangeView({ center, zoom }: { center: [number, number], zoom: number }
     if (center && typeof center[0] === 'number' && typeof center[1] === 'number' && !isNaN(center[0]) && !isNaN(center[1])) {
       map.setView(center, zoom);
     }
-  }, [center, zoom, map]);
+  }, [center?.[0], center?.[1], zoom, map]);
   return null;
 }
 
@@ -54,8 +224,714 @@ interface DriverLocation {
   lastUpdated: any;
 }
 
+interface PaystackBankOption {
+  id: number | string;
+  name: string;
+  code: string;
+  slug?: string;
+  active?: boolean;
+  enabledForVerification?: boolean;
+}
+
+interface PaystackSubaccountMeta {
+  paystackSubaccountCode: string;
+  paystackSubaccountVerified?: boolean;
+  paystackSubaccountActive?: boolean;
+  paystackSubaccountSettlementBank?: string;
+  paystackSubaccountAccountNumberMask?: string;
+  paystackSubaccountAccountName?: string;
+  paystackSubaccountCheckedAt?: string;
+}
+
+function PaystackSubaccountStatusBadge({
+  code,
+  isVerified,
+  active,
+  settlementBank,
+  accountNumberMask,
+  compact = false
+}: {
+  code?: string;
+  isVerified?: boolean;
+  active?: boolean;
+  settlementBank?: string;
+  accountNumberMask?: string;
+  compact?: boolean;
+}) {
+  const trimmedCode = (code || '').trim();
+  if (!trimmedCode) {
+    return (
+      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] font-bold uppercase bg-stone-100 text-stone-500 border border-stone-200">
+        No Subaccount
+      </span>
+    );
+  }
+
+  const isBothVerifiedAndActive = isVerified === true && active === true;
+  const isActiveUnverified = active === true && isVerified === false;
+  const isInactive = active === false;
+
+  const badgeStyle = isBothVerifiedAndActive
+    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+    : isActiveUnverified
+      ? 'bg-amber-50 text-amber-800 border-amber-200'
+      : isInactive
+        ? 'bg-red-50 text-red-700 border-red-200'
+        : 'bg-slate-100 text-slate-600 border-slate-200';
+
+  const label = isBothVerifiedAndActive
+    ? 'Verified & Active'
+    : isActiveUnverified
+      ? 'Active · Unverified on Paystack'
+      : isInactive
+        ? 'Inactive on Paystack'
+        : 'Status Not Checked';
+
+  return (
+    <span
+      className={cn(
+        'inline-flex items-center gap-1 rounded-full font-black uppercase border',
+        compact ? 'px-2 py-0.5 text-[9px]' : 'px-2.5 py-1 text-[10px]',
+        badgeStyle
+      )}
+      title={settlementBank ? `${settlementBank}${accountNumberMask ? ` (${accountNumberMask})` : ''}` : trimmedCode}
+    >
+      {isBothVerifiedAndActive ? (
+        <CheckCircle size={compact ? 10 : 12} />
+      ) : isActiveUnverified ? (
+        <TriangleAlert size={compact ? 10 : 12} />
+      ) : isInactive ? (
+        <ShieldAlert size={compact ? 10 : 12} />
+      ) : (
+        <Landmark size={compact ? 10 : 12} />
+      )}
+      <span>{label}</span>
+    </span>
+  );
+}
+
+function PaystackSubaccountField({
+  label = 'Paystack Subaccount Code',
+  value,
+  meta,
+  defaultBusinessName = '',
+  defaultEmail = '',
+  defaultPhone = '',
+  defaultPercentageCharge = 13,
+  entityType,
+  entityId,
+  entityEmail,
+  defaultGatewayMode = 'live',
+  required = false,
+  onChangeMeta,
+}: {
+  label?: string;
+  value: string;
+  meta?: Omit<PaystackSubaccountMeta, 'paystackSubaccountCode'>;
+  defaultBusinessName?: string;
+  defaultEmail?: string;
+  defaultPhone?: string;
+  defaultPercentageCharge?: number;
+  entityType?: 'restaurant' | 'contractor';
+  entityId?: string;
+  entityEmail?: string;
+  defaultGatewayMode?: 'live' | 'test';
+  required?: boolean;
+  onChangeMeta: (next: PaystackSubaccountMeta) => void;
+}) {
+  const { user } = useAuth();
+  const [checking, setChecking] = useState(false);
+  const [statusFeedback, setStatusFeedback] = useState<{ type: 'success' | 'warning' | 'error'; text: string } | null>(null);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [gatewayMode, setGatewayMode] = useState<'live' | 'test'>(defaultGatewayMode);
+  const [banks, setBanks] = useState<PaystackBankOption[]>([]);
+  const [loadingBanks, setLoadingBanks] = useState(false);
+  const [banksError, setBanksError] = useState('');
+
+  const [businessName, setBusinessName] = useState(defaultBusinessName);
+  const [bankCode, setBankCode] = useState('');
+  const [accountNumber, setAccountNumber] = useState('');
+  const [percentageCharge, setPercentageCharge] = useState(String(defaultPercentageCharge));
+  const [contactEmail, setContactEmail] = useState(defaultEmail);
+  const [contactPhone, setContactPhone] = useState(defaultPhone);
+
+  // Bank validation fields (Paystack ZA /bank/validate)
+  const [accountHolderName, setAccountHolderName] = useState(defaultBusinessName);
+  const [accountType, setAccountType] = useState<'business' | 'personal'>('business');
+  const [documentType, setDocumentType] = useState<'businessRegistrationNumber' | 'identityNumber' | 'passportNumber'>('businessRegistrationNumber');
+  const [documentNumber, setDocumentNumber] = useState('');
+  const [validatingBank, setValidatingBank] = useState(false);
+  const [bankValidationResult, setBankValidationResult] = useState<{ verified: boolean; message: string } | null>(null);
+
+  const [creatingSubaccount, setCreatingSubaccount] = useState(false);
+  const [createError, setCreateError] = useState('');
+
+  const loadSouthAfricanBanks = async (modeToUse: 'live' | 'test') => {
+    if (!user) return;
+    setLoadingBanks(true);
+    setBanksError('');
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch(`/api/paystack/banks?mode=${modeToUse}`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.status !== 'success' || !Array.isArray(data.banks)) {
+        throw new Error(data.message || 'Could not load South African banks from Paystack.');
+      }
+      setBanks(data.banks);
+      if (data.banks.length > 0 && !bankCode) {
+        setBankCode(data.banks[0].code);
+      }
+    } catch (err: any) {
+      setBanksError(err?.message || 'Failed to fetch banks from Paystack.');
+    } finally {
+      setLoadingBanks(false);
+    }
+  };
+
+  const openModal = () => {
+    setBusinessName(defaultBusinessName || '');
+    setAccountHolderName(defaultBusinessName || '');
+    setContactEmail(defaultEmail || '');
+    setContactPhone(defaultPhone || '');
+    setPercentageCharge(String(defaultPercentageCharge));
+    setAccountType('business');
+    setDocumentType('businessRegistrationNumber');
+    setAccountNumber('');
+    setDocumentNumber('');
+    setBankValidationResult(null);
+    setCreateError('');
+    setGatewayMode(defaultGatewayMode);
+    setModalOpen(true);
+    loadSouthAfricanBanks(defaultGatewayMode);
+  };
+
+  const handleVerifyExistingCode = async () => {
+    const code = value.trim();
+    if (!code) {
+      setStatusFeedback({ type: 'error', text: 'Enter a Paystack Subaccount Code (ACCT_...) first.' });
+      return;
+    }
+    if (!user) {
+      setStatusFeedback({ type: 'error', text: 'Sign in required to check Paystack status.' });
+      return;
+    }
+
+    setChecking(true);
+    setStatusFeedback(null);
+    try {
+      const token = await user.getIdToken();
+      const params = new URLSearchParams({ mode: defaultGatewayMode });
+      if (entityType) params.set('entityType', entityType);
+      if (entityId) params.set('entityId', entityId);
+      if (entityEmail) params.set('entityEmail', entityEmail);
+
+      const res = await fetch(`/api/paystack/subaccount/${encodeURIComponent(code)}?${params.toString()}`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.status !== 'success') {
+        throw new Error(data.message || 'Could not verify subaccount on Paystack.');
+      }
+
+      onChangeMeta({
+        paystackSubaccountCode: data.subaccountCode || code,
+        paystackSubaccountVerified: Boolean(data.isVerified),
+        paystackSubaccountActive: Boolean(data.active),
+        paystackSubaccountSettlementBank: data.settlementBank || '',
+        paystackSubaccountAccountNumberMask: data.accountNumberMask || '',
+        paystackSubaccountAccountName: data.businessName || '',
+        paystackSubaccountCheckedAt: data.checkedAt || new Date().toISOString()
+      });
+
+      if (data.isVerified && data.active) {
+        setStatusFeedback({
+          type: 'success',
+          text: `Verified & Active on Paystack (${data.gatewayMode?.toUpperCase() || 'LIVE'}) — ${data.settlementBank || 'Bank'} ${data.accountNumberMask || ''}`.trim()
+        });
+      } else if (data.active && !data.isVerified) {
+        setStatusFeedback({
+          type: 'warning',
+          text: `Subaccount is Active on Paystack, but bank verification is still PENDING/UNVERIFIED (${data.settlementBank || 'Bank'} ${data.accountNumberMask || ''}).`
+        });
+      } else {
+        setStatusFeedback({
+          type: 'error',
+          text: `Subaccount is currently INACTIVE on Paystack (Verified: ${data.isVerified ? 'Yes' : 'No'}).`
+        });
+      }
+    } catch (err: any) {
+      setStatusFeedback({ type: 'error', text: err?.message || 'Verification failed.' });
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const handleValidateSouthAfricanBank = async () => {
+    if (!user) return;
+    setValidatingBank(true);
+    setBankValidationResult(null);
+    setCreateError('');
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch('/api/paystack/validate-bank', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          bank_code: bankCode,
+          account_number: accountNumber,
+          account_name: accountHolderName,
+          account_type: accountType,
+          document_type: documentType,
+          document_number: documentNumber,
+          mode: gatewayMode
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.status !== 'success') {
+        setBankValidationResult({
+          verified: false,
+          message: data.message || 'Paystack could not confirm this bank account automatically.'
+        });
+      } else {
+        setBankValidationResult({
+          verified: Boolean(data.verified),
+          message: data.verificationMessage || (data.verified ? 'Bank account confirmed with Paystack.' : 'Bank details did not match.')
+        });
+      }
+    } catch (err: any) {
+      setBankValidationResult({
+        verified: false,
+        message: err?.message || 'Bank validation request failed.'
+      });
+    } finally {
+      setValidatingBank(false);
+    }
+  };
+
+  const handleCreateSubaccount = async () => {
+    if (!user) return;
+    setCreateError('');
+    if (!businessName.trim()) {
+      setCreateError('Business name is required.');
+      return;
+    }
+    if (!bankCode) {
+      setCreateError('Please select a South African bank.');
+      return;
+    }
+    if (!/^\d{6,20}$/.test(accountNumber.replace(/\s+/g, ''))) {
+      setCreateError('Enter a valid 6–20 digit bank account number.');
+      return;
+    }
+
+    setCreatingSubaccount(true);
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch('/api/paystack/subaccount', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          business_name: businessName.trim(),
+          bank_code: bankCode,
+          account_number: accountNumber.replace(/\s+/g, ''),
+          percentage_charge: Number(percentageCharge || 0),
+          primary_contact_email: contactEmail.trim() || undefined,
+          primary_contact_phone: contactPhone.trim() || undefined,
+          entityType,
+          entityId,
+          entityEmail: entityEmail || contactEmail.trim() || undefined,
+          mode: gatewayMode
+        })
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.status !== 'success') {
+        throw new Error(data.message || 'Failed to create subaccount on Paystack.');
+      }
+
+      onChangeMeta({
+        paystackSubaccountCode: data.subaccountCode,
+        paystackSubaccountVerified: Boolean(data.isVerified),
+        paystackSubaccountActive: Boolean(data.active),
+        paystackSubaccountSettlementBank: data.settlementBank || '',
+        paystackSubaccountAccountNumberMask: data.accountNumberMask || '',
+        paystackSubaccountAccountName: data.businessName || businessName.trim(),
+        paystackSubaccountCheckedAt: data.checkedAt || new Date().toISOString()
+      });
+
+      setStatusFeedback({
+        type: data.isVerified && data.active ? 'success' : 'warning',
+        text: data.isVerified && data.active
+          ? `Created ${data.subaccountCode} — Verified & Active on Paystack (${data.settlementBank} ${data.accountNumberMask}).`
+          : `Created ${data.subaccountCode} (Active: ${data.active ? 'Yes' : 'No'}, Verified: ${data.isVerified ? 'Yes' : 'Pending Paystack check'}).`
+      });
+      setModalOpen(false);
+    } catch (err: any) {
+      setCreateError(err?.message || 'Failed to create subaccount on Paystack.');
+    } finally {
+      setCreatingSubaccount(false);
+    }
+  };
+
+  const selectedBank = banks.find(b => b.code === bankCode);
+
+  return (
+    <div className="space-y-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+        <label className="block text-[10px] font-bold text-text-dim uppercase">
+          {label} {required ? '*' : ''}
+        </label>
+        <PaystackSubaccountStatusBadge
+          code={value}
+          isVerified={meta?.paystackSubaccountVerified}
+          active={meta?.paystackSubaccountActive}
+          settlementBank={meta?.paystackSubaccountSettlementBank}
+          accountNumberMask={meta?.paystackSubaccountAccountNumberMask}
+          compact
+        />
+      </div>
+
+      <div className="flex flex-wrap gap-2">
+        <input
+          type="text"
+          value={value}
+          onChange={e => {
+            setStatusFeedback(null);
+            onChangeMeta({
+              paystackSubaccountCode: e.target.value,
+              paystackSubaccountVerified: undefined,
+              paystackSubaccountActive: undefined
+            });
+          }}
+          placeholder="e.g. ACCT_xxxxxxxxx"
+          required={required}
+          className="flex-1 min-w-[160px] px-3 py-2 rounded-lg border border-border-custom bg-white text-xs font-mono font-bold focus:ring-2 focus:ring-primary/20 outline-none"
+        />
+        <button
+          type="button"
+          onClick={handleVerifyExistingCode}
+          disabled={checking || !value.trim()}
+          className="px-3 py-2 rounded-lg border border-stone-200 bg-white hover:bg-stone-50 text-stone-700 text-[11px] font-bold flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-40"
+          title="Check if this bank account is Verified & Active on Paystack"
+        >
+          {checking ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+          Check Status
+        </button>
+        <button
+          type="button"
+          onClick={openModal}
+          className="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1.5 shadow-sm transition-all cursor-pointer"
+        >
+          <Plus size={13} />
+          Create on Paystack
+        </button>
+      </div>
+
+      {meta?.paystackSubaccountSettlementBank && (
+        <div className="text-[10px] text-stone-600 font-medium flex flex-wrap items-center gap-2">
+          <span>Bank: <strong>{meta.paystackSubaccountSettlementBank}</strong></span>
+          {meta.paystackSubaccountAccountNumberMask && (
+            <span className="font-mono">Acct: <strong>{meta.paystackSubaccountAccountNumberMask}</strong></span>
+          )}
+          {meta.paystackSubaccountCheckedAt && (
+            <span className="text-stone-400">Checked {new Date(meta.paystackSubaccountCheckedAt).toLocaleString()}</span>
+          )}
+        </div>
+      )}
+
+      {statusFeedback && (
+        <div className={cn(
+          'p-2.5 rounded-xl border text-[11px] font-bold flex items-start gap-2',
+          statusFeedback.type === 'success'
+            ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+            : statusFeedback.type === 'warning'
+              ? 'bg-amber-50 border-amber-200 text-amber-800'
+              : 'bg-red-50 border-red-200 text-red-700'
+        )}>
+          {statusFeedback.type === 'success' ? (
+            <CheckCircle size={14} className="shrink-0 mt-0.5" />
+          ) : (
+            <TriangleAlert size={14} className="shrink-0 mt-0.5" />
+          )}
+          <span>{statusFeedback.text}</span>
+        </div>
+      )}
+
+      {modalOpen && (
+        <div className="fixed inset-0 z-[3300] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm overflow-y-auto">
+          <div className="bg-white rounded-3xl p-6 sm:p-7 max-w-lg w-full shadow-2xl border border-stone-200 space-y-4 my-6">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-emerald-50 text-emerald-600 border border-emerald-100 flex items-center justify-center shrink-0">
+                  <Landmark size={20} />
+                </div>
+                <div>
+                  <h3 className="text-base font-extrabold text-text-main">Create & Verify Paystack Subaccount</h3>
+                  <p className="text-[11px] text-text-dim">Creates the South African settlement subaccount directly on Paystack</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setModalOpen(false)}
+                className="p-2 hover:bg-stone-100 rounded-xl text-stone-400 hover:text-stone-700 cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between bg-stone-50 border border-stone-200 rounded-xl px-3.5 py-2">
+              <span className="text-[11px] font-bold text-stone-600 uppercase">Paystack Environment</span>
+              <div className="flex gap-1">
+                {(['live', 'test'] as const).map(m => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => {
+                      setGatewayMode(m);
+                      setBanks([]);
+                      setBankCode('');
+                      loadSouthAfricanBanks(m);
+                    }}
+                    className={cn(
+                      'px-2.5 py-1 rounded-lg text-[10px] font-black uppercase cursor-pointer transition-all',
+                      gatewayMode === m
+                        ? (m === 'live' ? 'bg-emerald-600 text-white' : 'bg-amber-500 text-stone-950')
+                        : 'bg-white text-stone-500 border border-stone-200'
+                    )}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">
+                  Business / Trading Name *
+                </label>
+                <input
+                  type="text"
+                  value={businessName}
+                  onChange={e => setBusinessName(e.target.value)}
+                  placeholder="e.g. Mama's Kitchen"
+                  className="w-full px-3 py-2 rounded-xl border border-stone-200 text-xs font-bold outline-none focus:ring-2 focus:ring-primary/20"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">South African Bank *</label>
+                  <select
+                    value={bankCode}
+                    onChange={e => {
+                      setBankCode(e.target.value);
+                      setBankValidationResult(null);
+                    }}
+                    disabled={loadingBanks}
+                    className="w-full px-3 py-2 rounded-xl border border-stone-200 bg-white text-xs font-bold outline-none focus:ring-2 focus:ring-primary/20"
+                  >
+                    {loadingBanks ? (
+                      <option value="">Loading banks...</option>
+                    ) : banks.length === 0 ? (
+                      <option value="">No banks loaded</option>
+                    ) : (
+                      banks.map(b => (
+                        <option key={`${b.code}-${b.name}`} value={b.code}>
+                          {b.name}{b.enabledForVerification ? ' ✓' : ''}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                  {banksError && <p className="text-[10px] text-red-600 font-bold mt-1">{banksError}</p>}
+                  {selectedBank && (
+                    <p className="text-[9px] text-stone-500 mt-0.5">
+                      {selectedBank.enabledForVerification
+                        ? '✓ Bank supports automated Paystack account validation'
+                        : 'Bank created directly; Paystack verifies settlement on backend'}
+                    </p>
+                  )}
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Bank Account Number *</label>
+                  <input
+                    type="text"
+                    value={accountNumber}
+                    onChange={e => {
+                      setAccountNumber(e.target.value.replace(/[^\d\s]/g, ''));
+                      setBankValidationResult(null);
+                    }}
+                    placeholder="e.g. 62812345678"
+                    className="w-full px-3 py-2 rounded-xl border border-stone-200 text-xs font-mono font-bold outline-none focus:ring-2 focus:ring-primary/20"
+                  />
+                </div>
+              </div>
+
+              {/* Optional South African Bank Validation Section */}
+              <div className="bg-blue-50/60 border border-blue-200 rounded-2xl p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-black uppercase text-blue-900 tracking-wide">
+                    Validate Bank Account Ownership (Paystack ZA)
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[9px] font-bold text-blue-900/70 uppercase mb-0.5">Account Holder Legal Name</label>
+                    <input
+                      type="text"
+                      value={accountHolderName}
+                      onChange={e => setAccountHolderName(e.target.value)}
+                      placeholder="Registered bank account name"
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-blue-200 bg-white text-xs outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[9px] font-bold text-blue-900/70 uppercase mb-0.5">Account Type</label>
+                    <select
+                      value={accountType}
+                      onChange={e => {
+                        const t = e.target.value === 'personal' ? 'personal' : 'business';
+                        setAccountType(t);
+                        setDocumentType(t === 'personal' ? 'identityNumber' : 'businessRegistrationNumber');
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-blue-200 bg-white text-xs font-bold outline-none"
+                    >
+                      <option value="business">Business Account</option>
+                      <option value="personal">Personal Account</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[9px] font-bold text-blue-900/70 uppercase mb-0.5">Verification Document</label>
+                    <select
+                      value={documentType}
+                      onChange={e => setDocumentType(e.target.value as any)}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-blue-200 bg-white text-xs font-bold outline-none"
+                    >
+                      <option value="businessRegistrationNumber">CIPC / Business Reg No</option>
+                      <option value="identityNumber">SA ID Number</option>
+                      <option value="passportNumber">Passport Number</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[9px] font-bold text-blue-900/70 uppercase mb-0.5">ID / Reg Number</label>
+                    <input
+                      type="text"
+                      value={documentNumber}
+                      onChange={e => setDocumentNumber(e.target.value)}
+                      placeholder="e.g. 2023/123456/07 or ID"
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-blue-200 bg-white text-xs font-mono outline-none"
+                    />
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={handleValidateSouthAfricanBank}
+                    disabled={validatingBank || !bankCode || !accountNumber.trim() || !accountHolderName.trim() || !documentNumber.trim()}
+                    className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-[10px] font-black uppercase flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+                  >
+                    {validatingBank ? <Loader2 size={12} className="animate-spin" /> : <ShieldCheck size={12} />}
+                    Verify Bank Details First
+                  </button>
+                  <span className="text-[9px] text-blue-800/80">Confirms account holder &amp; document before creation</span>
+                </div>
+                {bankValidationResult && (
+                  <div className={cn(
+                    'p-2 rounded-lg border text-[11px] font-bold flex items-start gap-1.5',
+                    bankValidationResult.verified
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : 'bg-amber-50 border-amber-200 text-amber-800'
+                  )}>
+                    {bankValidationResult.verified ? <CheckCircle size={13} className="shrink-0 mt-0.5" /> : <TriangleAlert size={13} className="shrink-0 mt-0.5" />}
+                    <span>{bankValidationResult.message}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">
+                    Platform Share (%)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="0.1"
+                    value={percentageCharge}
+                    onChange={e => setPercentageCharge(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border border-stone-200 text-xs font-bold outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Contact Email</label>
+                  <input
+                    type="email"
+                    value={contactEmail}
+                    onChange={e => setContactEmail(e.target.value)}
+                    placeholder="owner@store.co.za"
+                    className="w-full px-3 py-2 rounded-xl border border-stone-200 text-xs outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Contact Phone</label>
+                  <input
+                    type="text"
+                    value={contactPhone}
+                    onChange={e => setContactPhone(e.target.value)}
+                    placeholder="082 000 0000"
+                    className="w-full px-3 py-2 rounded-xl border border-stone-200 text-xs outline-none"
+                  />
+                </div>
+              </div>
+
+              {createError && (
+                <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs font-bold text-red-700 flex items-center gap-2">
+                  <TriangleAlert size={14} className="shrink-0" />
+                  <span>{createError}</span>
+                </div>
+              )}
+            </div>
+
+            <div className="flex gap-3 pt-2">
+              <button
+                type="button"
+                disabled={creatingSubaccount}
+                onClick={() => setModalOpen(false)}
+                className="flex-1 py-2.5 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-xl text-xs font-bold cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={creatingSubaccount || !bankCode || !accountNumber.trim() || !businessName.trim()}
+                onClick={handleCreateSubaccount}
+                className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-2 shadow-sm cursor-pointer disabled:opacity-50"
+              >
+                {creatingSubaccount ? <Loader2 size={14} className="animate-spin" /> : <CheckCircle size={14} />}
+                {creatingSubaccount ? 'Creating on Paystack...' : 'Create Subaccount'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function AdminDashboard() {
-  const { isOwner, isAdminSenior, isAdminJunior } = useAuth();
+  const { user, profile, isOwner, isAdminSenior, isAdminJunior, isAccountant } = useAuth();
+  const location = useLocation();
+  const { isNativeWrapper, isIOS, isAndroid, paddingPx } = useNativeStatusBarPadding();
   const [orders, setOrders] = useState<Order[]>([]);
   const [customers, setCustomers] = useState<UserProfile[]>([]);
   const [driverLocations, setDriverLocations] = useState<DriverLocation[]>([]);
@@ -67,7 +943,72 @@ export default function AdminDashboard() {
   const [businessSettings, setBusinessSettings] = useState<BusinessSettings | null>(null);
   const [adImages, setAdImages] = useState<any[]>([]);
   const [partnerApplications, setPartnerApplications] = useState<any[]>([]);
-  const [activeTab, setActiveTab] = useState<'orders' | 'customers' | 'settings' | 'menu' | 'team' | 'bank' | 'support' | 'restaurants' | 'pabbly' | 'cuisines' | 'ad_approvals' | 'partner_applications' | 'drive_backup' | 'business_plan'>('orders');
+  const [teamChats, setTeamChats] = useState<TeamChat[]>([]);
+  const [deepLinkChatId, setDeepLinkChatId] = useState<string | null>(null);
+  const [previewDocModal, setPreviewDocModal] = useState<{
+    isOpen: boolean;
+    title: string;
+    applicantName: string;
+    type: string;
+    url: string;
+    fileId?: string;
+    originalName?: string;
+  } | null>(null);
+  const [syncingAppId, setSyncingAppId] = useState<string | null>(null);
+  const [signedSeniorContracts, setSignedSeniorContracts] = useState<any[]>([]);
+  const [driverAgreements, setDriverAgreements] = useState<any[]>([]);
+  const [selectedContractModalDoc, setSelectedContractModalDoc] = useState<any | null>(null);
+  const [resyncingContractUid, setResyncingContractUid] = useState<string | null>(null);
+  const [hasOwnerDriveToken, setHasOwnerDriveToken] = useState<boolean>(() => Boolean(getInMemoryOwnerDriveToken()));
+  const [isArchivingAllContracts, setIsArchivingAllContracts] = useState(false);
+  const [archivingContractKey, setArchivingContractKey] = useState<string | null>(null);
+  const [driveArchiveFeedback, setDriveArchiveFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [transportContractors, setTransportContractors] = useState<TransportRentalContractor[]>([]);
+  const [transportRentalPayments, setTransportRentalPayments] = useState<TransportRentalPayment[]>([]);
+  const [isAddingContractor, setIsAddingContractor] = useState(false);
+  const [editingContractor, setEditingContractor] = useState<TransportRentalContractor | null>(null);
+  const [contractorForm, setContractorForm] = useState<{
+    name: string;
+    contactName: string;
+    email: string;
+    phone: string;
+    transportType: 'bicycle' | 'scooter' | 'both';
+    paystackSubaccountCode: string;
+    paystackSubaccountVerified?: boolean;
+    paystackSubaccountActive?: boolean;
+    paystackSubaccountSettlementBank?: string;
+    paystackSubaccountAccountNumberMask?: string;
+    paystackSubaccountAccountName?: string;
+    paystackSubaccountCheckedAt?: string;
+    monthlyRateBicycle: string;
+    monthlyRateScooter: string;
+    isActive: boolean;
+  }>({
+    name: '',
+    contactName: '',
+    email: '',
+    phone: '',
+    transportType: 'bicycle',
+    paystackSubaccountCode: '',
+    monthlyRateBicycle: '200',
+    monthlyRateScooter: '200',
+    isActive: true
+  });
+  const [isSavingContractor, setIsSavingContractor] = useState(false);
+  const [contractorFeedback, setContractorFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [verifyingSubaccountKey, setVerifyingSubaccountKey] = useState<string | null>(null);
+  const [prefillContractorIdForTeam, setPrefillContractorIdForTeam] = useState<string>('');
+  const [editingTeamMember, setEditingTeamMember] = useState<AuthorizedUser | null>(null);
+  const [teamAssignSuccess, setTeamAssignSuccess] = useState<{
+    email: string;
+    role: string;
+    accessCode: string;
+    entityName?: string;
+    driverPayoutMode?: DriverPayoutMode;
+    paystackSubaccountCode?: string;
+  } | null>(null);
+  const [activeTab, setActiveTab] = useState<'orders' | 'customers' | 'drivers' | 'settings' | 'menu' | 'team' | 'bank' | 'support' | 'restaurants' | 'pabbly' | 'cuisines' | 'ad_approvals' | 'partner_applications' | 'drive_backup' | 'business_plan' | 'erp_bridge' | 'accounting' | 'team_chat' | 'transport_rentals'>('orders');
+  const [selectedPlanView, setSelectedPlanView] = useState<'master' | 'executive'>('master');
   const [isGeneratingDoc, setIsGeneratingDoc] = useState(false);
   const [ordersTab, setOrdersTab] = useState<'active' | 'history'>('active');
   const [filterPostalCode, setFilterPostalCode] = useState<string>('All');
@@ -75,6 +1016,7 @@ export default function AdminDashboard() {
   const [deleteProfileId, setDeleteProfileId] = useState<string | null>(null);
   const [deleteRestaurantId, setDeleteRestaurantId] = useState<string | null>(null);
   const [deleteAuthEmail, setDeleteAuthEmail] = useState<string | null>(null);
+  const [selectedCustomerForOrders, setSelectedCustomerForOrders] = useState<UserProfile | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
   const [summaryPeriod, setSummaryPeriod] = useState<'daily' | 'weekly' | 'monthly' | 'yearly' | 'specific' | 'range'>('monthly');
   const [specificDate, setSpecificDate] = useState<string>(new Date().toISOString().split('T')[0]);
@@ -83,8 +1025,25 @@ export default function AdminDashboard() {
     to: new Date().toISOString().split('T')[0]
   });
   const [isResettingStats, setIsResettingStats] = useState(false);
+  const [isTogglingBenefits, setIsTogglingBenefits] = useState(false);
+  const [benefitsToggleError, setBenefitsToggleError] = useState<string | null>(null);
   const [loadingAlertId, setLoadingAlertId] = useState<string | null>(null);
   const [refundHistoryTab, setRefundHistoryTab] = useState<'pending' | 'resolved'>('pending');
+  const [refundModalState, setRefundModalState] = useState<{
+    order: Order;
+    cancellationAlertId?: string;
+    refundAmount: string;
+    restaurantRecoveryAmount: string;
+    reason: string;
+    error: string;
+    submitting: boolean;
+    maxRefundable: number;
+    estimatedRestaurantShare: number;
+    hasSubaccountSplit: boolean;
+    recoveryEditedManually: boolean;
+  } | null>(null);
+  const [refreshingRefundOrderId, setRefreshingRefundOrderId] = useState<string | null>(null);
+  const [refundFeedbackBanner, setRefundFeedbackBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // Driver Payouts State & Reset Logic
   const [expandedDriverId, setExpandedDriverId] = useState<string | null>(null);
@@ -96,6 +1055,37 @@ export default function AdminDashboard() {
   const [partnerStatusFilter, setPartnerStatusFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>('all');
   const [expandedPartnerId, setExpandedPartnerId] = useState<string | null>(null);
   const [actionProgressId, setActionProgressId] = useState<string | null>(null);
+
+  // Ref to track known pending ad banner IDs for real-time alert triggers
+  const previousPendingAdIdsRef = useRef<Set<string>>(new Set());
+
+  // Initialize Admin Notification permissions and sync URL tab/chatId deep-links
+  useEffect(() => {
+    requestAdminPushNotificationPermission().catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    const tabParam = params.get('tab');
+    const chatIdParam = params.get('chatId');
+    if (tabParam === 'ad_approvals' || tabParam === 'banners') {
+      setActiveTab('ad_approvals');
+    } else if (tabParam === 'team_chat') {
+      setActiveTab('team_chat');
+      if (chatIdParam) {
+        setDeepLinkChatId(chatIdParam);
+      }
+    } else if (tabParam === 'accounting' && (isAdminSenior || isAccountant)) {
+      setActiveTab('accounting');
+    }
+  }, [location.search, isAdminSenior, isAccountant]);
+
+  // Keep pure accountant role scoped to Team Chat and Accounting & Google Sheets
+  useEffect(() => {
+    if (!isAdminJunior && isAccountant && activeTab !== 'team_chat' && activeTab !== 'accounting') {
+      setActiveTab('accounting');
+    }
+  }, [isAdminJunior, isAccountant, activeTab]);
 
   const handleResetDriverPayout = async (driverId: string, driverName: string) => {
     if (!window.confirm(`Are you sure you want to reset payouts to R0 for ${driverName}? This will mark all their completed deliveries as paid.`)) {
@@ -148,20 +1138,25 @@ export default function AdminDashboard() {
   const [editingRestaurant, setEditingRestaurant] = useState<Partial<Restaurant> | null>(null);
   const [isAddingRestaurant, setIsAddingRestaurant] = useState(false);
   const [isAddingFranchise, setIsAddingFranchise] = useState(false);
+  const [isAddingInformalSpot, setIsAddingInformalSpot] = useState(false);
   const [addingOutletForFranchiseId, setAddingOutletForFranchiseId] = useState<string | null>(null);
   const [editingOutlet, setEditingOutlet] = useState<Partial<Restaurant> | null>(null);
   const [isAddingTeamMember, setIsAddingTeamMember] = useState(false);
   const [successAccessCode, setSuccessAccessCode] = useState<{ email: string; code: string; restaurantName: string } | null>(null);
-  const [newOrderNotify, setNewOrderNotify] = useState<Order | null>(null);
   const [fullscreenMap, setFullscreenMap] = useState<'driver' | 'postal' | 'tracking' | null>(null);
+  const [selectedMapStyle, setSelectedMapStyle] = useState<MapStylePreset>(() => getMapTileConfig().stylePreset);
   const [activeDriverId, setActiveDriverId] = useState<string | null>(null);
   const [customerSearch, setCustomerSearch] = useState('');
   const [orderSearch, setOrderSearch] = useState('');
+  const [driverSearchQuery, setDriverSearchQuery] = useState('');
+  const [inlineMapDriverId, setInlineMapDriverId] = useState<string | null>(null);
   const [isMounted, setIsMounted] = useState(false);
-  const isInitialLoad = useRef(true);
 
   useEffect(() => {
     setIsMounted(true);
+    const syncToken = () => setHasOwnerDriveToken(Boolean(getInMemoryOwnerDriveToken()));
+    syncToken();
+    return subscribeOwnerDriveTokenChange(syncToken);
   }, []);
 
   useEffect(() => {
@@ -170,25 +1165,6 @@ export default function AdminDashboard() {
       (snapshot) => {
         const orderList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Order));
         setOrders(orderList);
-
-        if (!isInitialLoad.current) {
-          snapshot.docChanges().forEach((change) => {
-            if (change.type === "added") {
-              const newOrder = { id: change.doc.id, ...change.doc.data() } as Order;
-              setNewOrderNotify(newOrder);
-              
-              // Standard notification sound
-              try {
-                const audio = new Audio('https://assets.mixkit.co/active_storage/sfx/2869/2869-preview.mp3');
-                audio.play().catch(() => {}); // Catch browser blocking autoplay
-              } catch (e) {}
-
-              // Clear notification after 10 seconds
-              setTimeout(() => setNewOrderNotify(null), 10000);
-            }
-          });
-        }
-        isInitialLoad.current = false;
       },
       (error) => handleFirestoreError(error, OperationType.LIST, 'orders')
     );
@@ -196,7 +1172,7 @@ export default function AdminDashboard() {
     const qUsers = query(collection(db, 'users'));
     const unsubUsers = onSnapshot(qUsers, 
       (snapshot) => {
-        const userList = snapshot.docs.map(doc => doc.data() as UserProfile);
+        const userList = snapshot.docs.map(doc => ({ uid: doc.id, id: doc.id, ...doc.data() } as UserProfile));
         setCustomers(userList);
       },
       (error) => handleFirestoreError(error, OperationType.LIST, 'users')
@@ -205,7 +1181,7 @@ export default function AdminDashboard() {
     const qLocations = query(collection(db, 'driver_locations'));
     const unsubLocations = onSnapshot(qLocations, 
       (snapshot) => {
-        setDriverLocations(snapshot.docs.map(doc => doc.data() as DriverLocation));
+        setDriverLocations(snapshot.docs.map(doc => ({ driverId: doc.id, id: doc.id, ...doc.data() } as unknown as DriverLocation)));
       },
       (error) => handleFirestoreError(error, OperationType.LIST, 'driver_locations')
     );
@@ -237,7 +1213,7 @@ export default function AdminDashboard() {
     const qAuth = query(collection(db, 'authorized_users'));
     const unsubAuth = onSnapshot(qAuth, 
       (snapshot) => {
-        setAuthorizedUsers(snapshot.docs.map(doc => doc.data() as AuthorizedUser));
+        setAuthorizedUsers(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as unknown as AuthorizedUser)));
       },
       (error) => handleFirestoreError(error, OperationType.LIST, 'authorized_users')
     );
@@ -246,7 +1222,17 @@ export default function AdminDashboard() {
     const unsubSettings = onSnapshot(doc(db, settingsPath), 
       (snapshot) => {
         if (snapshot.exists()) {
-          setBusinessSettings(snapshot.data() as BusinessSettings);
+          const sData = snapshot.data() as BusinessSettings;
+          setBusinessSettings({
+            ...sData,
+            adminDriveFolderId: sData.adminDriveFolderId || DEFAULT_ADMIN_DRIVE_FOLDER_ID,
+            adminDriveFolderUrl: sData.adminDriveFolderUrl || DEFAULT_ADMIN_DRIVE_FOLDER_URL,
+          });
+        } else {
+          setBusinessSettings({
+            adminDriveFolderId: DEFAULT_ADMIN_DRIVE_FOLDER_ID,
+            adminDriveFolderUrl: DEFAULT_ADMIN_DRIVE_FOLDER_URL,
+          } as any);
         }
       },
       (error) => handleFirestoreError(error, OperationType.GET, settingsPath)
@@ -271,7 +1257,40 @@ export default function AdminDashboard() {
     const qAdImages = query(collection(db, 'ad_images'), orderBy('createdAt', 'desc'));
     const unsubAdImages = onSnapshot(qAdImages,
       (snapshot) => {
-        setAdImages(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+        const allAds = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+        setAdImages(allAds);
+
+        // Real-time detection of new pending promotional ad banners for admins
+        const currentPendingAds = allAds.filter((ad: any) => ad.status === 'pending');
+        const newPendingAds = currentPendingAds.filter((ad: any) => !previousPendingAdIdsRef.current.has(ad.id));
+
+        if (previousPendingAdIdsRef.current.size > 0 && newPendingAds.length > 0) {
+          // Play sound chime alert
+          playAdminAlertSound();
+
+          // Fire local browser notification if granted
+          newPendingAds.forEach((ad: any) => {
+            if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+              try {
+                const notif = new Notification('📢 NEW AD BANNER APPROVAL REQUIRED!', {
+                  body: `Restaurant "${ad.restaurantName || 'A merchant'}" uploaded a promotional ad banner. Tap to review & approve.`,
+                  icon: ad.imageUrl || logo,
+                  tag: `pending_ad_${ad.id}`,
+                  requireInteraction: true
+                });
+                notif.onclick = () => {
+                  window.focus();
+                  setActiveTab('ad_approvals');
+                  notif.close();
+                };
+              } catch (e) {
+                console.warn('Browser notification error:', e);
+              }
+            }
+          });
+        }
+
+        previousPendingAdIdsRef.current = new Set(currentPendingAds.map((ad: any) => ad.id));
       },
       (error) => handleFirestoreError(error, OperationType.LIST, 'ad_images')
     );
@@ -282,6 +1301,46 @@ export default function AdminDashboard() {
         setPartnerApplications(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
       },
       (error) => handleFirestoreError(error, OperationType.LIST, 'partner_applications')
+    );
+
+    const qSignedContracts = query(collection(db, 'signedSeniorAdminContracts'));
+    const unsubSignedContracts = onSnapshot(qSignedContracts,
+      (snapshot) => {
+        setSignedSeniorContracts(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, 'signedSeniorAdminContracts')
+    );
+
+    const qDriverAgreements = query(collection(db, 'driver_agreements'));
+    const unsubDriverAgreements = onSnapshot(qDriverAgreements,
+      (snapshot) => {
+        setDriverAgreements(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, 'driver_agreements')
+    );
+
+    const qTeamChats = query(collection(db, 'team_chats'));
+    const unsubTeamChats = onSnapshot(qTeamChats,
+      (snapshot) => {
+        setTeamChats(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as TeamChat)));
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, 'team_chats')
+    );
+
+    const qContractors = query(collection(db, 'transport_contractors'), orderBy('createdAt', 'desc'));
+    const unsubContractors = onSnapshot(qContractors,
+      (snapshot) => {
+        setTransportContractors(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as TransportRentalContractor)));
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, 'transport_contractors')
+    );
+
+    const qRentalPayments = query(collection(db, 'transport_rental_payments'), orderBy('paidAt', 'desc'));
+    const unsubRentalPayments = onSnapshot(qRentalPayments,
+      (snapshot) => {
+        setTransportRentalPayments(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as TransportRentalPayment)));
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, 'transport_rental_payments')
     );
 
     return () => {
@@ -296,6 +1355,11 @@ export default function AdminDashboard() {
       unsubTickets();
       unsubAdImages();
       unsubApplications();
+      unsubSignedContracts();
+      unsubDriverAgreements();
+      unsubTeamChats();
+      unsubContractors();
+      unsubRentalPayments();
     };
   }, []);
 
@@ -326,15 +1390,203 @@ export default function AdminDashboard() {
     }
   };
 
+  const handleSyncApplicationToMasterDrive = async (app: any) => {
+    if (!isOwnerArchiveAccount(user?.email)) {
+      alert(`Only ${OWNER_ARCHIVE_EMAIL} can authorize syncing files into the owner Google Drive.`);
+      return;
+    }
+    setSyncingAppId(app.id);
+    try {
+      let token = getInMemoryOwnerDriveToken();
+      if (!token) {
+        const authRes = await authorizeOwnerGoogleDrive();
+        token = authRes.token;
+        if (!token) {
+          alert(authRes.error || `Please authorize ${OWNER_ARCHIVE_EMAIL} to save files to Google Drive.`);
+          return;
+        }
+      }
+
+      const masterFolderId = businessSettings?.adminDriveFolderId || DEFAULT_ADMIN_DRIVE_FOLDER_ID;
+      const cleanCandidateName = (app.name || 'Applicant').trim();
+      const typeLabel = app.type === 'driver' ? 'Driver' : app.type === 'franchise' ? 'Franchise' : 'Merchant';
+      const subfolderName = `[${typeLabel}] ${cleanCandidateName}`;
+
+      // 1. Create subfolder inside Master Folder in Admin's Google Drive
+      const createRes = await fetch('https://www.googleapis.com/drive/v3/files?fields=id,name,webViewLink', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          name: subfolderName,
+          mimeType: 'application/vnd.google-apps.folder',
+          parents: [masterFolderId]
+        })
+      });
+
+      if (!createRes.ok) {
+        const errTxt = await createRes.text();
+        throw new Error(`Could not create folder in Master Google Drive: ${errTxt}`);
+      }
+
+      const subfolderData = await createRes.json();
+      const subfolderId = subfolderData.id;
+      const subfolderUrl = subfolderData.webViewLink || `https://drive.google.com/drive/folders/${subfolderId}`;
+
+      const adminDocs: Record<string, any> = {};
+
+      const PARTNER_DOC_LABELS: Record<string, string> = {
+        license: "Driver License",
+        prdp: "PrDP Permit",
+        background: "Background Check (HURU)",
+        licenseDisc: "Vehicle License Disc",
+        banking: "Bank Confirmation",
+        insurance: "Vehicle Insurance",
+        sars: "SARS Tax Document",
+        coa: "Certificate of Acceptability",
+        registration: "Business Registration",
+        ownerId: "Owner Identity Document",
+        safetyPermit: "Health and Safety Permit",
+        liquorLicense: "Liquor License",
+        bankAccount: "Bank Account Proof",
+        taxClearance: "SARS Tax Clearance",
+        franchiseAgreement: "Franchise Agreement",
+        applicationSummary: "Application Summary Dossier"
+      };
+
+      // 2. For each document in app.documents, copy it into subfolder
+      if (app.documents) {
+        for (const [key, docInfo] of Object.entries(app.documents)) {
+          const isString = typeof docInfo === 'string';
+          const docUrl = isString ? (docInfo as string) : ((docInfo as any)?.url || (docInfo as any)?.webViewLink || '');
+          const docLabel = PARTNER_DOC_LABELS[key] || (!isString && (docInfo as any)?.label ? (docInfo as any).label : key.replace(/([A-Z])/g, ' $1').trim());
+          const docName = (!isString && (docInfo as any)?.name) ? (docInfo as any).name : `${cleanCandidateName} - ${docLabel}.pdf`;
+          const fileIdMatch = docUrl.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) || docUrl.match(/id=([a-zA-Z0-9_-]+)/);
+          const sourceFileId = (!isString && (docInfo as any)?.id) ? (docInfo as any).id : (fileIdMatch ? fileIdMatch[1] : null);
+
+          if (sourceFileId && !docUrl.startsWith('/api') && !docUrl.startsWith('data:')) {
+            try {
+              const copyRes = await fetch(`https://www.googleapis.com/drive/v3/files/${sourceFileId}/copy?fields=id,name,webViewLink`, {
+                method: 'POST',
+                headers: {
+                  'Authorization': `Bearer ${token}`,
+                  'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                  name: docName,
+                  parents: [subfolderId]
+                })
+              });
+
+              if (copyRes.ok) {
+                const copyData = await copyRes.json();
+                adminDocs[key] = {
+                  id: copyData.id,
+                  url: copyData.webViewLink || `https://drive.google.com/file/d/${copyData.id}/view`,
+                  name: docName,
+                  label: docLabel
+                };
+              }
+            } catch (copyErr) {
+              console.warn(`Could not copy file ${docName}:`, copyErr);
+            }
+          } else {
+            // Direct upload from stored fileBase64, dataUrl, or server URL to Google Drive subfolder
+            try {
+              let base64Payload = (docInfo as any)?.fileBase64 || '';
+              let mimeType = (docInfo as any)?.mimeType || 'application/octet-stream';
+
+              if (!base64Payload && docUrl) {
+                try {
+                  const fileFetch = await fetch(docUrl);
+                  if (fileFetch.ok) {
+                    const blob = await fileFetch.blob();
+                    mimeType = blob.type || mimeType;
+                    const arrayBuf = await blob.arrayBuffer();
+                    const bytes = new Uint8Array(arrayBuf);
+                    let binary = '';
+                    for (let i = 0; i < bytes.byteLength; i++) {
+                      binary += String.fromCharCode(bytes[i]);
+                    }
+                    base64Payload = btoa(binary);
+                  }
+                } catch (fetchErr) {
+                  console.warn(`Could not fetch file payload for ${docName}:`, fetchErr);
+                }
+              }
+
+              if (base64Payload) {
+                const rawData = base64Payload.replace(/^data:[^;]+;base64,/, '');
+                const boundary = 'c_r_a_v_e_d_r_i_v_e_u_p_l_o_a_d';
+                const delimiter = "\r\n--" + boundary + "\r\n";
+                const closeDelim = "\r\n--" + boundary + "--";
+
+                const metadata = {
+                  name: docName,
+                  parents: [subfolderId]
+                };
+
+                const multipartBody =
+                  delimiter +
+                  'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
+                  JSON.stringify(metadata) +
+                  delimiter +
+                  `Content-Type: ${mimeType}\r\n` +
+                  'Content-Transfer-Encoding: base64\r\n\r\n' +
+                  rawData +
+                  closeDelim;
+
+                const uploadRes = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink', {
+                  method: 'POST',
+                  headers: {
+                    'Authorization': `Bearer ${token}`,
+                    'Content-Type': `multipart/related; boundary=${boundary}`
+                  },
+                  body: multipartBody
+                });
+
+                if (uploadRes.ok) {
+                  const upData = await uploadRes.json();
+                  adminDocs[key] = {
+                    id: upData.id,
+                    url: upData.webViewLink || `https://drive.google.com/file/d/${upData.id}/view`,
+                    name: docName,
+                    label: docLabel
+                  };
+                }
+              }
+            } catch (upErr) {
+              console.warn(`Could not upload ${docName} to Google Drive subfolder:`, upErr);
+            }
+          }
+        }
+      }
+
+      // 3. Update Firestore partner_applications
+      await updateDoc(doc(db, 'partner_applications', app.id), {
+        adminBackupFolderId: subfolderId,
+        adminBackupFolderUrl: subfolderUrl,
+        adminDocuments: Object.keys(adminDocs).length > 0 ? adminDocs : (app.adminDocuments || null),
+        masterFolderId: masterFolderId,
+        masterFolderUrl: DEFAULT_ADMIN_DRIVE_FOLDER_URL,
+        updatedAt: new Date().toISOString()
+      });
+
+      alert(`✅ Successfully created folder "${subfolderName}" and archived supporting documents into your Master Google Drive!`);
+    } catch (err: any) {
+      console.error('Sync error:', err);
+      alert('Google Drive Sync Note: ' + (err?.message || 'Failed to sync documents'));
+    } finally {
+      setSyncingAppId(null);
+    }
+  };
+
   // Stats display
   const handleConfirmDelivery = async (orderId: string) => {
     try {
-      const orderToConfirm = orders.find(o => o.id === orderId);
-      
-      await updateDoc(doc(db, 'orders', orderId), {
-        status: 'delivered',
-        deliveredAt: new Date().toISOString()
-      });
+      await completeOrderDeliveryWithCodSettlement(db, orderId);
     } catch (error) {
       console.error('Error confirming delivery:', error);
     }
@@ -370,15 +1622,126 @@ export default function AdminDashboard() {
     }
   };
 
+  const recalculateRestaurantProductPrices = async (restaurantId: string, newRate: number): Promise<number> => {
+    if (!restaurantId || !Number.isFinite(newRate) || newRate < 0) return 0;
+    const [prodSnap, extrasSnap, popUpSnap] = await Promise.all([
+      getDocs(query(collection(db, 'products'), where('restaurantId', '==', restaurantId))),
+      getDocs(query(collection(db, 'menu_extras'), where('restaurantId', '==', restaurantId))),
+      getDocs(query(collection(db, 'menu_pop_up_extras'), where('restaurantId', '==', restaurantId))),
+    ]);
+
+    let updatedCount = 0;
+
+    if (!prodSnap.empty) {
+      await Promise.all(
+        prodSnap.docs.map(async (pDoc) => {
+          const pData = pDoc.data() as FoodProduct;
+          const baseOriginal = typeof pData.originalPrice === 'number' && pData.originalPrice > 0
+            ? pData.originalPrice
+            : Number(pData.price || 0);
+          if (baseOriginal > 0) {
+            await updateDoc(pDoc.ref, {
+              originalPrice: baseOriginal,
+              price: calculatePriceWithCommission(baseOriginal, newRate),
+              appliedCommissionPercentage: newRate,
+              updatedAt: new Date().toISOString(),
+            });
+            updatedCount++;
+          }
+        })
+      );
+    }
+
+    if (!extrasSnap.empty) {
+      await Promise.all(
+        extrasSnap.docs.map(async (eDoc) => {
+          const eData = eDoc.data() as MenuExtraGroup;
+          let groupUpdated = false;
+          const updatedItems = (eData.items || []).map((item) => {
+            const pricing = getExtraPricingWithTenPercentFee(item);
+            if (pricing.originalPrice > 0) {
+              if (
+                item.originalPrice !== pricing.originalPrice ||
+                item.price !== pricing.customerPrice ||
+                item.appliedCommissionPercentage !== pricing.commissionPercentage
+              ) {
+                groupUpdated = true;
+                updatedCount++;
+              }
+              return {
+                ...item,
+                originalPrice: pricing.originalPrice,
+                price: pricing.customerPrice,
+                appliedCommissionPercentage: pricing.commissionPercentage,
+              };
+            }
+            return item;
+          });
+          if (groupUpdated) {
+            await updateDoc(eDoc.ref, {
+              items: updatedItems,
+              updatedAt: new Date().toISOString(),
+            });
+          }
+        })
+      );
+    }
+
+    if (!popUpSnap.empty) {
+      await Promise.all(
+        popUpSnap.docs.map(async (pDoc) => {
+          const popData = pDoc.data() as MenuPopUpExtra;
+          const pricing = getExtraPricingWithTenPercentFee(popData);
+          if (
+            pricing.originalPrice > 0 &&
+            (popData.originalPrice !== pricing.originalPrice ||
+              popData.price !== pricing.customerPrice ||
+              popData.appliedCommissionPercentage !== pricing.commissionPercentage)
+          ) {
+            await updateDoc(pDoc.ref, {
+              originalPrice: pricing.originalPrice,
+              price: pricing.customerPrice,
+              appliedCommissionPercentage: pricing.commissionPercentage,
+              updatedAt: new Date().toISOString(),
+            });
+            updatedCount++;
+          }
+        })
+      );
+    }
+
+    return updatedCount;
+  };
+
   const handleSaveProduct = async (product: Partial<FoodProduct>) => {
     try {
+      const targetRest = restaurants.find(r => r.id === product.restaurantId);
+      const activeRate = getEffectiveCommissionPercentage(targetRest);
+      const baseOriginal = typeof product.originalPrice === 'number' && product.originalPrice > 0
+        ? product.originalPrice
+        : Number(product.price || 0);
+      const computedPrice = baseOriginal > 0
+        ? calculatePriceWithCommission(baseOriginal, activeRate)
+        : Number(product.price || 0);
+
+      const normalizedProduct: Partial<FoodProduct> = {
+        ...product,
+        originalPrice: baseOriginal,
+        price: computedPrice,
+        appliedCommissionPercentage: activeRate,
+      };
+      const cleanProduct = Object.fromEntries(
+        Object.entries(normalizedProduct).filter(([_, v]) => v !== undefined)
+      );
       if (product.id) {
-        await setDoc(doc(db, 'products', product.id), product, { merge: true });
+        await setDoc(doc(db, 'products', product.id), { ...cleanProduct, id: product.id }, { merge: true });
       } else {
-        await addDoc(collection(db, 'products'), {
-          ...product,
+        delete cleanProduct.id;
+        const docRef = await addDoc(collection(db, 'products'), {
+          ...cleanProduct,
           order: products.length
         });
+        await updateDoc(docRef, { id: docRef.id });
       }
       setEditingProduct(null);
       setIsAddingProduct(false);
@@ -400,12 +1763,29 @@ export default function AdminDashboard() {
 
   const handleSaveRestaurant = async (restaurant: Partial<Restaurant>) => {
     try {
-      if (restaurant.id) {
-        await setDoc(doc(db, 'restaurants', restaurant.id), restaurant, { merge: true });
+      const targetId = (restaurant.id && restaurant.id.trim() !== '') ? restaurant.id : editingRestaurant?.id;
+      
+      // Deep sanitize all undefined values
+      const cleanRestaurant: any = {};
+      for (const [key, value] of Object.entries(restaurant)) {
+        if (value !== undefined && value !== null) {
+          if (typeof value === 'string' && key === 'id' && value.trim() === '') {
+            continue;
+          }
+          cleanRestaurant[key] = value;
+        }
+      }
+
+      if (targetId) {
+        cleanRestaurant.id = targetId;
+        await setDoc(doc(db, 'restaurants', targetId), cleanRestaurant, { merge: true });
+        if (cleanRestaurant.commissionPercentage !== undefined) {
+          await recalculateRestaurantProductPrices(targetId, Number(cleanRestaurant.commissionPercentage));
+        }
         
         // If this is a Franchise HQ, propagate shared fields to child outlets
         if (restaurant.isFranchise && !restaurant.franchiseId) {
-          const qChild = query(collection(db, 'restaurants'), where('franchiseId', '==', restaurant.id));
+          const qChild = query(collection(db, 'restaurants'), where('franchiseId', '==', targetId));
           const childSnapshot = await getDocs(qChild);
           const updatePromises = childSnapshot.docs.map(async (docSnapshot) => {
             await updateDoc(docSnapshot.ref, {
@@ -418,14 +1798,17 @@ export default function AdminDashboard() {
           await Promise.all(updatePromises);
         }
       } else {
-        await addDoc(collection(db, 'restaurants'), {
-          ...restaurant,
+        delete cleanRestaurant.id;
+        const docRef = await addDoc(collection(db, 'restaurants'), {
+          ...cleanRestaurant,
           createdAt: new Date().toISOString()
         });
+        await updateDoc(docRef, { id: docRef.id });
       }
       setEditingRestaurant(null);
       setIsAddingRestaurant(false);
       setIsAddingFranchise(false);
+      setIsAddingInformalSpot(false);
     } catch (error) {
       console.error('Error saving restaurant:', error);
       handleFirestoreError(error, OperationType.WRITE, 'restaurants');
@@ -441,23 +1824,26 @@ export default function AdminDashboard() {
       const parentFranchise = restaurants.find(r => r.id === addingOutletForFranchiseId || r.id === outletData.franchiseId);
       if (!parentFranchise) throw new Error("Parent Franchise not found.");
 
-      // Check if email has profile to sync coordinates from
-      let lat = 0;
-      let lng = 0;
-      let address = '';
-
       const qProfile = query(collection(db, 'users'), where('email', '==', assignedEmail));
       const profileSnapshot = await getDocs(qProfile);
-      if (!profileSnapshot.empty) {
-        const profileData = profileSnapshot.docs[0].data() as UserProfile;
-        if (profileData.location) {
-          lat = profileData.location.lat || 0;
-          lng = profileData.location.lng || 0;
-          address = profileData.location.address || '';
+
+      // Use form-provided location or fallback to user profile location
+      let lat = typeof outletData.lat === 'number' ? outletData.lat : 0;
+      let lng = typeof outletData.lng === 'number' ? outletData.lng : 0;
+      let address = outletData.address || '';
+
+      if (!lat && !lng && !address) {
+        if (!profileSnapshot.empty) {
+          const profileData = profileSnapshot.docs[0].data() as UserProfile;
+          if (profileData.location) {
+            lat = profileData.location.lat || 0;
+            lng = profileData.location.lng || 0;
+            address = profileData.location.address || '';
+          }
         }
       }
 
-      let outletId = outletData.id;
+      let outletId = (outletData.id && outletData.id.trim() !== '') ? outletData.id : editingOutlet?.id;
       const finalOutlet: Partial<Restaurant> = {
         ...outletData,
         name: parentFranchise.name,
@@ -469,20 +1855,39 @@ export default function AdminDashboard() {
         isOpen: outletData.isOpen ?? true,
       };
 
-      if (lat || lng) {
+      if (lat || lng || address) {
         finalOutlet.lat = lat;
         finalOutlet.lng = lng;
         finalOutlet.address = address;
       }
 
+      const cleanOutlet: any = {};
+      for (const [key, value] of Object.entries(finalOutlet)) {
+        if (value !== undefined && value !== null) {
+          if (typeof value === 'string' && key === 'id' && value.trim() === '') {
+            continue;
+          }
+          cleanOutlet[key] = value;
+        }
+      }
+
       if (outletId) {
-        await setDoc(doc(db, 'restaurants', outletId), finalOutlet, { merge: true });
+        cleanOutlet.id = outletId;
+        await setDoc(doc(db, 'restaurants', outletId), cleanOutlet, { merge: true });
+        if (cleanOutlet.commissionPercentage !== undefined) {
+          await recalculateRestaurantProductPrices(outletId, Number(cleanOutlet.commissionPercentage));
+        }
       } else {
+        delete cleanOutlet.id;
         const docRef = await addDoc(collection(db, 'restaurants'), {
-          ...finalOutlet,
+          ...cleanOutlet,
+          rating: 0,
+          ratingCount: 0,
+          totalRatings: 0,
           createdAt: new Date().toISOString()
         });
         outletId = docRef.id;
+        await updateDoc(docRef, { id: outletId });
       }
 
       // Register / update authorized user
@@ -527,6 +1932,22 @@ export default function AdminDashboard() {
       const deleteProductPromises = productSnapshot.docs.map(d => deleteDoc(d.ref));
       await Promise.all(deleteProductPromises);
 
+      // 1b. Delete associated promotional ad banners
+      const qAds = query(collection(db, 'ad_images'), where('restaurantId', '==', deleteRestaurantId));
+      const adSnapshot = await getDocs(qAds);
+      const deleteAdPromises = adSnapshot.docs.map(d => deleteDoc(d.ref));
+      await Promise.all(deleteAdPromises);
+
+      // 1c. If this was a franchise HQ, delete all child outlets and their products
+      const childQ = query(collection(db, 'restaurants'), where('franchiseId', '==', deleteRestaurantId));
+      const childSnapshot = await getDocs(childQ);
+      for (const childDoc of childSnapshot.docs) {
+        const childProdQ = query(collection(db, 'products'), where('restaurantId', '==', childDoc.id));
+        const childProdSnap = await getDocs(childProdQ);
+        await Promise.all(childProdSnap.docs.map(d => deleteDoc(d.ref)));
+        await deleteDoc(childDoc.ref);
+      }
+
       // 2. Clear restaurant links in authorized users and user profiles
       const authQ = query(collection(db, 'authorized_users'), where('restaurantId', '==', deleteRestaurantId));
       const authSnapshot = await getDocs(authQ);
@@ -550,49 +1971,422 @@ export default function AdminDashboard() {
     }
   };
 
-  const handleAddAuthorizedUser = async (user: AuthorizedUser) => {
+  const calculateOrderRestaurantEarnings = (order: Order, restaurant?: Restaurant): number => {
+    const productSubtotal = (order.items || []).reduce((sum, item) => sum + ((item.price || 0) * (item.quantity || 0)), 0);
+    const hasTrackedOriginal =
+      (order.items || []).length > 0 &&
+      order.items.every(item => typeof item.originalPrice === 'number' && item.originalPrice > 0);
+    const originalSubtotal = hasTrackedOriginal
+      ? order.items.reduce((sum, item) => sum + ((item.originalPrice || 0) * (item.quantity || 0)), 0)
+      : 0;
+    const baseRate = getEffectiveCommissionPercentage(restaurant);
+    const commRate = order.appliedCommissionPercentage !== undefined ? order.appliedCommissionPercentage : baseRate;
+    const commFraction = commRate / 100;
+    const isOnline = order.paymentMethod === 'online';
+    const paystackShare = isOnline ? calculateRestaurantPaystackFeeShare(order.totalAmount || 0) : 0;
+    const hasBatchDiscount = order.appliedCommissionPercentage !== undefined && order.appliedCommissionPercentage < baseRate;
+    const serviceRenderedShare = hasTrackedOriginal
+      ? (hasBatchDiscount
+          ? Math.round(originalSubtotal * commFraction * 100) / 100
+          : Math.round(Math.max(0, productSubtotal - originalSubtotal) * 100) / 100)
+      : productSubtotal * commFraction;
+    const restaurantShare = hasTrackedOriginal
+      ? (hasBatchDiscount
+          ? Math.round(((productSubtotal - serviceRenderedShare) - paystackShare) * 100) / 100
+          : Math.round((originalSubtotal - paystackShare) * 100) / 100)
+      : (productSubtotal * (1 - commFraction)) - paystackShare;
+    const inHouseDeliveryShare = order.deliveryFee > 0 && order.driverType === 'in_house'
+      ? calculateNetInHouseDeliveryPayout(order.deliveryFee)
+      : 0;
+    return Math.max(0, Math.round((restaurantShare + inHouseDeliveryShare) * 100) / 100);
+  };
+
+  const openPaystackRefundModal = (order: Order, cancellationAlertId?: string) => {
+    const restaurant = restaurants.find(r => r.id === order.restaurantId);
+    const maxRefundable = Math.max(0, Math.round((Number(order.totalAmount) || 0) * 100) / 100);
+    const hasSubaccountSplit = Boolean(
+      (order.paystackSubaccountCode || '').trim() ||
+      (restaurant?.paystackSubaccountCode || '').trim()
+    );
+    const estimatedRestaurantShare = hasSubaccountSplit
+      ? Math.min(maxRefundable, calculateOrderRestaurantEarnings(order, restaurant))
+      : 0;
+
+    setRefundFeedbackBanner(null);
+    setRefundModalState({
+      order,
+      cancellationAlertId,
+      refundAmount: maxRefundable.toFixed(2),
+      restaurantRecoveryAmount: estimatedRestaurantShare.toFixed(2),
+      reason: cancellationAlertId ? `Cancelled order refund (#${order.id.slice(-6).toUpperCase()})` : `Order refund (#${order.id.slice(-6).toUpperCase()})`,
+      error: '',
+      submitting: false,
+      maxRefundable,
+      estimatedRestaurantShare,
+      hasSubaccountSplit,
+      recoveryEditedManually: false,
+    });
+  };
+
+  const handleSubmitPaystackRefund = async () => {
+    if (!refundModalState) return;
+    const parsedRefund = Math.round(Number(refundModalState.refundAmount) * 100) / 100;
+    const parsedRecovery = Math.round(Number(refundModalState.restaurantRecoveryAmount || 0) * 100) / 100;
+
+    if (!Number.isFinite(parsedRefund) || parsedRefund <= 0 || parsedRefund > refundModalState.maxRefundable + 0.01) {
+      setRefundModalState(prev => prev ? {
+        ...prev,
+        error: `Refund amount must be between R0.01 and R${refundModalState.maxRefundable.toFixed(2)}.`
+      } : null);
+      return;
+    }
+
+    if (!Number.isFinite(parsedRecovery) || parsedRecovery < 0 || parsedRecovery > parsedRefund + 0.01) {
+      setRefundModalState(prev => prev ? {
+        ...prev,
+        error: `Restaurant recovery must be between R0.00 and R${parsedRefund.toFixed(2)}.`
+      } : null);
+      return;
+    }
+
+    setRefundModalState(prev => prev ? { ...prev, submitting: true, error: '' } : null);
     try {
-      await setDoc(doc(db, 'authorized_users', user.email), user);
+      const idToken = user ? await user.getIdToken() : '';
+      if (!idToken) {
+        throw new Error('Admin session expired. Please sign in again.');
+      }
+
+      const res = await fetch('/api/paystack/refund', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`
+        },
+        body: JSON.stringify({
+          orderId: refundModalState.order.id,
+          cancellationAlertId: refundModalState.cancellationAlertId || '',
+          amount: parsedRefund,
+          restaurantRecoveryAmount: parsedRecovery,
+          customerNote: refundModalState.reason.trim()
+        })
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.status !== 'success') {
+        throw new Error(data.message || 'Paystack refund failed.');
+      }
+
+      const resolvedFromAlert = Boolean(refundModalState.cancellationAlertId);
+      setRefundModalState(null);
+      setRefundFeedbackBanner({
+        type: 'success',
+        text: `Refund of ${formatCurrency(data.refundAmount ?? parsedRefund)} initiated via Paystack (${data.refundStatus || 'pending'}). Paystack emails the customer automatically${parsedRecovery > 0 ? ` and ${formatCurrency(parsedRecovery)} was added to the restaurant's automatic payout recovery balance` : ''}.`
+      });
+      if (resolvedFromAlert) {
+        setRefundHistoryTab('resolved');
+      }
+    } catch (err: any) {
+      setRefundModalState(prev => prev ? {
+        ...prev,
+        submitting: false,
+        error: err?.message || 'Failed to initiate Paystack refund.'
+      } : null);
+    }
+  };
+
+  const handleRefreshPaystackRefundStatus = async (order: Order) => {
+    if (!order.refundPaystackId) return;
+    setRefreshingRefundOrderId(order.id);
+    setRefundFeedbackBanner(null);
+    try {
+      const idToken = user ? await user.getIdToken() : '';
+      if (!idToken) {
+        throw new Error('Admin session expired. Please sign in again.');
+      }
+      const isTest = Boolean(
+        order.isTestOrder ||
+        order.isTestPayment ||
+        order.paymentMode === 'test' ||
+        order.paystackGatewayMode === 'test' ||
+        order.paystackDomain === 'test' ||
+        String(order.paystackPublicKey || '').trim().startsWith('pk_test_')
+      );
+      const res = await fetch(
+        `/api/paystack/refund/${encodeURIComponent(String(order.refundPaystackId))}?orderId=${encodeURIComponent(order.id)}&mode=${isTest ? 'test' : 'live'}`,
+        {
+          headers: { Authorization: `Bearer ${idToken}` }
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.status !== 'success') {
+        throw new Error(data.message || 'Could not refresh refund status.');
+      }
+      setRefundFeedbackBanner({
+        type: 'success',
+        text: `Order #${order.id.slice(-6).toUpperCase()} Paystack refund status: ${(data.refundStatus || 'unknown').toUpperCase()}.`
+      });
+    } catch (err: any) {
+      setRefundFeedbackBanner({
+        type: 'error',
+        text: err?.message || 'Failed to check Paystack refund status.'
+      });
+    } finally {
+      setRefreshingRefundOrderId(null);
+    }
+  };
+
+  const handleVerifySubaccountStatus = async (
+    code: string,
+    entityType: 'restaurant' | 'contractor',
+    entityId: string,
+    entityEmail?: string
+  ) => {
+    const trimmed = (code || '').trim();
+    if (!trimmed || !user) return;
+    const lockKey = `${entityType}_${entityId}`;
+    setVerifyingSubaccountKey(lockKey);
+    try {
+      const idToken = await user.getIdToken();
+      const mode = businessSettings?.paymentMode === 'test' ? 'test' : 'live';
+      const params = new URLSearchParams({ mode, entityType, entityId });
+      if (entityEmail) params.set('entityEmail', entityEmail);
+      const res = await fetch(`/api/paystack/subaccount/${encodeURIComponent(trimmed)}?${params.toString()}`, {
+        headers: { Authorization: `Bearer ${idToken}` }
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.status !== 'success') {
+        throw new Error(data.message || 'Could not verify subaccount on Paystack.');
+      }
+
+      const patch = {
+        paystackSubaccountCode: data.subaccountCode || trimmed,
+        paystackSubaccountVerified: Boolean(data.isVerified),
+        paystackSubaccountActive: Boolean(data.active),
+        paystackSubaccountSettlementBank: data.settlementBank || '',
+        paystackSubaccountAccountNumberMask: data.accountNumberMask || '',
+        paystackSubaccountAccountName: data.businessName || '',
+        paystackSubaccountCheckedAt: data.checkedAt || new Date().toISOString()
+      };
+
+      if (entityType === 'restaurant') {
+        setRestaurants(prev => prev.map(r => r.id === entityId ? { ...r, ...patch } : r));
+      } else if (entityType === 'contractor') {
+        setTransportContractors(prev => prev.map(c => c.id === entityId ? { ...c, ...patch } : c));
+      }
+    } catch (err: any) {
+      if (entityType === 'contractor') {
+        setContractorFeedback({ type: 'error', text: err?.message || 'Failed to verify subaccount on Paystack.' });
+      } else {
+        alert(err?.message || 'Failed to verify subaccount on Paystack.');
+      }
+    } finally {
+      setVerifyingSubaccountKey(null);
+    }
+  };
+
+  const handleSaveContractor = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!contractorForm.name.trim()) {
+      setContractorFeedback({ type: 'error', text: 'Contractor / Company Name is required.' });
+      return;
+    }
+    if (!contractorForm.paystackSubaccountCode.trim()) {
+      setContractorFeedback({ type: 'error', text: 'Paystack Subaccount Code (ACCT_...) is required so restaurants can pay directly.' });
+      return;
+    }
+    const bikePrice = Number(contractorForm.monthlyRateBicycle || 200);
+    const scooterPrice = Number(contractorForm.monthlyRateScooter || 200);
+    if (isNaN(bikePrice) || bikePrice < 0 || isNaN(scooterPrice) || scooterPrice < 0) {
+      setContractorFeedback({ type: 'error', text: 'Please enter valid monthly prices (default R200).' });
+      return;
+    }
+
+    setIsSavingContractor(true);
+    setContractorFeedback(null);
+    const nowIso = new Date().toISOString();
+
+    const subaccountMetaFields = {
+      ...(contractorForm.paystackSubaccountVerified !== undefined ? { paystackSubaccountVerified: contractorForm.paystackSubaccountVerified } : {}),
+      ...(contractorForm.paystackSubaccountActive !== undefined ? { paystackSubaccountActive: contractorForm.paystackSubaccountActive } : {}),
+      ...(contractorForm.paystackSubaccountSettlementBank ? { paystackSubaccountSettlementBank: contractorForm.paystackSubaccountSettlementBank } : {}),
+      ...(contractorForm.paystackSubaccountAccountNumberMask ? { paystackSubaccountAccountNumberMask: contractorForm.paystackSubaccountAccountNumberMask } : {}),
+      ...(contractorForm.paystackSubaccountAccountName ? { paystackSubaccountAccountName: contractorForm.paystackSubaccountAccountName } : {}),
+      ...(contractorForm.paystackSubaccountCheckedAt ? { paystackSubaccountCheckedAt: contractorForm.paystackSubaccountCheckedAt } : {}),
+    };
+
+    try {
+      if (editingContractor) {
+        await updateDoc(doc(db, 'transport_contractors', editingContractor.id), {
+          name: contractorForm.name.trim(),
+          contactName: contractorForm.contactName.trim(),
+          email: contractorForm.email.trim().toLowerCase(),
+          phone: contractorForm.phone.trim(),
+          transportType: contractorForm.transportType,
+          paystackSubaccountCode: contractorForm.paystackSubaccountCode.trim(),
+          ...subaccountMetaFields,
+          monthlyRateBicycle: bikePrice,
+          monthlyRateScooter: scooterPrice,
+          isActive: contractorForm.isActive,
+          updatedAt: nowIso
+        });
+        // Keep restaurant display name synced if linked
+        const linkedRests = restaurants.filter(r => r.transportContractorId === editingContractor.id);
+        await Promise.all(
+          linkedRests.map(r =>
+            updateDoc(doc(db, 'restaurants', r.id), {
+              transportContractorName: contractorForm.name.trim()
+            })
+          )
+        );
+        setContractorFeedback({ type: 'success', text: `Updated rental contractor "${contractorForm.name.trim()}" cleanly.` });
+      } else {
+        const contractorId = 'trc_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6);
+        const newContractor: TransportRentalContractor = {
+          id: contractorId,
+          name: contractorForm.name.trim(),
+          contactName: contractorForm.contactName.trim(),
+          email: contractorForm.email.trim().toLowerCase(),
+          phone: contractorForm.phone.trim(),
+          transportType: contractorForm.transportType,
+          paystackSubaccountCode: contractorForm.paystackSubaccountCode.trim(),
+          ...subaccountMetaFields,
+          monthlyRateBicycle: bikePrice,
+          monthlyRateScooter: scooterPrice,
+          isActive: contractorForm.isActive,
+          createdAt: nowIso,
+          updatedAt: nowIso
+        };
+        await setDoc(doc(db, 'transport_contractors', contractorId), newContractor);
+        setContractorFeedback({
+          type: 'success',
+          text: `Added "${newContractor.name}". You can now select them on restaurants in Restaurants Management and assign their portal email in Team Management.`
+        });
+      }
+
+      setEditingContractor(null);
+      setIsAddingContractor(false);
+      setContractorForm({
+        name: '',
+        contactName: '',
+        email: '',
+        phone: '',
+        transportType: 'bicycle',
+        paystackSubaccountCode: '',
+        monthlyRateBicycle: '200',
+        monthlyRateScooter: '200',
+        isActive: true
+      });
+    } catch (error: any) {
+      console.error('Error saving transport rental contractor:', error);
+      setContractorFeedback({ type: 'error', text: error?.message || 'Failed to save contractor.' });
+    } finally {
+      setIsSavingContractor(false);
+    }
+  };
+
+  const handleDeleteContractor = async (contractor: TransportRentalContractor) => {
+    try {
+      const linkedRests = restaurants.filter(r => r.transportContractorId === contractor.id);
+      await Promise.all(
+        linkedRests.map(r =>
+          updateDoc(doc(db, 'restaurants', r.id), {
+            transportContractorId: '',
+            transportContractorName: ''
+          })
+        )
+      );
+      await deleteDoc(doc(db, 'transport_contractors', contractor.id));
+      setContractorFeedback({ type: 'success', text: `Removed contractor "${contractor.name}".` });
+    } catch (error: any) {
+      console.error('Error removing contractor:', error);
+      setContractorFeedback({ type: 'error', text: error?.message || 'Failed to remove contractor.' });
+    }
+  };
+
+  const handleAddAuthorizedUser = async (member: AuthorizedUser) => {
+    try {
+      const cleanEmail = member.email.trim().toLowerCase();
+      const isDriverRole = member.role === 'driver';
+      const driverPayoutMode: DriverPayoutMode = 'thursday_erp_csv';
+
+      const payload: AuthorizedUser = {
+        email: cleanEmail,
+        role: member.role,
+        accessCode: member.accessCode.trim(),
+        ...(member.restaurantId ? { restaurantId: member.restaurantId } : {}),
+        ...(member.contractorId ? { contractorId: member.contractorId } : {}),
+        ...(isDriverRole ? { driverPayoutMode } : {})
+      };
+
+      await setDoc(doc(db, 'authorized_users', cleanEmail), payload);
       
       // Query the users collection to see if a user has signed in with this email already.
-      // If we find them, update their profile with the assigned role, restaurantId,
-      // and copy their profile address to the linked restaurant immediately.
-      const q = query(collection(db, 'users'), where('email', '==', user.email));
+      // If we find them, update their profile with the assigned role, restaurantId / contractorId,
+      // and Thursday ERP / CSV driver payout configuration immediately.
+      const q = query(collection(db, 'users'), where('email', '==', cleanEmail));
       const userSnapshot = await getDocs(q);
       
       const updatePromises = userSnapshot.docs.map(async (docSnapshot) => {
         const profileData = docSnapshot.data() as UserProfile;
         
-        // Update user profile
-        await updateDoc(docSnapshot.ref, {
-          role: user.role as UserRole,
-          restaurantId: user.restaurantId || null
-        });
+        const userUpdate: Record<string, any> = {
+          role: payload.role as UserRole,
+          restaurantId: payload.restaurantId || null,
+          contractorId: payload.contractorId || null,
+          driverPayoutMode: isDriverRole ? driverPayoutMode : null,
+          paystackSubaccountCode: null,
+          paystackSubaccountVerified: null,
+          paystackSubaccountActive: null,
+          paystackSubaccountSettlementBank: null,
+          paystackSubaccountAccountNumberMask: null,
+          paystackSubaccountAccountName: null,
+          paystackSubaccountCheckedAt: null
+        };
+
+        await updateDoc(docSnapshot.ref, userUpdate);
         
         // If they have an address on file and we linked them to a restaurant, copy it directly to the restaurant!
-        if (user.restaurantId && profileData.location?.address) {
+        if (payload.restaurantId && profileData.location?.address) {
           try {
-            await updateDoc(doc(db, 'restaurants', user.restaurantId), {
+            await updateDoc(doc(db, 'restaurants', payload.restaurantId), {
               address: profileData.location.address,
               lat: profileData.location.lat || 0,
               lng: profileData.location.lng || 0
             });
-            console.log(`Synced restaurant ${user.restaurantId} address with profile of ${user.email}: ${profileData.location.address}`);
+            console.log(`Synced restaurant ${payload.restaurantId} address with profile of ${cleanEmail}: ${profileData.location.address}`);
           } catch (rErr) {
             console.error('Failed to copy profile location to restaurant doc:', rErr);
           }
         }
       });
       await Promise.all(updatePromises);
-    } catch (error) {
+
+      const linkedEntityName =
+        payload.role === 'rental_contractor' && payload.contractorId
+          ? transportContractors.find(c => c.id === payload.contractorId)?.name
+          : payload.restaurantId
+            ? restaurants.find(r => r.id === payload.restaurantId)?.name
+            : undefined;
+
+      setTeamAssignSuccess({
+        email: cleanEmail,
+        role: payload.role,
+        accessCode: payload.accessCode,
+        entityName: linkedEntityName,
+        driverPayoutMode: isDriverRole ? driverPayoutMode : undefined
+      });
+      setPrefillContractorIdForTeam('');
+      setEditingTeamMember(null);
+      setIsAddingTeamMember(false);
+    } catch (error: any) {
       console.error('Error adding authorized user:', error);
-      alert('Failed to add authorized user.');
+      setContractorFeedback({ type: 'error', text: error?.message || 'Failed to add authorized user.' });
     }
   };
 
   const handleDeleteAuthorizedUser = async () => {
     if (!deleteAuthEmail) return;
-    if (deleteAuthEmail === '236lack@gmail.com' && !isOwner) {
+    if (isSystemOwnerEmail(deleteAuthEmail) && !isOwner) {
       alert('Cannot remove the primary owner.');
       setDeleteAuthEmail(null);
       return;
@@ -611,11 +2405,33 @@ export default function AdminDashboard() {
 
   const handleSaveSettings = async (settings: BusinessSettings) => {
     try {
-      await setDoc(doc(db, 'settings', 'business'), settings);
+      await setDoc(doc(db, 'settings', 'business'), settings, { merge: true });
       alert('Settings saved successfully!');
     } catch (error) {
       console.error('Error saving settings:', error);
       alert('Failed to save settings.');
+    }
+  };
+
+  const handleToggleHideCustomerBenefits = async () => {
+    if (!isOwner || isTogglingBenefits) return;
+    const nextValue = !Boolean(businessSettings?.hideCustomerBenefits);
+    setIsTogglingBenefits(true);
+    setBenefitsToggleError(null);
+    try {
+      await setDoc(
+        doc(db, 'settings', 'business'),
+        {
+          hideCustomerBenefits: nextValue,
+          updatedAt: new Date().toISOString()
+        },
+        { merge: true }
+      );
+    } catch (error) {
+      console.error('Error updating customer benefits visibility:', error);
+      setBenefitsToggleError('Could not update benefits visibility. Please try again.');
+    } finally {
+      setIsTogglingBenefits(false);
     }
   };
 
@@ -744,6 +2560,30 @@ export default function AdminDashboard() {
     }
   };
 
+  const [isCompressingDbImages, setIsCompressingDbImages] = useState(false);
+  const [compressionStatusMsg, setCompressionStatusMsg] = useState<string | null>(null);
+
+  const handleCompressAllDbImages = async () => {
+    setIsCompressingDbImages(true);
+    setCompressionStatusMsg("Scanning database collections for uncompressed images...");
+    try {
+      const result = await compressExistingFirestoreImages(db, (status) => {
+        setCompressionStatusMsg(status);
+      });
+      if (result.success) {
+        alert(`🎉 Database Images Optimized!\n\nCompressed ${result.count} image(s) and saved ~${result.savedKB} KB of storage.\nYour app will now load much faster!`);
+        setCompressionStatusMsg(`Done! Optimized ${result.count} image(s) (~${result.savedKB} KB saved).`);
+      } else {
+        alert(`Finished image compression with partial updates (${result.count} images optimized).`);
+      }
+    } catch (err: any) {
+      console.error('Failed to compress database images:', err);
+      alert(`Error compressing images: ${err.message || 'Unknown error'}`);
+    } finally {
+      setIsCompressingDbImages(false);
+    }
+  };
+
   const postalCodes = ['All', ...new Set(customers.map(c => c.location?.postalCode).filter(Boolean))];
   const filteredOrders = orders.filter(o => {
     const matchesPostal = filterPostalCode === 'All' || o.location?.postalCode === filterPostalCode;
@@ -831,6 +2671,19 @@ export default function AdminDashboard() {
     const getOrdersForMetric = (statKey: string) => {
       return orders.filter(o => {
         if (!o.createdAt || o.status !== 'delivered') return false;
+        if (
+          o.isTestOrder ||
+          o.isTestPayment ||
+          o.paymentMode === 'test' ||
+          o.paystackGatewayMode === 'test' ||
+          o.paystackDomain === 'test' ||
+          o.paystackPublicKey?.trim().startsWith('pk_test_') ||
+          o.restaurantName?.trim().toUpperCase() === 'THE CRAVE' ||
+          o.restaurantId === 'the_crave' ||
+          o.customerEmail?.toLowerCase() === 'appreview@thecrave.co.za'
+        ) {
+          return false;
+        }
         
         const orderDate = toDate(o.createdAt);
         if (!orderDate) return false;
@@ -907,18 +2760,26 @@ export default function AdminDashboard() {
   const historicalData: any[] = [];
 
   return (
-    <div className="relative min-h-screen bg-[#0a0a0a] text-white owner-portal-dark overflow-x-hidden">
-      <div className="relative pb-20">
+    <div 
+      id="admin-dashboard-root"
+      className="relative min-h-screen bg-[#0a0a0a] text-white owner-portal-dark overflow-x-hidden overflow-y-auto touch-pan-y admin-dashboard-root admin-body-container"
+      style={{
+        paddingTop: 'var(--admin-top-padding, 0px)',
+      }}
+    >
+      <div className="relative pb-20 overflow-y-auto">
         {/* Ambient background decoration */}
         <div 
-          className="absolute inset-0 bg-cover bg-center bg-no-repeat opacity-10 mix-blend-overlay pointer-events-none"
+          className="absolute inset-0 bg-cover bg-center bg-no-repeat opacity-20 pointer-events-none"
           style={{ backgroundImage: `url('https://images.unsplash.com/photo-1555396273-367ea4eb4db5?auto=format&fit=crop&q=80&w=2074')` }}
         />
+        <div className="absolute inset-0 bg-gradient-to-b from-black/75 via-stone-950/85 to-black/95 pointer-events-none" />
         
         <div className="relative z-10 max-w-7xl mx-auto px-4 py-8">
       <AnimatePresence>
         {fullscreenMap && (
           <motion.div
+            key={`fullscreen-map-modal-${fullscreenMap}`}
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
@@ -943,13 +2804,37 @@ export default function AdminDashboard() {
                   {fullscreenMap === 'driver' ? 'Real-time GPS Monitoring' : 'Geographical Customer Distribution'}
                 </p>
               </div>
-              <button 
-                onClick={() => setFullscreenMap(null)}
-                className="bg-white/10 hover:bg-white/20 text-white p-4 rounded-2xl transition-all active:scale-95 border border-white/10 flex items-center gap-2 font-bold"
-              >
-                <X size={24} />
-                <span>Close Map</span>
-              </button>
+              <div className="flex items-center gap-3">
+                {/* Map Theme / Style Preset Selector */}
+                <div className="flex bg-white/10 p-1 rounded-2xl border border-white/10">
+                  {MAP_STYLE_OPTIONS.map(opt => (
+                    <button
+                      key={opt.id}
+                      onClick={() => {
+                        setSelectedMapStyle(opt.id);
+                        setPreferredMapStyle(opt.id);
+                      }}
+                      className={cn(
+                        "px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all cursor-pointer",
+                        selectedMapStyle === opt.id
+                          ? "bg-primary text-white shadow-md shadow-primary/20"
+                          : "text-white/60 hover:text-white hover:bg-white/5"
+                      )}
+                      title={opt.description}
+                    >
+                      {opt.name}
+                    </button>
+                  ))}
+                </div>
+
+                <button 
+                  onClick={() => setFullscreenMap(null)}
+                  className="bg-white/10 hover:bg-white/20 text-white px-4 py-2 rounded-2xl transition-all active:scale-95 border border-white/10 flex items-center gap-2 font-bold text-xs"
+                >
+                  <X size={18} />
+                  <span>Close</span>
+                </button>
+              </div>
             </div>
 
             <div className="flex-1 m-6 mt-0 rounded-3xl overflow-hidden border border-white/10 relative shadow-2xl z-0">
@@ -966,22 +2851,147 @@ export default function AdminDashboard() {
                         </div>
                       );
                     }
+
+                    const driverActiveOrders = orders.filter(o => 
+                      (o.driverId === loc.driverId || (o.driverName && loc.driverName && o.driverName.toLowerCase() === loc.driverName.toLowerCase())) &&
+                      o.status !== 'delivered' && o.status !== 'cancelled'
+                    );
+
                     return (
                       <MapContainer 
                         center={[loc.lat, loc.lng]} 
-                        zoom={15} 
+                        zoom={14} 
                         style={{ height: '100%', width: '100%' }}
                       >
                         <TileLayer 
-                          url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" 
-                          attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+                          url={getMapTileConfig(selectedMapStyle).url}
+                          attribution={getMapTileConfig(selectedMapStyle).attribution}
+                          maxZoom={19}
                         />
-                        <ChangeView center={[loc.lat, loc.lng]} zoom={15} />
-                        <Marker position={[loc.lat, loc.lng]}>
-                          <LeafletTooltip permanent direction="top" offset={[0, -10]}>
-                            <div className="font-sans font-bold text-primary">{loc.driverName}</div>
-                          </LeafletTooltip>
+                        <ChangeView center={[loc.lat, loc.lng]} zoom={14} />
+
+                        {/* Driver Location Marker */}
+                        <Marker position={[loc.lat, loc.lng]} icon={createDriverTrackingMarkerIcon(loc.driverName, loc.speed)}>
+                          <Popup>
+                            <div className="p-2.5 font-sans text-stone-900 min-w-[170px]">
+                              <div className="text-xs font-black uppercase text-stone-950 flex items-center gap-1.5">
+                                <span>🚚</span> {loc.driverName}
+                              </div>
+                              <div className="text-[10px] text-stone-500 font-bold uppercase mt-1">
+                                Status: <span className={loc.status === 'online' ? 'text-emerald-600 font-extrabold' : 'text-stone-400'}>{loc.status}</span>
+                              </div>
+                              {loc.speed > 0 && (
+                                <div className="text-[10px] text-stone-600 font-bold">
+                                  Speed: {Math.round(loc.speed * 3.6)} km/h
+                                </div>
+                              )}
+                              <div className="text-[10px] text-stone-500 mt-2 pt-2 border-t border-stone-200">
+                                Active Deliveries: <span className="font-extrabold text-stone-900">{driverActiveOrders.length}</span>
+                              </div>
+                            </div>
+                          </Popup>
                         </Marker>
+
+                        {/* Pins and Polylines for Active Assigned Orders */}
+                        {driverActiveOrders.map((ord, ordIdx) => {
+                          const rest = restaurants.find(r => 
+                            r.id === ord.restaurantId || 
+                            (r.name && ord.restaurantName && r.name.toLowerCase() === ord.restaurantName.toLowerCase())
+                          );
+                          const hasRestPos = rest && typeof rest.lat === 'number' && typeof rest.lng === 'number' && !isNaN(rest.lat) && !isNaN(rest.lng);
+                          const hasDropoffPos = ord.location && typeof ord.location.lat === 'number' && typeof ord.location.lng === 'number' && !isNaN(ord.location.lat) && !isNaN(ord.location.lng);
+                          const safeOrdKey = ord.id ? `driver-map-ord-${ord.id}` : `driver-map-ord-${ordIdx}`;
+
+                          return (
+                            <React.Fragment key={safeOrdKey}>
+                              {/* Pickup Restaurant Pin */}
+                              {hasRestPos && (
+                                <React.Fragment key={`pickup-${safeOrdKey}`}>
+                                  <Marker 
+                                    key={`pickup-marker-${safeOrdKey}`}
+                                    position={[rest!.lat!, rest!.lng!]} 
+                                    icon={createRestaurantPickupIcon(rest!.name || ord.restaurantName || 'Restaurant')}
+                                  >
+                                    <Popup>
+                                      <div className="p-2.5 font-sans text-stone-900 min-w-[190px]">
+                                        <div className="text-[10px] font-black text-amber-600 uppercase tracking-wider mb-0.5">STORE PICKUP</div>
+                                        <div className="text-xs font-extrabold text-stone-950 mb-1">{rest!.name || ord.restaurantName}</div>
+                                        <div className="text-[10px] text-stone-500 mb-2">{rest!.address || 'Pickup Store'}</div>
+                                        <div className="bg-amber-50 p-2 rounded-xl border border-amber-200 text-[10px] font-semibold text-amber-900">
+                                          <div>Order #{ord.id.slice(-6).toUpperCase()}</div>
+                                          <div>Customer: <span className="font-bold">{ord.customerName}</span></div>
+                                          <div className="mt-1 font-mono text-[9px] text-amber-700 uppercase font-bold">Status: {ord.status.replace(/_/g, ' ')}</div>
+                                        </div>
+                                      </div>
+                                    </Popup>
+                                  </Marker>
+
+                                  <Polyline 
+                                    key={`pickup-poly-${safeOrdKey}`}
+                                    positions={[[loc.lat, loc.lng], [rest!.lat!, rest!.lng!]]}
+                                    color="#d97706"
+                                    dashArray="6, 8"
+                                    weight={3.5}
+                                    opacity={0.85}
+                                  />
+                                </React.Fragment>
+                              )}
+
+                              {/* Customer Dropoff Pin */}
+                              {hasDropoffPos && (
+                                <React.Fragment key={`dropoff-${safeOrdKey}`}>
+                                  <Marker 
+                                    key={`dropoff-marker-${safeOrdKey}`}
+                                    position={[ord.location.lat, ord.location.lng]} 
+                                    icon={createCustomerDropoffIcon(ord.customerName || 'Customer')}
+                                  >
+                                    <Popup>
+                                      <div className="p-2.5 font-sans text-stone-900 min-w-[190px]">
+                                        <div className="text-[10px] font-black text-emerald-600 uppercase tracking-wider mb-0.5">CUSTOMER DROPOFF</div>
+                                        <div className="text-xs font-extrabold text-stone-950 mb-1">{ord.customerName}</div>
+                                        <div className="text-[10px] text-stone-500 mb-2">{ord.deliveryAddress || ord.location.address || 'Delivery Address'}</div>
+                                        <div className="bg-emerald-50 p-2 rounded-xl border border-emerald-200 text-[10px] font-semibold text-emerald-900">
+                                          <div>Order #{ord.id.slice(-6).toUpperCase()} • {formatCurrency(ord.totalAmount)}</div>
+                                          {ord.customerPhone && <div>Phone: {ord.customerPhone}</div>}
+                                          <div className="mt-1 font-mono text-[9px] text-emerald-700 uppercase font-bold">Status: {ord.status.replace(/_/g, ' ')}</div>
+                                        </div>
+                                      </div>
+                                    </Popup>
+                                  </Marker>
+
+                                  <Polyline 
+                                    key={`dropoff-poly-${safeOrdKey}`}
+                                    positions={[
+                                      hasRestPos ? [rest!.lat!, rest!.lng!] : [loc.lat, loc.lng],
+                                      [ord.location.lat, ord.location.lng]
+                                    ]}
+                                    color="#059669"
+                                    dashArray="6, 8"
+                                    weight={3.5}
+                                    opacity={0.85}
+                                  />
+                                </React.Fragment>
+                              )}
+                            </React.Fragment>
+                          );
+                        })}
+
+                        {/* Overlay Legend Badge */}
+                        <div className="absolute bottom-4 left-4 z-[1000] bg-stone-950/90 text-white p-3 rounded-2xl border border-white/10 shadow-2xl text-[10px] font-bold flex flex-col gap-1.5 backdrop-blur-md min-w-[150px]">
+                          <div className="text-[9px] uppercase tracking-wider text-amber-400 font-black border-b border-white/10 pb-1">Tracking Pins</div>
+                          <div className="flex items-center gap-2">
+                            <span className="w-2.5 h-2.5 rounded-full bg-blue-500 border border-white shadow-sm" />
+                            <span>🚚 Driver Location</span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <span className="w-2.5 h-2.5 rounded-full bg-amber-500 border border-white shadow-sm" />
+                            <span>🏪 Store Pickup</span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 border border-white shadow-sm" />
+                            <span>🏡 Customer Drop-off</span>
+                          </div>
+                        </div>
                       </MapContainer>
                     );
                   })()
@@ -992,8 +3002,9 @@ export default function AdminDashboard() {
                     style={{ height: '100%', width: '100%' }}
                   >
                     <TileLayer 
-                      url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" 
-                      attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+                      url={getMapTileConfig(selectedMapStyle).url}
+                      attribution={getMapTileConfig(selectedMapStyle).attribution}
+                      maxZoom={19}
                     />
                     {deliveryPerimeters.map(area => (
                       <Circle
@@ -1030,8 +3041,9 @@ export default function AdminDashboard() {
                     style={{ height: '100%', width: '100%' }}
                   >
                     <TileLayer 
-                      url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" 
-                      attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+                      url={getMapTileConfig(selectedMapStyle).url}
+                      attribution={getMapTileConfig(selectedMapStyle).attribution}
+                      maxZoom={19}
                     />
                     {trackedPoints.map((point, idx) => (
                       <Marker key={idx} position={[point.lat, point.lng]}>
@@ -1068,110 +3080,166 @@ export default function AdminDashboard() {
           </motion.div>
         )}
 
-        {newOrderNotify && (
-          <motion.div 
-            initial={{ opacity: 0, y: -20, x: '-50%' }}
-            animate={{ opacity: 1, y: 0, x: '-50%' }}
-            exit={{ opacity: 0, y: -20, x: '-50%' }}
-            className="fixed top-6 left-1/2 z-[100] w-full max-w-sm"
-          >
-            <div className="bg-primary text-white p-4 rounded-2xl shadow-2xl flex items-center gap-4 border border-white/20">
-              <div className="bg-white/20 p-3 rounded-xl animate-pulse">
-                <Bell size={24} />
-              </div>
-              <div className="flex-1">
-                <div className="font-bold text-lg mb-0.5">New Order Received!</div>
-                <div className="text-xs opacity-90">{newOrderNotify.customerName} ordered {newOrderNotify.items.length} dishes</div>
-              </div>
-              <button 
-                onClick={() => {
-                  setNewOrderNotify(null);
-                  setActiveTab('orders');
-                  setExpandedOrderId(newOrderNotify.id);
-                }}
-                className="bg-white text-primary px-4 py-2 rounded-xl font-bold text-xs hover:bg-stone-100 transition-colors"
-              >
-                View
-              </button>
-              <button 
-                onClick={() => setNewOrderNotify(null)}
-                className="p-1 opacity-50 hover:opacity-100"
-              >
-                <X size={16} />
-              </button>
-            </div>
-          </motion.div>
-        )}
       </AnimatePresence>
 
-      <div className="flex flex-col md:flex-row justify-between items-start md:items-center mb-10 gap-4">
+      <div 
+        id="admin-dashboard-header-wrapper"
+        className="flex flex-col md:flex-row justify-between items-start md:items-center mb-10 gap-4 admin-dashboard-header-wrapper admin-header-wrapper"
+      >
         <div>
           <h1 className="text-3xl font-black text-white uppercase italic tracking-tight">Owner Portal</h1>
           <p className="text-white/40 text-xs font-bold uppercase tracking-wider mt-1">Manage your food delivery business operations</p>
         </div>
-        <div className="flex bg-white/5 border border-white/10 p-1 rounded-xl">
-          <button 
-            onClick={() => setActiveTab('orders')}
-            className={`px-6 py-2 rounded-lg font-bold text-sm transition-all ${activeTab === 'orders' ? 'bg-primary text-white' : 'text-white/60 hover:text-white hover:bg-white/5'}`}
-          >
-            🏠 Dashboard
-          </button>
-          <button 
-            onClick={() => setActiveTab('customers')}
-            className={`px-6 py-2 rounded-lg font-bold text-sm transition-all ${activeTab === 'customers' ? 'bg-primary text-white' : 'text-white/60 hover:text-white hover:bg-white/5'}`}
-          >
-            👥 Customers
-          </button>
-          <button 
-            onClick={() => setActiveTab('drivers')}
-            className={`px-6 py-2 rounded-lg font-bold text-sm transition-all ${activeTab === 'drivers' ? 'bg-primary text-white' : 'text-white/60 hover:text-white hover:bg-white/5'}`}
-          >
-            🛵 Drivers
-          </button>
-          <button 
-            onClick={() => setActiveTab('support')}
-            className={`px-6 py-2 rounded-lg font-bold text-sm transition-all ${activeTab === 'support' ? 'bg-primary text-white' : 'text-white/60 hover:text-white hover:bg-white/5'}`}
-          >
-            💬 Support
-            {(supportTickets.filter(t => t.status === 'open').length > 0 || cancellationAlerts.filter(a => a.status === 'pending').length > 0 || adImages.filter(ad => ad.status === 'rejected' && ad.refundStatus !== 'resolved').length > 0) && (
-              <span className="ml-2 bg-red-500 text-white text-[10px] px-1.5 py-0.5 rounded-full">
-                {supportTickets.filter(t => t.status === 'open').length + cancellationAlerts.filter(a => a.status === 'pending').length + adImages.filter(ad => ad.status === 'rejected' && ad.refundStatus !== 'resolved').length}
-              </span>
-            )}
-          </button>
-          <button 
-            onClick={() => setActiveTab('partner_applications')}
-            className={`px-6 py-2 rounded-lg font-bold text-sm transition-all ${activeTab === 'partner_applications' ? 'bg-primary text-white' : 'text-white/60 hover:text-white hover:bg-white/5'}`}
-          >
-            🤝 Partners
-            {partnerApplications.filter(app => app.status === 'pending').length > 0 && (
-              <span className="ml-2 bg-red-500 text-white text-[10px] px-1.5 py-0.5 rounded-full">
-                {partnerApplications.filter(app => app.status === 'pending').length}
-              </span>
-            )}
-          </button>
-          <button 
-            onClick={() => setActiveTab('business_plan')}
-            className={`px-6 py-2 rounded-lg font-bold text-sm transition-all ${activeTab === 'business_plan' ? 'bg-primary text-white' : 'text-white/60 hover:text-white hover:bg-white/5'}`}
-          >
-            📜 Business Plan & Model
-          </button>
+        <div className="w-full max-w-full flex overflow-x-auto bg-white/5 border border-white/10 p-1.5 rounded-xl whitespace-nowrap gap-1.5 overflow-y-hidden touch-pan-x scrollbar-thin scrollbar-thumb-white/20 scrollbar-track-transparent shrink-0">
+          {isAdminJunior && (
+            <>
+              <button 
+                onClick={() => setActiveTab('orders')}
+                className={`shrink-0 whitespace-nowrap px-4 py-2 rounded-lg font-bold text-xs sm:text-sm transition-all flex items-center justify-center gap-1.5 ${activeTab === 'orders' ? 'bg-primary text-white shadow-md' : 'text-white/60 hover:text-white hover:bg-white/5'}`}
+              >
+                🏠 Dashboard
+              </button>
+              <button 
+                onClick={() => setActiveTab('customers')}
+                className={`shrink-0 whitespace-nowrap px-4 py-2 rounded-lg font-bold text-xs sm:text-sm transition-all flex items-center justify-center gap-1.5 ${activeTab === 'customers' ? 'bg-primary text-white shadow-md' : 'text-white/60 hover:text-white hover:bg-white/5'}`}
+              >
+                👥 Customers
+              </button>
+              <button 
+                onClick={() => setActiveTab('drivers')}
+                className={`shrink-0 whitespace-nowrap px-4 py-2 rounded-lg font-bold text-xs sm:text-sm transition-all flex items-center justify-center gap-1.5 ${activeTab === 'drivers' ? 'bg-primary text-white shadow-md' : 'text-white/60 hover:text-white hover:bg-white/5'}`}
+              >
+                🛵 Drivers
+              </button>
+              <button 
+                onClick={() => setActiveTab('support')}
+                className={`shrink-0 whitespace-nowrap px-4 py-2 rounded-lg font-bold text-xs sm:text-sm transition-all flex items-center justify-center gap-1.5 ${activeTab === 'support' ? 'bg-primary text-white shadow-md' : 'text-white/60 hover:text-white hover:bg-white/5'}`}
+              >
+                💬 Support
+                {(supportTickets.filter(t => t.status === 'open').length > 0 || cancellationAlerts.filter(a => a.status === 'pending').length > 0 || adImages.filter(ad => ad.status === 'rejected' && ad.refundStatus !== 'resolved').length > 0) && (
+                  <span className="ml-1.5 bg-red-500 text-white text-[10px] px-1.5 py-0.5 rounded-full font-extrabold">
+                    {supportTickets.filter(t => t.status === 'open').length + cancellationAlerts.filter(a => a.status === 'pending').length + adImages.filter(ad => ad.status === 'rejected' && ad.refundStatus !== 'resolved').length}
+                  </span>
+                )}
+              </button>
+              <button 
+                onClick={() => setActiveTab('partner_applications')}
+                className={`shrink-0 whitespace-nowrap px-4 py-2 rounded-lg font-bold text-xs sm:text-sm transition-all flex items-center justify-center gap-1.5 ${activeTab === 'partner_applications' ? 'bg-primary text-white shadow-md' : 'text-white/60 hover:text-white hover:bg-white/5'}`}
+              >
+                🤝 Partners
+                {partnerApplications.filter(app => app.status === 'pending').length > 0 && (
+                  <span className="ml-1.5 bg-red-500 text-white text-[10px] px-1.5 py-0.5 rounded-full font-extrabold">
+                    {partnerApplications.filter(app => app.status === 'pending').length}
+                  </span>
+                )}
+              </button>
+              <button 
+                onClick={() => setActiveTab('ad_approvals')}
+                className={`shrink-0 whitespace-nowrap px-4 py-2 rounded-lg font-bold text-xs sm:text-sm transition-all flex items-center justify-center gap-1.5 ${activeTab === 'ad_approvals' ? 'bg-amber-500 text-stone-950 font-black shadow-md' : 'text-white/60 hover:text-white hover:bg-white/5'}`}
+              >
+                🖼️ Ad Banners
+                {adImages.filter(ad => ad.status === 'pending').length > 0 && (
+                  <span className="ml-1.5 bg-amber-400 text-stone-950 text-[10px] px-1.5 py-0.5 rounded-full font-black animate-pulse">
+                    {adImages.filter(ad => ad.status === 'pending').length}
+                  </span>
+                )}
+              </button>
+              <button 
+                onClick={() => setActiveTab('business_plan')}
+                className={`shrink-0 whitespace-nowrap px-4 py-2 rounded-lg font-bold text-xs sm:text-sm transition-all flex items-center justify-center gap-1.5 ${activeTab === 'business_plan' ? 'bg-primary text-white shadow-md' : 'text-white/60 hover:text-white hover:bg-white/5'}`}
+              >
+                📜 Business Plan & Model
+              </button>
+            </>
+          )}
+          {(isAdminJunior || isAccountant || isOwner) && (() => {
+            const callerEmail = (user?.email || profile?.email || '').trim().toLowerCase();
+            const callerSafeKey = callerEmail ? emailToSafeKey(callerEmail) : '';
+            const unreadTeamCount = callerSafeKey
+              ? teamChats.reduce((sum, c) => sum + (c.unreadBy?.[callerSafeKey] || 0), 0)
+              : 0;
+            return (
+              <button
+                onClick={() => setActiveTab('team_chat')}
+                className={`shrink-0 whitespace-nowrap px-4 py-2 rounded-lg font-bold text-xs sm:text-sm transition-all flex items-center justify-center gap-1.5 ${activeTab === 'team_chat' ? 'bg-[#00a884] text-[#111b21] shadow-md font-black' : 'text-white/60 hover:text-white hover:bg-white/5'}`}
+              >
+                <MessageCircle size={15} />
+                Team Chat
+                {unreadTeamCount > 0 && (
+                  <span className="ml-1 bg-[#00a884] text-[#111b21] text-[10px] px-1.5 py-0.5 rounded-full font-black">
+                    {unreadTeamCount}
+                  </span>
+                )}
+              </button>
+            );
+          })()}
+          {isOwner && (
+            <button 
+              onClick={() => setActiveTab('erp_bridge')}
+              className={`shrink-0 whitespace-nowrap px-4 py-2 rounded-lg font-bold text-xs sm:text-sm transition-all flex items-center justify-center gap-1.5 ${activeTab === 'erp_bridge' ? 'bg-primary text-white shadow-md' : 'text-white/60 hover:text-white hover:bg-white/5'}`}
+            >
+              <Server size={15} />
+              ERP Bridge
+            </button>
+          )}
+          {(isAdminSenior || isAccountant) && (
+            <button 
+              onClick={() => setActiveTab('accounting')}
+              className={`shrink-0 whitespace-nowrap px-4 py-2 rounded-lg font-bold text-xs sm:text-sm transition-all flex items-center justify-center gap-1.5 ${activeTab === 'accounting' ? 'bg-emerald-500 text-stone-950 shadow-md font-black' : 'text-white/60 hover:text-white hover:bg-white/5'}`}
+            >
+              <Landmark size={15} />
+              Accounting & Google Sheets
+            </button>
+          )}
           {isAdminSenior && (
             <button 
               onClick={() => setActiveTab('settings')}
-              className={`px-6 py-2 rounded-lg font-bold text-sm transition-all ${activeTab === 'settings' || activeTab === 'menu' || activeTab === 'team' || activeTab === 'cuisines' || activeTab === 'restaurants' || activeTab === 'bank' || activeTab === 'pabbly' || activeTab === 'drive_backup' ? 'bg-primary text-white' : 'text-white/60 hover:text-white hover:bg-white/5'}`}
+              className={`shrink-0 whitespace-nowrap px-4 py-2 rounded-lg font-bold text-xs sm:text-sm transition-all flex items-center justify-center gap-1.5 ${activeTab === 'settings' || activeTab === 'menu' || activeTab === 'team' || activeTab === 'cuisines' || activeTab === 'restaurants' || activeTab === 'bank' || activeTab === 'pabbly' || activeTab === 'drive_backup' || activeTab === 'transport_rentals' ? 'bg-primary text-white shadow-md' : 'text-white/60 hover:text-white hover:bg-white/5'}`}
             >
               ⚙️ Settings
             </button>
           )}
-          <button 
-            onClick={() => window.location.href = '/calculator'}
-            className="px-6 py-2 rounded-lg font-bold text-sm transition-all text-white/60 hover:text-white hover:bg-white/5"
-          >
-            🧮 Calculator
-          </button>
+          {isAdminJunior && (
+            <button 
+              onClick={() => window.location.href = '/calculator'}
+              className="shrink-0 whitespace-nowrap px-4 py-2 rounded-lg font-bold text-xs sm:text-sm transition-all flex items-center justify-center gap-1.5 text-white/60 hover:text-white hover:bg-white/5"
+            >
+              🧮 Calculator
+            </button>
+          )}
         </div>
       </div>
+
+      {/* Sticky Pending Ad Banner Approval Alert for Admins */}
+      {adImages.filter(ad => ad.status === 'pending').length > 0 && (
+        <motion.div
+          initial={{ opacity: 0, y: -10 }}
+          animate={{ opacity: 1, y: 0 }}
+          className="mb-8 p-4 bg-gradient-to-r from-amber-500 via-orange-500 to-amber-600 rounded-2xl text-white shadow-xl flex flex-col sm:flex-row items-center justify-between gap-4 border border-amber-300/30"
+        >
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-white/20 flex items-center justify-center shrink-0 animate-bounce">
+              <Bell size={20} className="text-white" />
+            </div>
+            <div>
+              <h4 className="font-black text-sm uppercase tracking-wider text-white flex items-center gap-2">
+                <span>📢 {adImages.filter(ad => ad.status === 'pending').length} Promotional Ad Banner{adImages.filter(ad => ad.status === 'pending').length > 1 ? 's' : ''} Pending Approval</span>
+                <span className="px-2 py-0.5 text-[10px] bg-white text-amber-800 rounded-full font-black uppercase shadow-sm">Approval Needed</span>
+              </h4>
+              <p className="text-xs text-white/90 font-medium mt-0.5">
+                A restaurant has uploaded a promotional ad banner. Review and approve it so it can go live to nearby customers.
+              </p>
+            </div>
+          </div>
+          <button
+            onClick={() => setActiveTab('ad_approvals')}
+            className="px-5 py-2.5 bg-white text-stone-900 hover:bg-stone-100 rounded-xl font-extrabold text-xs uppercase tracking-wider shadow-md shrink-0 transition-all active:scale-95 flex items-center gap-2 cursor-pointer"
+          >
+            <span>Review & Approve Banners</span>
+            <ArrowRight size={14} />
+          </button>
+        </motion.div>
+      )}
 
       {activeTab === 'orders' && (
         <div className="space-y-6">
@@ -1436,7 +3504,7 @@ export default function AdminDashboard() {
                       
                       // Apply date filtering to history
                       const orderDateStr = toISODate(o.createdAt);
-                      if (!orderDateStr) return ordersTab === 'active';
+                      if (!orderDateStr) return false;
 
                       const orderDate = toDate(o.createdAt)!;
 
@@ -1455,8 +3523,8 @@ export default function AdminDashboard() {
                         return orderDate.getFullYear() === now.getFullYear();
                       }
                       return true;
-                    }).map(order => (
-                      <tbody key={order.id}>
+                    }).map((order, orderIdx) => (
+                      <tbody key={order.id ? `order-tb-${order.id}` : `order-tb-${orderIdx}`}>
                           <motion.tr
                             layout
                             initial={{ opacity: 0 }}
@@ -1486,17 +3554,26 @@ export default function AdminDashboard() {
                             </td>
                             <td className="py-4 px-2 font-bold text-sm">{formatCurrency(order.totalAmount)}</td>
                             <td className="py-4 px-2">
-                              <span className={`badge ${
-                                order.status === 'delivered' ? 'bg-green-100 text-green-700' :
-                                order.status === 'cancelled' ? 'bg-red-100 text-red-700' :
-                                order.status === 'ready_for_collection' ? 'bg-blue-100 text-blue-700' :
-                                order.status === 'out_for_delivery' ? 'bg-amber-100 text-amber-700' :
-                                order.status === 'preparing' ? 'bg-purple-100 text-purple-700' : 'badge-paid'
-                              }`}>
-                                {order.status === 'ready_for_collection' ? 'READY' :
-                                 order.status === 'out_for_delivery' ? 'ON WAY' :
-                                 order.status === 'preparing' ? 'PREPARING' : 'PAID'}
-                              </span>
+                              <div className="flex flex-col items-start gap-1">
+                                <span className={`badge ${
+                                  order.status === 'delivered' ? 'bg-green-100 text-green-700' :
+                                  order.status === 'cancelled' ? 'bg-red-100 text-red-700' :
+                                  order.status === 'ready_for_collection' ? 'bg-blue-100 text-blue-700' :
+                                  order.status === 'out_for_delivery' ? 'bg-amber-100 text-amber-700' :
+                                  order.status === 'preparing' ? 'bg-purple-100 text-purple-700' : 'badge-paid'
+                                }`}>
+                                  {order.status === 'delivered' ? 'DELIVERED' :
+                                   order.status === 'cancelled' ? 'CANCELLED' :
+                                   order.status === 'ready_for_collection' ? 'READY' :
+                                   order.status === 'out_for_delivery' ? 'ON WAY' :
+                                   order.status === 'preparing' ? 'PREPARING' : 'PAID'}
+                                </span>
+                                {order.refundStatus && (
+                                  <span className="text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700 border border-indigo-200">
+                                    REFUND: {order.refundStatus}
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td className="py-4 px-2">
                               <button
@@ -1513,6 +3590,7 @@ export default function AdminDashboard() {
                           <AnimatePresence>
                             {expandedOrderId === order.id && (
                               <motion.tr
+                                key={`expanded-row-${order.id || orderIdx}`}
                                 initial={{ opacity: 0, height: 0 }}
                                 animate={{ opacity: 1, height: 'auto' }}
                                 exit={{ opacity: 0, height: 0 }}
@@ -1544,7 +3622,7 @@ export default function AdminDashboard() {
                                         <h4 className="text-[10px] font-bold uppercase tracking-widest text-text-dim mb-2">Items Ordered</h4>
                                         <div className="space-y-2">
                                           {order.items.map((item, idx) => (
-                                            <div key={idx} className="flex justify-between items-center bg-white p-3 rounded-lg border border-border-custom">
+                                            <div key={`${order.id || 'order'}-item-${item.id || item.name || idx}`} className="flex justify-between items-center bg-white p-3 rounded-lg border border-border-custom">
                                               <div className="flex items-center gap-3">
                                                 <div className="w-8 h-8 bg-bg-light rounded-full flex items-center justify-center text-primary">
                                                   <Package size={14} />
@@ -1587,7 +3665,7 @@ export default function AdminDashboard() {
                                                 </div>
                                               </div>
                                               <div className="text-sm font-bold text-primary">
-                                                {formatCurrency(order.serviceFee !== undefined ? order.serviceFee : 10)}
+                                                {formatCurrency(order.serviceFee !== undefined ? order.serviceFee : calculateOrderServiceFee(Number(order.totalAmount || 0)))}
                                               </div>
                                             </div>
                                           )}
@@ -1615,6 +3693,55 @@ export default function AdminDashboard() {
                                         </div>
                                         <span className="text-xl font-extrabold text-primary">{formatCurrency(order.totalAmount)}</span>
                                       </div>
+                                      {order.paymentMethod === 'online' && order.paystackReference && (
+                                        <div className="pt-3 border-t border-border-custom flex flex-wrap items-center justify-between gap-2">
+                                          {order.refundStatus ? (
+                                            <div className="w-full bg-indigo-50 border border-indigo-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
+                                              <div className="text-xs">
+                                                <div className="font-black text-indigo-900 uppercase tracking-wide flex items-center gap-1.5">
+                                                  <RotateCcw size={13} />
+                                                  Paystack Refund: {order.refundStatus.toUpperCase()} ({formatCurrency(order.refundAmount ?? order.totalAmount)})
+                                                </div>
+                                                <div className="text-[11px] text-indigo-700 mt-0.5">
+                                                  {order.refundPaystackId ? `ID: ${order.refundPaystackId}` : `Ref: ${order.paystackReference}`}
+                                                  {typeof order.refundRestaurantDebtCharged === 'number' && order.refundRestaurantDebtCharged > 0
+                                                    ? ` • Restaurant recovery queued: ${formatCurrency(order.refundRestaurantDebtCharged)}`
+                                                    : ''}
+                                                </div>
+                                              </div>
+                                              {order.refundPaystackId && order.refundStatus !== 'processed' && (
+                                                <button
+                                                  type="button"
+                                                  disabled={refreshingRefundOrderId === order.id}
+                                                  onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    handleRefreshPaystackRefundStatus(order);
+                                                  }}
+                                                  className="px-3 py-1.5 bg-white hover:bg-indigo-100 text-indigo-800 border border-indigo-300 rounded-lg text-[10px] font-black uppercase flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                                >
+                                                  {refreshingRefundOrderId === order.id ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+                                                  Check Status
+                                                </button>
+                                              )}
+                                            </div>
+                                          ) : (
+                                            <div className="w-full flex items-center justify-between gap-2">
+                                              <span className="text-[11px] text-text-dim font-mono">Paystack Ref: {order.paystackReference}</span>
+                                              <button
+                                                type="button"
+                                                onClick={(e) => {
+                                                  e.stopPropagation();
+                                                  openPaystackRefundModal(order);
+                                                }}
+                                                className="px-3.5 py-2 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm transition-all cursor-pointer"
+                                              >
+                                                <RotateCcw size={13} />
+                                                Refund via Paystack
+                                              </button>
+                                            </div>
+                                          )}
+                                        </div>
+                                      )}
                                     </div>
                                   </div>
                                 </td>
@@ -1631,245 +3758,302 @@ export default function AdminDashboard() {
 
           <div className="space-y-6">
             <section id="owner-drivers-section" className="card">
-              <div className="flex items-center justify-between mb-4">
-                <h2 className="text-lg font-bold text-text-main">Driver Tracking</h2>
-                <div className="flex items-center gap-1">
-                  <div className="w-2 h-2 bg-green-500 rounded-full animate-pulse" />
-                  <span className="text-[10px] font-bold text-green-600 uppercase">Live</span>
+              <div className="flex items-center justify-between mb-3">
+                <div className="flex items-center gap-2">
+                  <Truck className="text-primary" size={18} />
+                  <h2 className="text-lg font-bold text-text-main">Driver Tracking</h2>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[10px] font-black px-2.5 py-1 bg-green-500/10 text-green-600 rounded-full flex items-center gap-1 border border-green-500/20">
+                    <span className="w-1.5 h-1.5 bg-green-500 rounded-full animate-pulse" />
+                    {driverLocations.filter(d => d.status === 'online').length} Online
+                  </span>
                 </div>
               </div>
-              
-              <div className="space-y-4">
-                {driverLocations.length === 0 ? (
-                  <div className="py-8 text-center bg-bg-light rounded-xl border border-dashed border-border-custom">
-                    <Navigation size={24} className="mx-auto text-text-dim mb-2 opacity-20" />
-                    <p className="text-[11px] text-text-dim font-bold uppercase">No drivers online</p>
-                  </div>
-                ) : (
-                  driverLocations.map(loc => (
-                    <div key={loc.driverId} className="p-3 bg-bg-light rounded-xl border border-border-custom">
-                      <div className="flex justify-between items-start mb-2">
-                        <div className="flex items-center gap-2">
-                          <div className="w-8 h-8 bg-primary text-white rounded-full flex items-center justify-center">
-                            <Truck size={14} />
-                          </div>
-                          <div>
-                            <div className="text-xs font-bold text-text-main">{loc.driverName}</div>
-                            <div className="flex items-center gap-1.5">
-                              <div className={`w-1.5 h-1.5 rounded-full ${loc.status === 'online' ? 'bg-green-500 animate-pulse' : 'bg-text-dim'}`} />
-                              <div className="text-[9px] text-text-dim uppercase font-bold">
-                                {loc.status === 'online' ? (loc.speed > 0 ? `${Math.round(loc.speed * 3.6)} km/h` : 'Online') : 'Offline'}
+
+              {/* Search Bar to Filter Driver Names */}
+              <div className="relative mb-3">
+                <Search className="absolute left-3 top-2.5 text-text-dim" size={14} />
+                <input 
+                  type="text"
+                  placeholder="Search driver name..."
+                  value={driverSearchQuery}
+                  onChange={(e) => setDriverSearchQuery(e.target.value)}
+                  className="w-full pl-9 pr-8 py-2 text-xs bg-bg-light border border-border-custom rounded-xl font-medium focus:outline-none focus:ring-2 focus:ring-primary/20"
+                />
+                {driverSearchQuery && (
+                  <button 
+                    onClick={() => setDriverSearchQuery('')}
+                    className="absolute right-3 top-2.5 text-text-dim hover:text-text-main"
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
+
+              {/* Compressed Driver List */}
+              <div className="space-y-2 max-h-[440px] overflow-y-auto pr-1">
+                {(() => {
+                  const filtered = driverLocations.filter(loc => 
+                    !driverSearchQuery || (loc.driverName && loc.driverName.toLowerCase().includes(driverSearchQuery.toLowerCase()))
+                  );
+
+                  if (filtered.length === 0) {
+                    return (
+                      <div className="py-6 text-center bg-bg-light rounded-xl border border-dashed border-border-custom">
+                        <Navigation size={20} className="mx-auto text-text-dim mb-1 opacity-20" />
+                        <p className="text-[11px] text-text-dim font-bold uppercase">
+                          {driverLocations.length === 0 ? 'No drivers online' : 'No matching drivers found'}
+                        </p>
+                      </div>
+                    );
+                  }
+
+                  return filtered.map((loc, locIdx) => {
+                    const activeAssignedOrders = orders.filter(o => 
+                      (o.driverId === loc.driverId || (o.driverName && loc.driverName && o.driverName.toLowerCase() === loc.driverName.toLowerCase())) &&
+                      o.status !== 'delivered' && o.status !== 'cancelled'
+                    );
+                    const isInlineExpanded = inlineMapDriverId === loc.driverId;
+
+                    return (
+                      <div key={loc.driverId || `driver-loc-${locIdx}`} className="p-3 bg-bg-light rounded-xl border border-border-custom hover:border-primary/30 transition-all">
+                        <div className="flex justify-between items-center">
+                          <div className="flex items-center gap-2.5">
+                            <div className="w-8 h-8 bg-primary/10 text-primary rounded-full flex items-center justify-center font-black">
+                              <Truck size={15} />
+                            </div>
+                            <div>
+                              <div className="text-xs font-bold text-text-main flex items-center gap-1.5">
+                                {loc.driverName}
+                                {activeAssignedOrders.length > 0 && (
+                                  <span className="text-[9px] font-extrabold bg-amber-500/10 text-amber-600 px-1.5 py-0.5 rounded-full border border-amber-500/20">
+                                    {activeAssignedOrders.length} {activeAssignedOrders.length === 1 ? 'order' : 'orders'}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-2 text-[10px] text-text-dim font-semibold mt-0.5">
+                                <span className={`flex items-center gap-1 ${loc.status === 'online' ? 'text-green-600 font-bold' : 'text-stone-400'}`}>
+                                  <span className={`w-1.5 h-1.5 rounded-full ${loc.status === 'online' ? 'bg-green-500 animate-pulse' : 'bg-stone-300'}`} />
+                                  {loc.status === 'online' ? (loc.speed > 0 ? `${Math.round(loc.speed * 3.6)} km/h` : 'Online') : 'Offline'}
+                                </span>
                               </div>
                             </div>
                           </div>
-                        </div>
-                        <button className="p-1.5 bg-white rounded-lg border border-border-custom text-primary hover:bg-primary hover:text-white transition-all">
-                          <Search size={14} />
-                        </button>
-                      </div>
-                      <div 
-                        className="h-40 bg-bg-light rounded-2xl border border-border-custom relative overflow-hidden z-0 cursor-zoom-in group"
-                        onClick={() => {
-                          setActiveDriverId(loc.driverId);
-                          setFullscreenMap('driver');
-                        }}
-                      >
-                        {isMounted && typeof loc.lat === 'number' && typeof loc.lng === 'number' ? (
-                          <MapContainer 
-                            center={[loc.lat, loc.lng]} 
-                            zoom={15} 
-                            style={{ height: '100%', width: '100%' }}
-                            zoomControl={false}
-                          >
-                            <TileLayer 
-                              url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" 
-                              attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-                            />
-                            <ChangeView center={[loc.lat, loc.lng]} zoom={15} />
-                            <Marker position={[loc.lat, loc.lng]} />
-                          </MapContainer>
-                        ) : !isMounted ? (
-                          <div className="flex flex-col items-center justify-center h-full gap-2 text-text-dim">
-                            <Loader2 className="animate-spin text-primary" size={24} />
-                            <span className="text-[10px] font-bold uppercase tracking-tighter">Loading Map...</span>
-                          </div>
-                        ) : (
-                          <div className="flex flex-col items-center justify-center h-full gap-2">
-                             <Navigation size={24} className="text-text-dim opacity-20 animate-pulse" />
-                             <span className="text-[10px] font-bold text-text-dim uppercase">Waiting for GPS...</span>
-                          </div>
-                        )}
-                        
-                        {/* Overlay info */}
-                        <div className="absolute top-2 left-2 z-[1000] opacity-0 group-hover:opacity-100 transition-opacity">
-                          <div className="bg-primary/90 text-white text-[10px] font-bold px-2 py-1 rounded-lg backdrop-blur-sm flex items-center gap-1.5 shadow-lg">
-                            <Maximize2 size={10} />
-                            Click to Expand
+
+                          <div className="flex items-center gap-1.5">
+                            <button 
+                              onClick={() => {
+                                setActiveDriverId(loc.driverId);
+                                setFullscreenMap('driver');
+                              }}
+                              className="px-2.5 py-1.5 bg-primary text-white rounded-lg text-[10px] font-bold hover:bg-primary/90 transition-all flex items-center gap-1 shadow-sm"
+                              title="Open Fullscreen Driver Tracking Map with Store & Customer Pins"
+                            >
+                              <Navigation size={12} />
+                              <span>Track Map</span>
+                            </button>
+                            
+                            <button
+                              onClick={() => setInlineMapDriverId(isInlineExpanded ? null : loc.driverId)}
+                              className={`p-1.5 rounded-lg border transition-all ${
+                                isInlineExpanded 
+                                  ? 'bg-stone-200 border-stone-300 text-stone-800' 
+                                  : 'bg-white border-border-custom text-text-dim hover:text-text-main'
+                              }`}
+                              title={isInlineExpanded ? "Hide Inline Map" : "Expand Inline Map"}
+                            >
+                              <ChevronDown size={14} className={`transition-transform duration-200 ${isInlineExpanded ? 'rotate-180' : ''}`} />
+                            </button>
                           </div>
                         </div>
 
-                        <div className="absolute bottom-2 left-2 right-2 bg-white/90 backdrop-blur-sm p-2 rounded-lg border border-border-custom flex justify-between items-center shadow-sm z-[1000]">
-                          <div className="flex items-center gap-2">
-                              <Navigation 
-                                size={12} 
-                                className="text-primary" 
-                                style={{ transform: `rotate(${Number(loc.heading || 0)}deg)` }}
-                              />
-                            <span className="text-[9px] font-mono font-bold text-text-main">
-                              {typeof loc.lat === 'number' && typeof loc.lng === 'number' 
-                                ? `${loc.lat.toFixed(5)}, ${loc.lng.toFixed(5)}`
-                                : 'Coordinates Unavailable'}
-                            </span>
+                        {/* Inline Map preview ONLY when explicitly expanded by user */}
+                        {isInlineExpanded && (
+                          <div className="mt-3 pt-3 border-t border-border-custom">
+                            <div className="h-56 bg-bg-light rounded-xl border border-border-custom relative overflow-hidden z-0">
+                              {isMounted && typeof loc.lat === 'number' && typeof loc.lng === 'number' && !isNaN(loc.lat) && !isNaN(loc.lng) ? (
+                                <MapContainer 
+                                  center={[loc.lat, loc.lng]} 
+                                  zoom={13} 
+                                  style={{ height: '100%', width: '100%' }}
+                                  zoomControl={true}
+                                >
+                                  <TileLayer 
+                                    url={getMapTileConfig(selectedMapStyle).url}
+                                    attribution={getMapTileConfig(selectedMapStyle).attribution}
+                                    maxZoom={19}
+                                  />
+                                  <ChangeView center={[loc.lat, loc.lng]} zoom={13} />
+
+                                  {/* Driver Pin */}
+                                  <Marker position={[loc.lat, loc.lng]} icon={createDriverTrackingMarkerIcon(loc.driverName, loc.speed)}>
+                                    <Popup>
+                                      <div className="p-2 font-sans text-stone-900 text-xs">
+                                        <div className="font-bold">🚚 {loc.driverName}</div>
+                                        <div className="text-[10px] text-stone-500">Active Orders: {activeAssignedOrders.length}</div>
+                                      </div>
+                                    </Popup>
+                                  </Marker>
+
+                                  {/* Store Pickup & Customer Dropoff Pins */}
+                                  {activeAssignedOrders.map((ord, ordIdx) => {
+                                    const rest = restaurants.find(r => 
+                                      r.id === ord.restaurantId || 
+                                      (r.name && ord.restaurantName && r.name.toLowerCase() === ord.restaurantName.toLowerCase())
+                                    );
+                                    const hasRestPos = rest && typeof rest.lat === 'number' && typeof rest.lng === 'number' && !isNaN(rest.lat) && !isNaN(rest.lng);
+                                    const hasDropoffPos = ord.location && typeof ord.location.lat === 'number' && typeof ord.location.lng === 'number' && !isNaN(ord.location.lat) && !isNaN(ord.location.lng);
+                                    const safeOrdKey = ord.id ? `inline-driver-ord-${ord.id}` : `inline-driver-ord-${ordIdx}`;
+
+                                    return (
+                                      <React.Fragment key={safeOrdKey}>
+                                        {/* Pickup Pin */}
+                                        {hasRestPos && (
+                                          <React.Fragment key={`pickup-${safeOrdKey}`}>
+                                            <Marker 
+                                              key={`pickup-marker-${safeOrdKey}`}
+                                              position={[rest!.lat!, rest!.lng!]} 
+                                              icon={createRestaurantPickupIcon(rest!.name || ord.restaurantName || 'Restaurant')}
+                                            />
+                                            <Polyline 
+                                              key={`pickup-poly-${safeOrdKey}`}
+                                              positions={[[loc.lat, loc.lng], [rest!.lat!, rest!.lng!]]}
+                                              color="#d97706"
+                                              dashArray="5, 5"
+                                              weight={2.5}
+                                            />
+                                          </React.Fragment>
+                                        )}
+
+                                        {/* Dropoff Pin */}
+                                        {hasDropoffPos && (
+                                          <React.Fragment key={`dropoff-${safeOrdKey}`}>
+                                            <Marker 
+                                              key={`dropoff-marker-${safeOrdKey}`}
+                                              position={[ord.location.lat, ord.location.lng]} 
+                                              icon={createCustomerDropoffIcon(ord.customerName || 'Customer')}
+                                            />
+                                            <Polyline 
+                                              key={`dropoff-poly-${safeOrdKey}`}
+                                              positions={[
+                                                hasRestPos ? [rest!.lat!, rest!.lng!] : [loc.lat, loc.lng],
+                                                [ord.location.lat, ord.location.lng]
+                                              ]}
+                                              color="#059669"
+                                              dashArray="5, 5"
+                                              weight={2.5}
+                                            />
+                                          </React.Fragment>
+                                        )}
+                                      </React.Fragment>
+                                    );
+                                  })}
+                                </MapContainer>
+                              ) : (
+                                <div className="flex flex-col items-center justify-center h-full gap-2 text-text-dim">
+                                  <Navigation size={20} className="opacity-20 animate-pulse" />
+                                  <span className="text-[10px] font-bold uppercase">Waiting for Driver Coordinates...</span>
+                                </div>
+                              )}
+                            </div>
                           </div>
-                          <a 
-                            href={`https://www.openstreetmap.org/?mlat=${loc.lat}&mlon=${loc.lng}#map=17/${loc.lat}/${loc.lng}`}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="bg-primary text-white p-1.5 rounded-md hover:scale-105 transition-transform"
-                          >
-                            <MapPin size={10} />
-                          </a>
-                        </div>
+                        )}
                       </div>
-                    </div>
-                  ))
-                )}
+                    );
+                  });
+                })()}
               </div>
             </section>
 
             <section id="owner-postal-section" className="card">
-              <h2 className="text-lg font-bold text-text-main mb-4">Delivery Postal Codes</h2>
-              
-              {/* Delivery Perimeter Map */}
-              <div 
-                className="h-64 bg-bg-light rounded-2xl border border-border-custom relative overflow-hidden z-0 mb-6 font-sans cursor-zoom-in group"
-                onClick={() => setFullscreenMap('postal')}
-              >
-                {!isMounted ? (
-                  <div className="flex flex-col items-center justify-center h-full gap-2 text-text-dim">
-                     <Loader2 className="animate-spin text-primary" size={24} />
-                     <span className="text-[10px] font-bold uppercase tracking-tighter">Loading Map...</span>
-                  </div>
-                ) : deliveryPerimeters.length === 0 ? (
-                  <div className="flex flex-col items-center justify-center h-full gap-2">
-                    <MapPin size={24} className="text-text-dim opacity-20" />
-                    <span className="text-[10px] font-bold text-text-dim uppercase">No geographical data yet</span>
-                  </div>
-                ) : (
-                  <MapContainer 
-                    center={deliveryPerimeters[0].center} 
-                    zoom={11} 
-                    style={{ height: '100%', width: '100%' }}
-                    zoomControl={false}
-                  >
-                    <TileLayer 
-                      url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" 
-                      attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-                    />
-                    {deliveryPerimeters.map(area => (
-                      <Circle
-                        key={area.postalCode}
-                        center={area.center}
-                        radius={area.radius}
-                        pathOptions={{
-                          color: '#005f73',
-                          fillColor: '#005f73',
-                          fillOpacity: 0.1,
-                          weight: 2
-                        }}
-                      >
-                        <LeafletTooltip sticky direction="top">
-                          <div className="p-2 font-sans">
-                            <div className="font-black text-primary uppercase text-xs">Postal Code: {area.postalCode}</div>
-                            <div className="text-[10px] text-stone-500 font-bold">{area.count} Active Customers</div>
-                          </div>
-                        </LeafletTooltip>
-                        <Popup>
-                          <div className="p-2 font-sans text-center">
-                            <div className="text-[8px] font-bold text-stone-400 uppercase tracking-widest mb-0.5">Area Identifier</div>
-                            <div className="text-sm font-black text-primary leading-tight">PC: {area.postalCode}</div>
-                            <div className="text-[10px] text-stone-600 mt-0.5 font-medium">{area.count} customers</div>
-                          </div>
-                        </Popup>
-                      </Circle>
-                    ))}
-                  </MapContainer>
-                )}
-                
-                <div className="absolute top-2 right-2 z-[1000] bg-white/90 backdrop-blur-sm px-2 py-1 rounded-md border border-border-custom shadow-sm pointer-events-none">
-                  <span className="text-[9px] font-bold text-primary uppercase tracking-wider">Perimeter View</span>
+              <div className="flex items-center justify-between mb-4">
+                <div>
+                  <h2 className="text-lg font-bold text-text-main">Delivery Postal Codes</h2>
+                  <p className="text-xs text-text-dim font-medium">Coverage areas and customer distribution</p>
                 </div>
-
-                <div className="absolute inset-0 flex items-center justify-center bg-primary/20 opacity-0 group-hover:opacity-100 transition-all backdrop-blur-[2px] z-[1001]">
-                  <div className="bg-white px-4 py-2 rounded-2xl shadow-2xl flex items-center gap-2 font-bold text-primary text-sm translate-y-4 group-hover:translate-y-0 transition-transform">
-                    <Maximize2 size={18} />
-                    View Fullscreen Map
-                  </div>
-                </div>
+                <span className="text-[10px] font-extrabold bg-primary/10 text-primary px-2.5 py-1 rounded-full border border-primary/20">
+                  {postalCodes.filter(pc => pc !== 'All').length} Zones
+                </span>
               </div>
 
-              <div className="space-y-1">
+              {/* Map Action Triggers (Loads Map Tiler ONLY on user interaction) */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4">
+                <button
+                  onClick={() => setFullscreenMap('postal')}
+                  className="flex items-center justify-between p-3.5 bg-bg-light hover:bg-primary/5 border border-border-custom hover:border-primary/30 rounded-2xl transition-all text-left group cursor-pointer shadow-sm"
+                >
+                  <div className="flex items-center gap-3">
+                    <div className="w-9 h-9 bg-primary/10 text-primary rounded-xl flex items-center justify-center font-black group-hover:bg-primary group-hover:text-white transition-all">
+                      <MapPin size={18} />
+                    </div>
+                    <div>
+                      <div className="text-xs font-bold text-text-main group-hover:text-primary transition-colors">
+                        Perimeter Map
+                      </div>
+                      <div className="text-[10px] text-text-dim font-medium">
+                        {deliveryPerimeters.length} mapped radii
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 text-[10px] font-extrabold text-primary bg-white px-2.5 py-1.5 rounded-xl border border-border-custom group-hover:bg-primary group-hover:text-white transition-all">
+                    <span>Open Map</span>
+                    <Maximize2 size={12} />
+                  </div>
+                </button>
+
+                <button
+                  onClick={() => setFullscreenMap('tracking')}
+                  className="flex items-center justify-between p-3.5 bg-bg-light hover:bg-amber-500/5 border border-border-custom hover:border-amber-500/30 rounded-2xl transition-all text-left group cursor-pointer shadow-sm"
+                >
+                  <div className="flex items-center gap-3">
+                    <div className="w-9 h-9 bg-amber-500/10 text-amber-600 rounded-xl flex items-center justify-center font-black group-hover:bg-amber-500 group-hover:text-white transition-all">
+                      <Navigation size={18} />
+                    </div>
+                    <div>
+                      <div className="text-xs font-bold text-text-main group-hover:text-amber-600 transition-colors flex items-center gap-1.5">
+                        <span>Precision Tracking</span>
+                        <span className="w-1.5 h-1.5 bg-red-500 rounded-full animate-pulse" />
+                      </div>
+                      <div className="text-[10px] text-text-dim font-medium">
+                        {trackedPoints.length} active points
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 text-[10px] font-extrabold text-amber-700 bg-white px-2.5 py-1.5 rounded-xl border border-border-custom group-hover:bg-amber-500 group-hover:text-white transition-all">
+                    <span>Open Map</span>
+                    <Maximize2 size={12} />
+                  </div>
+                </button>
+              </div>
+
+              {/* Compressed Postal Code List */}
+              <div className="space-y-1.5 max-h-[300px] overflow-y-auto pr-1 border-t border-border-custom pt-3">
                 {postalCodes.filter(pc => pc !== 'All').map(pc => {
                   const count = customers.filter(c => c.location?.postalCode === pc).length;
+                  const totalCustomers = customers.length || 1;
+                  const pct = Math.round((count / totalCustomers) * 100);
+
                   return (
-                    <div key={pc} className="flex justify-between items-center py-3 border-b border-bg-light last:border-0">
-                      <span className="text-sm font-medium">{pc}</span>
-                      <span className="bg-bg-light px-3 py-1 rounded-full text-[11px] font-bold text-text-main">
-                        {count} Customers
-                      </span>
+                    <div key={pc} className="flex items-center justify-between p-2.5 bg-bg-light rounded-xl border border-border-custom/60 hover:border-border-custom transition-all">
+                      <div className="flex items-center gap-2.5">
+                        <div className="w-7 h-7 rounded-lg bg-stone-200/60 dark:bg-stone-800 text-stone-700 dark:text-stone-300 flex items-center justify-center text-[10px] font-mono font-black">
+                          {String(pc).slice(0, 4)}
+                        </div>
+                        <div>
+                          <div className="text-xs font-bold text-text-main">Postal Code: {pc}</div>
+                          <div className="text-[10px] text-text-dim font-medium">{pct}% of total customer base</div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <span className="bg-primary/10 text-primary px-3 py-1 rounded-full text-[11px] font-black border border-primary/20">
+                          {count} {count === 1 ? 'Customer' : 'Customers'}
+                        </span>
+                      </div>
                     </div>
                   );
                 })}
-              </div>
-              <div 
-                className="mt-6 h-64 bg-bg-light rounded-2xl border border-border-custom relative overflow-hidden z-0 cursor-zoom-in group"
-                onClick={() => setFullscreenMap('tracking')}
-              >
-                {isMounted ? (
-                  <MapContainer 
-                    center={trackedPoints[0] ? [trackedPoints[0].lat, trackedPoints[0].lng] : [-26.2041, 28.0473]} 
-                    zoom={12} 
-                    style={{ height: '100%', width: '100%' }}
-                    zoomControl={false}
-                  >
-                    <TileLayer 
-                      url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" 
-                      attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-                    />
-                    {trackedPoints.map((point, idx) => (
-                      <Marker key={idx} position={[point.lat, point.lng]}>
-                        <Popup>
-                          <div className="p-2 font-sans text-center">
-                            <div className={`text-[8px] font-bold uppercase tracking-widest mb-0.5 ${point.type === 'unpaid' ? 'text-red-500' : 'text-primary'}`}>
-                              {point.type === 'unpaid' ? 'Precision Tracking: Flagged' : 'Precision Tracking: Active'}
-                            </div>
-                            <div className="text-sm font-black text-primary leading-tight">{point.name}</div>
-                            <div className="text-[10px] text-stone-600 mt-0.5 font-medium">{point.details}</div>
-                          </div>
-                        </Popup>
-                      </Marker>
-                    ))}
-                  </MapContainer>
-                ) : (
-                  <div className="flex flex-col items-center justify-center h-full gap-2 text-text-dim">
-                    <Loader2 className="animate-spin text-primary" size={24} />
-                    <span className="text-[10px] font-bold uppercase tracking-tighter">Loading Map...</span>
-                  </div>
-                )}
-                
-                <div className="absolute top-2 left-2 z-[1000] bg-white/90 backdrop-blur-sm px-2 py-1 rounded-md border border-border-custom shadow-sm pointer-events-none">
-                  <span className="text-[9px] font-bold text-primary uppercase tracking-wider flex items-center gap-1.5">
-                    <div className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
-                    Live Precision Monitoring
-                  </span>
-                </div>
-
-                <div className="absolute inset-0 flex items-center justify-center bg-primary/20 opacity-0 group-hover:opacity-100 transition-all backdrop-blur-[2px] z-[1001]">
-                   <div className="bg-white px-4 py-2 rounded-2xl shadow-2xl flex items-center gap-2 font-bold text-primary text-sm translate-y-4 group-hover:translate-y-0 transition-transform">
-                     <Maximize2 size={18} />
-                     View Global Tracking
-                   </div>
-                 </div>
               </div>
             </section>
 
@@ -1877,8 +4061,8 @@ export default function AdminDashboard() {
               <h2 className="text-lg font-bold text-text-main mb-4">Current Pricing (ZAR)</h2>
               <div className="bg-primary text-white p-5 rounded-xl space-y-3">
                 {products.length > 0 ? (
-                  products.slice(0, 5).map(product => (
-                    <div key={product.id} className="flex justify-between text-sm">
+                  products.slice(0, 5).map((product, pIdx) => (
+                    <div key={product.id || `pricing-${pIdx}`} className="flex justify-between text-sm">
                       <span>{product.name}</span>
                       <span className="font-bold">{formatCurrency(product.price)}</span>
                     </div>
@@ -1902,11 +4086,16 @@ export default function AdminDashboard() {
       {activeTab === 'customers' && (
         <div className="space-y-4">
           <div className="flex flex-col sm:flex-row justify-between items-center gap-4 bg-white p-4 rounded-3xl border border-stone-200 shadow-sm">
-            <h2 className="text-xl font-extrabold text-text-main flex items-center gap-2">
-              <Users size={20} className="text-primary" />
-              Customer Management
-              <span className="text-xs font-bold bg-bg-light px-2 py-0.5 rounded-full text-text-dim ml-2">{customers.length} Total</span>
-            </h2>
+            <div>
+              <h2 className="text-xl font-extrabold text-text-main flex items-center gap-2">
+                <Users size={20} className="text-primary" />
+                Customer Management & Leaderboard
+                <span className="text-xs font-bold bg-bg-light px-2.5 py-0.5 rounded-full text-text-dim ml-2">{customers.length} Total</span>
+              </h2>
+              <p className="text-xs text-stone-400 mt-0.5">
+                Sorted by <strong>highest spending to lowest spending customer</strong>. Click on any customer to view current & historical orders.
+              </p>
+            </div>
             <div className="relative w-full sm:w-80">
               <input 
                 type="text"
@@ -1930,95 +4119,324 @@ export default function AdminDashboard() {
           </div>
 
           <div className="bg-white rounded-3xl border border-stone-200 overflow-hidden shadow-sm">
-            <table className="w-full text-left">
-              <thead className="bg-stone-50 border-b border-stone-200">
-                <tr>
-                  <th className="px-6 py-4 text-sm font-bold text-stone-500 uppercase">Customer</th>
-                  <th className="px-6 py-4 text-sm font-bold text-stone-500 uppercase">Contact</th>
-                  <th className="px-6 py-4 text-sm font-bold text-stone-500 uppercase">Status</th>
-                  <th className="px-6 py-4 text-sm font-bold text-stone-500 uppercase">Postal Code</th>
-                  <th className="px-6 py-4 text-sm font-bold text-stone-500 uppercase">Role</th>
-                  <th className="px-6 py-4 text-sm font-bold text-stone-500 uppercase">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-stone-100">
-                {customers
-                  .filter(c => {
-                    const search = customerSearch.toLowerCase();
-                    return (
-                      c.firstName.toLowerCase().includes(search) ||
-                      c.lastName.toLowerCase().includes(search) ||
-                      c.email.toLowerCase().includes(search) ||
-                      c.phone.toLowerCase().includes(search)
-                    );
-                  })
-                  .map((customer) => (
-                    <tr key={customer.uid} className="hover:bg-stone-50 transition-colors">
-                      <td className="px-6 py-4">
-                        <div className="font-bold">{customer.firstName} {customer.lastName}</div>
-                        <div className="text-xs text-stone-400">{customer.email}</div>
-                      </td>
-                  <td className="px-6 py-4 text-stone-600 font-mono text-xs">{customer.phone}</td>
-                  <td className="px-6 py-4">
-                    <div className="flex flex-wrap gap-2">
-                      {customer.isUnpaid && (
-                        <span className="px-2 py-0.5 bg-red-100 text-red-600 rounded text-[9px] font-black uppercase tracking-tighter animate-pulse">
-                          Unpaid
-                        </span>
-                      )}
-                      {!customer.isUnpaid && (
-                        <span className="px-2 py-0.5 bg-stone-100 text-stone-400 rounded text-[9px] font-black uppercase tracking-tighter">
-                          Standard
-                        </span>
-                      )}
-                    </div>
-                  </td>
-                  <td className="px-6 py-4">
-                    <span className="px-3 py-1 bg-stone-100 rounded-full text-xs font-medium text-stone-600">
-                      {customer.location?.postalCode || 'N/A'}
-                    </span>
-                  </td>
-                  <td className="px-6 py-4">
-                    <div className="flex items-center gap-4">
-                      <select
-                        value={customer.role}
-                        onChange={(e) => handleRoleChange(customer.uid, e.target.value)}
-                        disabled={customer.email === '236lack@gmail.com' && !isOwner}
-                        className={`px-3 py-1 rounded-full text-xs font-bold uppercase cursor-pointer outline-none disabled:opacity-50 ${
-                          customer.role.startsWith('admin') ? 'bg-purple-100 text-purple-700' : 
-                          customer.role === 'driver' ? 'bg-blue-100 text-blue-700' : 'bg-stone-100 text-stone-600'
-                        }`}
-                      >
-                        <option value="customer">Customer</option>
-                        <option value="driver">Driver</option>
-                        <option value="admin_junior">Admin Junior</option>
-                        <option value="admin_senior">Admin Senior</option>
-                      </select>
-                      <button 
-                        onClick={() => handleToggleUnpaid(customer.uid, !!customer.isUnpaid)}
-                        className={`p-2 rounded-lg transition-all ${customer.isUnpaid ? 'bg-red-50 text-red-600 border border-red-100' : 'text-stone-400 hover:text-red-600'}`}
-                        title={customer.isUnpaid ? 'Unflag Unpaid' : 'Flag as Unpaid'}
-                      >
-                        <ShieldCheck size={16} />
-                      </button>
-                      <button 
-                        onClick={() => setDeleteProfileId(customer.uid)}
-                        className="p-2 text-stone-400 hover:text-red-500 transition-colors"
-                        title="Delete Profile"
-                      >
-                        <Trash2 size={16} />
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
-    )}
+            <div className="overflow-x-auto">
+              <table className="w-full text-left">
+                <thead className="bg-stone-50 border-b border-stone-200">
+                  <tr>
+                    <th className="px-6 py-4 text-xs font-black text-stone-500 uppercase tracking-wider">Rank & Customer</th>
+                    <th className="px-6 py-4 text-xs font-black text-stone-500 uppercase tracking-wider">Total Spend & Orders</th>
+                    <th className="px-6 py-4 text-xs font-black text-stone-500 uppercase tracking-wider">Contact</th>
+                    <th className="px-6 py-4 text-xs font-black text-stone-500 uppercase tracking-wider">Status</th>
+                    <th className="px-6 py-4 text-xs font-black text-stone-500 uppercase tracking-wider">Postal Code</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-stone-100">
+                  {(() => {
+                    // Compute spend stats per customer
+                    const sortedCustomerList = [...customers]
+                      .filter(c => {
+                        const search = customerSearch.toLowerCase();
+                        return (
+                          (c.firstName || '').toLowerCase().includes(search) ||
+                          (c.lastName || '').toLowerCase().includes(search) ||
+                          (c.email || '').toLowerCase().includes(search) ||
+                          (c.phone || '').toLowerCase().includes(search)
+                        );
+                      })
+                      .map(c => {
+                        const custOrders = orders.filter(o => 
+                          (o.customerId && o.customerId === c.uid) ||
+                          (c.email && o.customerEmail && o.customerEmail.toLowerCase() === c.email.toLowerCase())
+                        );
+                        const validOrders = custOrders.filter(o => o.status !== 'cancelled');
+                        const totalSpent = validOrders.reduce((sum, o) => sum + (o.totalAmount || 0), 0);
+                        return {
+                          customer: c,
+                          orders: custOrders,
+                          validOrders,
+                          totalSpent,
+                          orderCount: custOrders.length
+                        };
+                      })
+                      .sort((a, b) => b.totalSpent - a.totalSpent);
 
-      {activeTab === 'settings' && (
+                    if (sortedCustomerList.length === 0) {
+                      return (
+                        <tr>
+                          <td colSpan={5} className="px-6 py-12 text-center text-stone-400 font-medium">
+                            No matching customers found.
+                          </td>
+                        </tr>
+                      );
+                    }
+
+                    return sortedCustomerList.map(({ customer, orders: custOrders, totalSpent, orderCount }, index) => {
+                      const isTop3 = index < 3 && totalSpent > 0;
+                      return (
+                        <tr 
+                          key={customer.uid || customer.id || customer.email || `customer-row-${index}`} 
+                          onClick={() => setSelectedCustomerForOrders(customer)}
+                          className="hover:bg-amber-500/5 transition-colors cursor-pointer group"
+                        >
+                          <td className="px-6 py-4">
+                            <div className="flex items-center gap-3">
+                              <span className={cn(
+                                "w-7 h-7 rounded-full flex items-center justify-center font-mono text-xs font-extrabold shrink-0 border",
+                                index === 0 && totalSpent > 0 ? "bg-amber-500 text-stone-950 border-amber-400 shadow-sm" :
+                                index === 1 && totalSpent > 0 ? "bg-stone-300 text-stone-900 border-stone-400" :
+                                index === 2 && totalSpent > 0 ? "bg-amber-700 text-white border-amber-600" :
+                                "bg-stone-100 text-stone-500 border-stone-200"
+                              )}>
+                                #{index + 1}
+                              </span>
+                              <div>
+                                <div className="font-extrabold text-stone-900 group-hover:text-primary transition-colors flex items-center gap-2">
+                                  <span>{customer.firstName} {customer.lastName}</span>
+                                  {isTop3 && (
+                                    <span className="px-2 py-0.5 bg-amber-100 text-amber-800 text-[9px] font-black uppercase rounded-full border border-amber-200">
+                                      VIP Top Spender
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-xs text-stone-400">{customer.email}</div>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="px-6 py-4 font-mono">
+                            <div className="font-black text-emerald-600 text-sm">
+                              {formatCurrency(totalSpent)}
+                            </div>
+                            <div className="text-[11px] text-stone-500 font-sans">
+                              {orderCount} {orderCount === 1 ? 'order' : 'orders'} placed
+                            </div>
+                          </td>
+                          <td className="px-6 py-4 text-stone-600 font-mono text-xs">{customer.phone || 'N/A'}</td>
+                          <td className="px-6 py-4">
+                            <div className="flex flex-wrap gap-1.5">
+                              {customer.isUnpaid ? (
+                                <span className="px-2.5 py-0.5 bg-red-100 text-red-600 border border-red-200 rounded text-[9px] font-black uppercase tracking-tighter animate-pulse">
+                                  Unpaid
+                                </span>
+                              ) : (
+                                <span className="px-2.5 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded text-[9px] font-black uppercase tracking-tighter">
+                                  Active
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="px-6 py-4">
+                            <span className="px-3 py-1 bg-stone-100 rounded-full text-xs font-medium text-stone-600 font-mono">
+                              {customer.location?.postalCode || 'N/A'}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    });
+                  })()}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Customer Orders History Modal */}
+          {selectedCustomerForOrders && (
+            <div className="fixed inset-0 bg-stone-950/80 backdrop-blur-md z-50 flex items-center justify-center p-4 overflow-y-auto animate-in fade-in">
+              <div className="bg-white rounded-3xl max-w-3xl w-full border border-stone-200 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+                {/* Modal Header */}
+                <div className="bg-stone-900 text-white p-6 flex items-start justify-between border-b border-stone-800">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <span className="px-3 py-1 bg-amber-500 text-stone-950 font-black text-xs uppercase rounded-lg">
+                        Customer Order History
+                      </span>
+                      <span className="text-xs text-stone-400 font-mono">UID: {selectedCustomerForOrders.uid.slice(0, 8)}</span>
+                    </div>
+                    <h3 className="text-2xl font-black text-white">
+                      {selectedCustomerForOrders.firstName} {selectedCustomerForOrders.lastName}
+                    </h3>
+                    <div className="flex flex-wrap gap-4 text-xs text-stone-300 pt-1 font-medium">
+                      <span>✉️ {selectedCustomerForOrders.email}</span>
+                      <span>📞 {selectedCustomerForOrders.phone || 'N/A'}</span>
+                      <span>📍 {selectedCustomerForOrders.location?.address || 'No address saved'}</span>
+                    </div>
+                  </div>
+                  <button 
+                    onClick={() => setSelectedCustomerForOrders(null)}
+                    className="p-2 bg-stone-800 hover:bg-stone-700 text-stone-400 hover:text-white rounded-xl transition-all cursor-pointer"
+                  >
+                    <X size={20} />
+                  </button>
+                </div>
+
+                {/* Lifetime Spending Summary Card */}
+                {(() => {
+                  const custOrders = orders.filter(o => 
+                    (o.customerId && o.customerId === selectedCustomerForOrders.uid) ||
+                    (selectedCustomerForOrders.email && o.customerEmail && o.customerEmail.toLowerCase() === selectedCustomerForOrders.email.toLowerCase())
+                  );
+                  const validOrders = custOrders.filter(o => o.status !== 'cancelled');
+                  const totalSpent = validOrders.reduce((sum, o) => sum + (o.totalAmount || 0), 0);
+                  const activeOrders = custOrders.filter(o => ['pending', 'preparing', 'ready_for_collection', 'ready_for_pickup', 'out_for_delivery', 'pending_cash_collection'].includes(o.status));
+                  const historyOrders = custOrders.filter(o => ['delivered', 'paid', 'cancelled'].includes(o.status));
+
+                  return (
+                    <div className="p-6 space-y-6 overflow-y-auto flex-1">
+                      <div className="grid grid-cols-3 gap-3 bg-stone-50 p-4 rounded-2xl border border-stone-200 text-center">
+                        <div>
+                          <span className="text-[10px] font-black uppercase text-stone-400 tracking-wider block">Total Lifetime Spend</span>
+                          <span className="text-lg font-black text-emerald-600 font-mono">{formatCurrency(totalSpent)}</span>
+                        </div>
+                        <div>
+                          <span className="text-[10px] font-black uppercase text-stone-400 tracking-wider block">Total Orders</span>
+                          <span className="text-lg font-black text-stone-900 font-mono">{custOrders.length}</span>
+                        </div>
+                        <div>
+                          <span className="text-[10px] font-black uppercase text-stone-400 tracking-wider block">Active Orders</span>
+                          <span className="text-lg font-black text-amber-600 font-mono">{activeOrders.length}</span>
+                        </div>
+                      </div>
+
+                      {/* Current / Active Orders Section */}
+                      <div className="space-y-3">
+                        <h4 className="text-sm font-black text-stone-900 uppercase tracking-wider flex items-center gap-2 border-b border-stone-200 pb-2">
+                          <Clock size={16} className="text-amber-500" />
+                          Current Active Orders ({activeOrders.length})
+                        </h4>
+
+                        {activeOrders.length === 0 ? (
+                          <div className="p-6 bg-stone-50 border border-dashed border-stone-200 rounded-2xl text-center text-xs text-stone-400 font-medium">
+                            No active orders currently in progress for this customer.
+                          </div>
+                        ) : (
+                          <div className="space-y-3">
+                            {activeOrders.map((ord, ordIdx) => (
+                              <div key={ord.id ? `active-ord-${ord.id}` : `active-ord-${ordIdx}`} className="bg-stone-50 border border-stone-200 p-4 rounded-2xl space-y-3">
+                                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-200 pb-2">
+                                  <div>
+                                    <span className="text-xs font-mono font-black text-primary">#{ord.id.slice(-6).toUpperCase()}</span>
+                                    <span className="text-xs font-black text-stone-900 ml-2">{ord.restaurantName}</span>
+                                  </div>
+                                  <span className="px-3 py-1 bg-amber-100 text-amber-800 border border-amber-200 text-[10px] font-black uppercase rounded-full animate-pulse">
+                                    {ord.status.replace(/_/g, ' ')}
+                                  </span>
+                                </div>
+
+                                <div className="space-y-1">
+                                  <span className="text-[10px] font-black uppercase text-stone-400 tracking-wider block">Items Ordered</span>
+                                  <div className="text-xs text-stone-800 font-medium bg-white p-2.5 rounded-xl border border-stone-100">
+                                    {ord.items.map((item, i) => (
+                                      <div key={`${ord.id || 'active'}-item-${item.id || item.name || i}`} className="flex justify-between py-0.5">
+                                        <span>{item.name} (x{item.quantity})</span>
+                                        <span className="font-mono text-stone-600">{formatCurrency(item.price * item.quantity)}</span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </div>
+
+                                <div className="flex justify-between items-center text-xs pt-1">
+                                  <span className="text-stone-500">Payment: <strong className="text-stone-900 uppercase font-mono">{ord.paymentMethod}</strong></span>
+                                  <span className="font-black text-stone-900 text-sm font-mono">Total: {formatCurrency(ord.totalAmount)}</span>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Order History Section */}
+                      <div className="space-y-3 pt-2">
+                        <h4 className="text-sm font-black text-stone-900 uppercase tracking-wider flex items-center gap-2 border-b border-stone-200 pb-2">
+                          <CheckCircle size={16} className="text-emerald-500" />
+                          Order History ({historyOrders.length})
+                        </h4>
+
+                        {historyOrders.length === 0 ? (
+                          <div className="p-6 bg-stone-50 border border-dashed border-stone-200 rounded-2xl text-center text-xs text-stone-400 font-medium">
+                            No past order history records found for this customer.
+                          </div>
+                        ) : (
+                          <div className="space-y-3">
+                            {historyOrders.map((ord, ordIdx) => (
+                              <div key={ord.id ? `hist-ord-${ord.id}` : `hist-ord-${ordIdx}`} className="bg-stone-50 border border-stone-200 p-4 rounded-2xl space-y-3">
+                                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-200 pb-2">
+                                  <div>
+                                    <span className="text-xs font-mono font-black text-stone-600">#{ord.id.slice(-6).toUpperCase()}</span>
+                                    <span className="text-xs font-black text-stone-900 ml-2">{ord.restaurantName}</span>
+                                  </div>
+                                  <span className={cn(
+                                    "px-2.5 py-0.5 text-[10px] font-black uppercase rounded-full border",
+                                    ord.status === 'delivered' || ord.status === 'paid' 
+                                      ? "bg-emerald-100 text-emerald-800 border-emerald-200" 
+                                      : "bg-red-100 text-red-700 border-red-200"
+                                  )}>
+                                    {ord.status}
+                                  </span>
+                                </div>
+
+                                <div className="space-y-1">
+                                  <div className="text-xs text-stone-800 font-medium bg-white p-2.5 rounded-xl border border-stone-100">
+                                    {ord.items.map((item, i) => (
+                                      <div key={`${ord.id || 'hist'}-item-${item.id || item.name || i}`} className="flex justify-between py-0.5">
+                                        <span>{item.name} (x{item.quantity})</span>
+                                        <span className="font-mono text-stone-600">{formatCurrency(item.price * item.quantity)}</span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </div>
+
+                                <div className="flex justify-between items-center text-xs pt-1">
+                                  <span className="text-stone-500 text-[11px]">
+                                    Ordered: {new Date(ord.createdAt).toLocaleDateString()} {new Date(ord.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                                  </span>
+                                  <span className="font-black text-stone-900 text-sm font-mono">Total: {formatCurrency(ord.totalAmount)}</span>
+                                </div>
+
+                                {ord.ratingComment && (
+                                  <div className="bg-amber-50 border border-amber-200 p-2.5 rounded-xl text-xs text-amber-900 font-medium">
+                                    ⭐ Customer Rating ({ord.rating}/5): "{ord.ratingComment}"
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* Modal Footer */}
+                <div className="bg-stone-100 p-4 border-t border-stone-200 flex justify-end">
+                  <button
+                    onClick={() => setSelectedCustomerForOrders(null)}
+                    className="px-6 py-2.5 bg-stone-900 hover:bg-stone-800 text-white font-bold text-xs uppercase rounded-xl transition-all cursor-pointer"
+                  >
+                    Close Order History
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {['settings', 'menu', 'team', 'cuisines', 'restaurants', 'bank', 'pabbly', 'drive_backup', 'transport_rentals'].includes(activeTab) && !isAdminSenior && (
+        <div className="p-12 text-center bg-stone-900 rounded-3xl border border-stone-800 text-white space-y-4 my-6 shadow-2xl">
+          <ShieldCheck size={48} className="mx-auto text-amber-500 animate-bounce" />
+          <h2 className="text-2xl font-black italic uppercase tracking-wider">Access Restricted</h2>
+          <p className="text-stone-400 text-sm max-w-md mx-auto">
+            Only accounts with the <strong className="text-amber-400">Admin Senior</strong> role have permission to open and manage Owner Portal Settings.
+          </p>
+          <button
+            onClick={() => setActiveTab('orders')}
+            className="px-6 py-2.5 bg-primary hover:bg-primary-dark text-white font-black rounded-xl text-xs uppercase tracking-wider transition-all cursor-pointer shadow-md"
+          >
+            Return to Dashboard
+          </button>
+        </div>
+      )}
+
+      {activeTab === 'settings' && isAdminSenior && (
         <div className="max-w-2xl bg-white rounded-3xl p-8 border border-stone-200 shadow-sm">
           <h2 className="text-2xl font-bold mb-6">Business Settings</h2>
           <div className="space-y-6">
@@ -2131,6 +4549,77 @@ export default function AdminDashboard() {
                 Configure Backup
               </button>
             </div>
+            <div className="p-6 bg-amber-50 rounded-2xl border border-amber-200/80">
+              <h3 className="font-bold mb-4 flex items-center gap-2 text-amber-700">
+                <Server size={18} />
+                The Crave ERP Integration Bridge
+              </h3>
+              <p className="text-sm text-amber-800/80 mb-4">Copy API Key & Secret to connect The Crave ERP and dispatch driver payout invoices for bulk settlement.</p>
+              <button 
+                onClick={() => setActiveTab('erp_bridge')}
+                className="px-4 py-2 bg-amber-500 text-stone-950 font-bold rounded-xl text-sm hover:bg-amber-600 transition-colors shadow-sm"
+              >
+                Open ERP API Bridge
+              </button>
+            </div>
+            <div className="p-6 bg-cyan-50 rounded-2xl border border-cyan-200/80">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h3 className="font-bold mb-2 flex items-center gap-2 text-cyan-900">
+                    <Bike size={18} className="text-cyan-700" />
+                    Transport Rental Service
+                  </h3>
+                  <p className="text-sm text-cyan-900/75 mb-4">
+                    Add bicycle or scooter rental contractors with Paystack subaccounts, link payment gateways to restaurants, and monitor monthly payments (default R200/mo).
+                  </p>
+                </div>
+                <span className="px-2.5 py-1 rounded-full bg-cyan-600 text-white text-[10px] font-black uppercase shrink-0">
+                  {transportContractors.length} Contractor{transportContractors.length === 1 ? '' : 's'}
+                </span>
+              </div>
+              <button 
+                onClick={() => setActiveTab('transport_rentals')}
+                className="px-4 py-2 bg-cyan-700 hover:bg-cyan-800 text-white font-bold rounded-xl text-sm transition-colors shadow-sm cursor-pointer"
+              >
+                Manage Transport Rentals
+              </button>
+            </div>
+            {isOwner && (
+              <div className="p-6 bg-amber-50 rounded-2xl border border-amber-200">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div>
+                    <h3 className="font-bold flex items-center gap-2 text-amber-900">
+                      <Gift size={18} className="text-amber-600" />
+                      Customer Benefits &amp; Delivery Discounts
+                    </h3>
+                    <p className="text-sm text-amber-900/75 mt-1">
+                      Toggle ON to hide “Benefits!” badges, Customer Perks guides, and all delivery fee / batch discounts across customer ordering.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleToggleHideCustomerBenefits}
+                    disabled={isTogglingBenefits}
+                    aria-pressed={Boolean(businessSettings?.hideCustomerBenefits)}
+                    className={cn(
+                      "px-4 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider border transition-all flex items-center gap-2 shrink-0 cursor-pointer disabled:opacity-60",
+                      businessSettings?.hideCustomerBenefits
+                        ? "bg-amber-500 text-stone-950 border-amber-600 shadow-sm hover:bg-amber-400"
+                        : "bg-white text-stone-700 border-stone-300 hover:bg-stone-100"
+                    )}
+                  >
+                    {isTogglingBenefits ? (
+                      <Loader2 size={14} className="animate-spin" />
+                    ) : businessSettings?.hideCustomerBenefits ? (
+                      <EyeOff size={14} />
+                    ) : (
+                      <Eye size={14} />
+                    )}
+                    <span>{businessSettings?.hideCustomerBenefits ? 'Hidden (ON)' : 'Visible (OFF)'}</span>
+                  </button>
+                </div>
+              </div>
+            )}
             {isOwner && (
               <div className="p-6 bg-red-50 rounded-2xl border border-red-100">
                 <h3 className="font-bold mb-4 flex items-center gap-2 text-red-700">
@@ -2139,6 +4628,40 @@ export default function AdminDashboard() {
                 </h3>
                 <p className="text-sm text-red-600/80 mb-4 font-medium italic">Warning: This section contains destructive actions. Use with extreme caution.</p>
                 <div className="space-y-4">
+                  <div className="flex items-center justify-between gap-4 p-4 bg-white rounded-xl border border-amber-200 shadow-sm">
+                    <div>
+                      <div className="font-bold text-sm text-stone-900 flex items-center gap-1.5">
+                        <Sparkles size={16} className="text-amber-500" />
+                        Database Image Optimizer
+                      </div>
+                      <div className="text-[11px] text-stone-600 font-medium mt-0.5">
+                        Compress all existing food photos, logos, banners, and documents in Firestore into lightweight WebP format (~50KB) for lightning fast page loads.
+                      </div>
+                      {compressionStatusMsg && (
+                        <div className="mt-2 text-xs font-semibold text-amber-800 bg-amber-50 p-2 rounded-lg border border-amber-200">
+                          {compressionStatusMsg}
+                        </div>
+                      )}
+                    </div>
+                    <button 
+                      onClick={handleCompressAllDbImages}
+                      disabled={isCompressingDbImages}
+                      className="px-4 py-2.5 bg-amber-500 text-stone-950 rounded-lg text-xs font-bold hover:bg-amber-400 disabled:opacity-50 transition-colors shadow-sm flex items-center gap-2 whitespace-nowrap"
+                    >
+                      {isCompressingDbImages ? (
+                        <>
+                          <Loader2 size={14} className="animate-spin" />
+                          Compressing...
+                        </>
+                      ) : (
+                        <>
+                          <Sparkles size={14} />
+                          Compress All Images
+                        </>
+                      )}
+                    </button>
+                  </div>
+
                   <div className="flex items-center justify-between gap-4 p-4 bg-white rounded-xl border border-red-100">
                     <div>
                       <div className="font-bold text-sm text-red-700">Master Data Purge</div>
@@ -2300,8 +4823,8 @@ export default function AdminDashboard() {
 
           {/* List current cuisines */}
           <div className="grid grid-cols-1 gap-3">
-            {(businessSettings?.cuisines || DEFAULT_CUISINES).map((cuisine) => (
-              <div key={cuisine.id} className="bg-white text-stone-900 px-6 py-4 rounded-3xl border border-stone-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm text-left">
+            {(businessSettings?.cuisines || DEFAULT_CUISINES).map((cuisine, cIdx) => (
+              <div key={cuisine.id || `cuisine-${cIdx}`} className="bg-white text-stone-900 px-6 py-4 rounded-3xl border border-stone-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm text-left">
                 <div className="flex items-center gap-4">
                   <div className="w-12 h-12 bg-primary/10 rounded-2xl flex items-center justify-center text-primary font-bold text-2xl shrink-0">
                     {cuisine.emoji}
@@ -2311,7 +4834,7 @@ export default function AdminDashboard() {
                     <div className="flex flex-wrap gap-1 mt-1">
                       {cuisine.keywords && cuisine.keywords.length > 0 ? (
                         cuisine.keywords.map((keyword, i) => (
-                          <span key={i} className="bg-stone-100 text-stone-600 text-[10px] font-bold px-2.5 py-0.5 rounded-full">
+                          <span key={`${cuisine.id || cIdx}-kw-${i}-${keyword}`} className="bg-stone-100 text-stone-600 text-[10px] font-bold px-2.5 py-0.5 rounded-full">
                             {keyword}
                           </span>
                         ))
@@ -2448,6 +4971,375 @@ export default function AdminDashboard() {
         </div>
       )}
 
+      {activeTab === 'transport_rentals' && isAdminSenior && (() => {
+        const currentMonthKey = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`;
+        const currentMonthLabel = new Date().toLocaleDateString('en-ZA', { month: 'long', year: 'numeric' });
+        return (
+          <div className="space-y-6">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <button
+                  onClick={() => setActiveTab('settings')}
+                  className="text-sm text-primary font-bold hover:underline mb-2 block cursor-pointer"
+                >
+                  ← Back to Settings
+                </button>
+                <h2 className="text-2xl font-bold flex items-center gap-2">
+                  <Bike size={24} className="text-cyan-700" />
+                  Transport Rental Service
+                </h2>
+                <p className="text-xs text-stone-500 mt-1">
+                  Register bicycle or scooter rental contractors, configure their Paystack Subaccount numbers, assign them to restaurants in Restaurants Management, and grant contractor portal access via Team Management.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingContractor(null);
+                  setContractorForm({
+                    name: '',
+                    contactName: '',
+                    email: '',
+                    phone: '',
+                    transportType: 'bicycle',
+                    paystackSubaccountCode: '',
+                    monthlyRateBicycle: '200',
+                    monthlyRateScooter: '200',
+                    isActive: true
+                  });
+                  setIsAddingContractor(true);
+                  setContractorFeedback(null);
+                }}
+                className="btn-primary flex items-center gap-2 shrink-0 cursor-pointer"
+              >
+                <Plus size={18} />
+                Add Rental Contractor
+              </button>
+            </div>
+
+            {contractorFeedback && (
+              <div className={cn(
+                "p-4 rounded-2xl border text-xs font-bold flex items-center justify-between",
+                contractorFeedback.type === 'success'
+                  ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                  : "bg-red-50 border-red-200 text-red-700"
+              )}>
+                <span>{contractorFeedback.text}</span>
+                <button type="button" onClick={() => setContractorFeedback(null)} className="text-stone-400 hover:text-stone-700 cursor-pointer">✕</button>
+              </div>
+            )}
+
+            {(isAddingContractor || editingContractor) && (
+              <form onSubmit={handleSaveContractor} className="card border-2 border-cyan-500/30 bg-cyan-50/40 p-6 rounded-3xl space-y-5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-lg font-black text-stone-900 flex items-center gap-2">
+                    <Bike size={18} className="text-cyan-700" />
+                    {editingContractor ? `Edit Contractor: ${editingContractor.name}` : 'Register Bicycle / Scooter Rental Contractor'}
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsAddingContractor(false);
+                      setEditingContractor(null);
+                    }}
+                    className="p-1.5 rounded-lg text-stone-400 hover:text-stone-700 hover:bg-white cursor-pointer"
+                  >
+                    <X size={18} />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                  <div>
+                    <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Contractor / Fleet Name *</label>
+                    <input
+                      type="text"
+                      value={contractorForm.name}
+                      onChange={e => setContractorForm({ ...contractorForm, name: e.target.value })}
+                      placeholder="e.g. SwiftCycles Rentals"
+                      className="w-full px-3 py-2 rounded-lg border border-border-custom bg-white text-xs font-bold outline-none focus:ring-2 focus:ring-cyan-500/20"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Transport Type *</label>
+                    <select
+                      value={contractorForm.transportType}
+                      onChange={e => setContractorForm({ ...contractorForm, transportType: e.target.value as 'bicycle' | 'scooter' | 'both' })}
+                      className="w-full px-3 py-2 rounded-lg border border-border-custom bg-white text-xs font-bold outline-none focus:ring-2 focus:ring-cyan-500/20"
+                    >
+                      <option value="bicycle">🚲 Bicycles Only</option>
+                      <option value="scooter">🛵 Scooters Only</option>
+                      <option value="both">🚲 &amp; 🛵 Bicycles &amp; Scooters</option>
+                    </select>
+                  </div>
+                  <div className="md:col-span-2 lg:col-span-2">
+                    <PaystackSubaccountField
+                      label="Paystack Subaccount Code"
+                      value={contractorForm.paystackSubaccountCode}
+                      meta={{
+                        paystackSubaccountVerified: contractorForm.paystackSubaccountVerified,
+                        paystackSubaccountActive: contractorForm.paystackSubaccountActive,
+                        paystackSubaccountSettlementBank: contractorForm.paystackSubaccountSettlementBank,
+                        paystackSubaccountAccountNumberMask: contractorForm.paystackSubaccountAccountNumberMask,
+                        paystackSubaccountAccountName: contractorForm.paystackSubaccountAccountName,
+                        paystackSubaccountCheckedAt: contractorForm.paystackSubaccountCheckedAt
+                      }}
+                      defaultBusinessName={contractorForm.name}
+                      defaultEmail={contractorForm.email}
+                      defaultPhone={contractorForm.phone}
+                      defaultPercentageCharge={0}
+                      entityType="contractor"
+                      entityId={editingContractor?.id}
+                      defaultGatewayMode={businessSettings?.paymentMode === 'test' ? 'test' : 'live'}
+                      required
+                      onChangeMeta={(meta) => setContractorForm(prev => ({ ...prev, ...meta }))}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Bicycle Monthly Fee (Default R200)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      value={contractorForm.monthlyRateBicycle}
+                      onChange={e => setContractorForm({ ...contractorForm, monthlyRateBicycle: e.target.value })}
+                      className="w-full px-3 py-2 rounded-lg border border-border-custom bg-white text-xs font-mono font-bold outline-none focus:ring-2 focus:ring-cyan-500/20"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Scooter Monthly Fee (Default R200)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      value={contractorForm.monthlyRateScooter}
+                      onChange={e => setContractorForm({ ...contractorForm, monthlyRateScooter: e.target.value })}
+                      className="w-full px-3 py-2 rounded-lg border border-border-custom bg-white text-xs font-mono font-bold outline-none focus:ring-2 focus:ring-cyan-500/20"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Portal Email (Optional)</label>
+                    <input
+                      type="email"
+                      value={contractorForm.email}
+                      onChange={e => setContractorForm({ ...contractorForm, email: e.target.value })}
+                      placeholder="contractor@gmail.com"
+                      className="w-full px-3 py-2 rounded-lg border border-border-custom bg-white text-xs font-bold outline-none focus:ring-2 focus:ring-cyan-500/20"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Contact Name</label>
+                    <input
+                      type="text"
+                      value={contractorForm.contactName}
+                      onChange={e => setContractorForm({ ...contractorForm, contactName: e.target.value })}
+                      placeholder="Owner / Manager Name"
+                      className="w-full px-3 py-2 rounded-lg border border-border-custom bg-white text-xs font-bold outline-none focus:ring-2 focus:ring-cyan-500/20"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Phone Number</label>
+                    <input
+                      type="text"
+                      value={contractorForm.phone}
+                      onChange={e => setContractorForm({ ...contractorForm, phone: e.target.value })}
+                      placeholder="082 000 0000"
+                      className="w-full px-3 py-2 rounded-lg border border-border-custom bg-white text-xs font-bold outline-none focus:ring-2 focus:ring-cyan-500/20"
+                    />
+                  </div>
+                  <div className="flex items-end pb-1">
+                    <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-stone-700">
+                      <input
+                        type="checkbox"
+                        checked={contractorForm.isActive}
+                        onChange={e => setContractorForm({ ...contractorForm, isActive: e.target.checked })}
+                        className="accent-cyan-700"
+                      />
+                      Active for Restaurant Assignment
+                    </label>
+                  </div>
+                </div>
+
+                <div className="flex justify-end gap-3 pt-2 border-t border-cyan-200/70">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsAddingContractor(false);
+                      setEditingContractor(null);
+                    }}
+                    className="px-4 py-2 text-xs font-bold text-stone-500 hover:text-stone-800 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSavingContractor}
+                    className="px-6 py-2.5 bg-cyan-700 hover:bg-cyan-800 text-white rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-2 shadow-sm cursor-pointer disabled:opacity-50"
+                  >
+                    {isSavingContractor ? <Loader2 size={15} className="animate-spin" /> : <Save size={15} />}
+                    {editingContractor ? 'Save Contractor Changes' : 'Save Rental Contractor'}
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {transportContractors.length === 0 ? (
+              <div className="bg-white rounded-3xl border border-dashed border-stone-200 p-12 text-center space-y-3">
+                <Bike size={38} className="mx-auto text-stone-300" />
+                <h3 className="text-base font-bold text-stone-800">No Transport Rental Contractors Yet</h3>
+                <p className="text-xs text-stone-500 max-w-md mx-auto">
+                  Add your first bicycle or scooter rental contractor above with their Paystack Subaccount code so restaurants can rent transport and pay them once per month.
+                </p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-4">
+                {transportContractors.map((contractor) => {
+                  const assignedRests = restaurants.filter(r => r.transportContractorId === contractor.id);
+                  const monthPayments = transportRentalPayments.filter(
+                    p => p.contractorId === contractor.id && p.billingMonth === currentMonthKey && p.status === 'paid'
+                  );
+                  const paidRestIds = new Set(monthPayments.map(p => p.restaurantId));
+                  const paidCount = assignedRests.filter(r => paidRestIds.has(r.id)).length;
+                  const unpaidCount = Math.max(0, assignedRests.length - paidCount);
+                  const linkedPortalAuth = authorizedUsers.find(
+                    au => au.role === 'rental_contractor' && au.contractorId === contractor.id
+                  );
+
+                  return (
+                    <div key={contractor.id} className="card bg-white border border-stone-200 p-6 rounded-3xl flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                      <div className="space-y-2 min-w-0">
+                        <div className="flex items-center gap-2.5 flex-wrap">
+                          <h3 className="text-lg font-extrabold text-stone-900">{contractor.name}</h3>
+                          <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-cyan-100 text-cyan-800 border border-cyan-200">
+                            {contractor.transportType === 'both'
+                              ? '🚲 & 🛵 Bicycle + Scooter'
+                              : contractor.transportType === 'scooter'
+                              ? '🛵 Scooter Fleet'
+                              : '🚲 Bicycle Fleet'}
+                          </span>
+                          <span className={cn(
+                            "px-2 py-0.5 rounded-full text-[10px] font-black uppercase",
+                            contractor.isActive ? "bg-emerald-100 text-emerald-700" : "bg-stone-100 text-stone-500"
+                          )}>
+                            {contractor.isActive ? 'Active' : 'Inactive'}
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-stone-600">
+                          <span className="font-mono flex items-center gap-2 flex-wrap">
+                            <span>Subaccount: <strong className="text-stone-900">{contractor.paystackSubaccountCode}</strong></span>
+                            <PaystackSubaccountStatusBadge
+                              code={contractor.paystackSubaccountCode}
+                              isVerified={contractor.paystackSubaccountVerified}
+                              active={contractor.paystackSubaccountActive}
+                              settlementBank={contractor.paystackSubaccountSettlementBank}
+                              accountNumberMask={contractor.paystackSubaccountAccountNumberMask}
+                              compact
+                            />
+                            <button
+                              type="button"
+                              disabled={verifyingSubaccountKey === `contractor_${contractor.id}`}
+                              onClick={() => handleVerifySubaccountStatus(contractor.paystackSubaccountCode, 'contractor', contractor.id)}
+                              className="px-2 py-0.5 rounded border border-stone-200 bg-stone-50 hover:bg-stone-100 text-[10px] font-bold text-stone-700 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                            >
+                              {verifyingSubaccountKey === `contractor_${contractor.id}` ? <Loader2 size={10} className="animate-spin" /> : <RefreshCw size={10} />}
+                              Check Paystack
+                            </button>
+                          </span>
+                          <span>
+                            Monthly Price:{' '}
+                            <strong className="text-cyan-800 font-mono">
+                              {contractor.transportType === 'bicycle' && `R${contractor.monthlyRateBicycle ?? 200}/mo`}
+                              {contractor.transportType === 'scooter' && `R${contractor.monthlyRateScooter ?? 200}/mo`}
+                              {contractor.transportType === 'both' &&
+                                `🚲 R${contractor.monthlyRateBicycle ?? 200} · 🛵 R${contractor.monthlyRateScooter ?? 200}/mo`}
+                            </strong>
+                          </span>
+                          <span>Billing: <strong className="text-amber-700">Once / Month</strong></span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-3 text-[11px] pt-1">
+                          <span className="px-2.5 py-1 rounded-lg bg-stone-100 text-stone-700 font-bold">
+                            Assigned Restaurants: {assignedRests.length}
+                          </span>
+                          <span className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 font-bold">
+                            Paid ({currentMonthLabel}): {paidCount}
+                          </span>
+                          <span className="px-2.5 py-1 rounded-lg bg-red-50 text-red-700 border border-red-200 font-bold">
+                            Not Paid ({currentMonthLabel}): {unpaidCount}
+                          </span>
+                          {linkedPortalAuth ? (
+                            <span className="px-2.5 py-1 rounded-lg bg-primary/10 text-primary font-bold flex items-center gap-1">
+                              <Key size={11} /> Portal: {linkedPortalAuth.email} (Code: <span className="font-mono">{linkedPortalAuth.accessCode}</span>)
+                            </span>
+                          ) : (
+                            <span className="text-amber-700 font-semibold">
+                              No portal email assigned yet
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPrefillContractorIdForTeam(contractor.id);
+                            setIsAddingTeamMember(true);
+                            setActiveTab('team');
+                          }}
+                          className="px-3.5 py-2 rounded-xl bg-stone-900 hover:bg-stone-800 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Key size={13} />
+                          Assign Portal Email
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingContractor(contractor);
+                            setIsAddingContractor(false);
+                            setContractorForm({
+                              name: contractor.name || '',
+                              contactName: contractor.contactName || '',
+                              email: contractor.email || '',
+                              phone: contractor.phone || '',
+                              transportType: contractor.transportType || 'bicycle',
+                              paystackSubaccountCode: contractor.paystackSubaccountCode || '',
+                              paystackSubaccountVerified: contractor.paystackSubaccountVerified,
+                              paystackSubaccountActive: contractor.paystackSubaccountActive,
+                              paystackSubaccountSettlementBank: contractor.paystackSubaccountSettlementBank,
+                              paystackSubaccountAccountNumberMask: contractor.paystackSubaccountAccountNumberMask,
+                              paystackSubaccountAccountName: contractor.paystackSubaccountAccountName,
+                              paystackSubaccountCheckedAt: contractor.paystackSubaccountCheckedAt,
+                              monthlyRateBicycle: String(contractor.monthlyRateBicycle ?? 200),
+                              monthlyRateScooter: String(contractor.monthlyRateScooter ?? 200),
+                              isActive: contractor.isActive ?? true
+                            });
+                            setContractorFeedback(null);
+                          }}
+                          className="p-2 hover:bg-stone-100 rounded-xl text-stone-500 hover:text-primary transition-colors cursor-pointer"
+                          title="Edit Contractor"
+                        >
+                          <Edit2 size={16} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteContractor(contractor)}
+                          className="p-2 hover:bg-red-50 rounded-xl text-stone-400 hover:text-red-600 transition-colors cursor-pointer"
+                          title="Remove Contractor"
+                        >
+                          <Trash2 size={16} />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
       {activeTab === 'restaurants' && (
         <div className="space-y-6">
           <div className="flex justify-between items-center">
@@ -2460,10 +5352,11 @@ export default function AdminDashboard() {
               </button>
               <h2 className="text-2xl font-bold">Restaurants</h2>
             </div>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <button 
                 onClick={() => {
                   setIsAddingFranchise(false);
+                  setIsAddingInformalSpot(false);
                   setIsAddingRestaurant(true);
                 }}
                 className="btn-primary flex items-center gap-2 cursor-pointer"
@@ -2474,6 +5367,18 @@ export default function AdminDashboard() {
               <button 
                 onClick={() => {
                   setIsAddingRestaurant(false);
+                  setIsAddingFranchise(false);
+                  setIsAddingInformalSpot(true);
+                }}
+                className="px-4 py-2 rounded-lg font-bold bg-amber-500 hover:bg-amber-600 text-stone-950 flex items-center gap-2 transition-all cursor-pointer border-0 shadow-sm"
+              >
+                <Plus size={18} />
+                Add Informal Restaurant
+              </button>
+              <button 
+                onClick={() => {
+                  setIsAddingRestaurant(false);
+                  setIsAddingInformalSpot(false);
                   setIsAddingFranchise(true);
                 }}
                 className="px-4 py-2 rounded-lg font-semibold bg-[#f58220] hover:opacity-90 text-white flex items-center gap-2 transition-all cursor-pointer border-0"
@@ -2485,14 +5390,18 @@ export default function AdminDashboard() {
           </div>
 
           <div className="grid grid-cols-1 gap-4">
-            {(isAddingRestaurant || isAddingFranchise) && (
+            {(isAddingRestaurant || isAddingFranchise || isAddingInformalSpot) && (
               <RestaurantEditor 
                 onSave={handleSaveRestaurant} 
                 onCancel={() => {
                   setIsAddingRestaurant(false);
                   setIsAddingFranchise(false);
+                  setIsAddingInformalSpot(false);
                 }} 
                 defaultFranchise={isAddingFranchise}
+                defaultInformalSpot={isAddingInformalSpot}
+                transportContractors={transportContractors}
+                defaultGatewayMode={businessSettings?.paymentMode === 'test' ? 'test' : 'live'}
               />
             )}
 
@@ -2544,7 +5453,9 @@ export default function AdminDashboard() {
                 <FranchiseOutletEditor
                   parentFranchise={restaurants.find(r => r.id === addingOutletForFranchiseId || r.id === editingOutlet?.franchiseId)!}
                   initialData={editingOutlet || undefined}
+                  isOwner={isOwner}
                   authorizedUsers={authorizedUsers}
+                  transportContractors={transportContractors}
                   onCancel={() => {
                     setAddingOutletForFranchiseId(null);
                     setEditingOutlet(null);
@@ -2561,16 +5472,18 @@ export default function AdminDashboard() {
                 </h3>
                 
                 <div className="grid grid-cols-1 gap-4">
-                  {restaurants.filter(r => !r.isFranchise && !r.franchiseId).map(restaurant => (
+                  {restaurants.filter(r => !r.isFranchise && !r.franchiseId).map((restaurant, rIdx) => (
                     editingRestaurant?.id === restaurant.id ? (
                       <RestaurantEditor 
-                        key={restaurant.id}
+                        key={restaurant.id || `rest-edit-${rIdx}`}
                         initialData={restaurant}
+                        transportContractors={transportContractors}
+                        defaultGatewayMode={businessSettings?.paymentMode === 'test' ? 'test' : 'live'}
                         onSave={handleSaveRestaurant}
                         onCancel={() => setEditingRestaurant(null)}
                       />
                     ) : (
-                      <div key={restaurant.id} className="card flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+                      <div key={restaurant.id || `rest-card-${rIdx}`} className="card flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
                         <div className="flex items-center gap-4">
                           {restaurant.imageUrl ? (
                             <div className="w-12 h-12 rounded-2xl overflow-hidden border border-stone-100 shadow-sm shrink-0">
@@ -2587,20 +5500,139 @@ export default function AdminDashboard() {
                             </div>
                           )}
                           <div>
-                            <div className="flex items-center gap-2">
+                            <div className="flex items-center gap-2 flex-wrap">
                               <h3 className="font-bold text-text-main">{restaurant.name}</h3>
+                              {(restaurant.isInformalSpot || restaurant.spotType === 'kota_spot') && (
+                                <span className="px-2 py-0.5 bg-amber-500/20 text-amber-900 border border-amber-500/30 rounded text-[9px] font-black uppercase tracking-wider flex items-center gap-1">
+                                  🥪 Kota / Informal Spot
+                                </span>
+                              )}
+                              {!restaurant.isFranchise && !restaurant.franchiseId && !restaurant.isInformalSpot && restaurant.spotType !== 'kota_spot' && restaurant.hasInHouseDrivers && (
+                                <span className="px-2 py-0.5 bg-blue-500/20 text-blue-900 border border-blue-500/30 rounded text-[9px] font-black uppercase tracking-wider flex items-center gap-1">
+                                  <Bike size={10} className="text-blue-700" />
+                                  {restaurant.inHouseDeliveryFeeMode === 'bicycle_vehicle'
+                                    ? `In-House Logistics (🚲 R${restaurant.inHouseBicycleDeliveryFee ?? 10} ≤3km | 🚗 R${restaurant.inHouseDeliveryBaseFee ?? 15}+R${restaurant.inHouseDeliveryPerKmRate ?? 6}/km)`
+                                    : restaurant.inHouseDeliveryFeeMode === 'formula'
+                                      ? `In-House Logistics (R${restaurant.inHouseDeliveryBaseFee ?? 15} + R${restaurant.inHouseDeliveryPerKmRate ?? 6}/km)`
+                                      : `In-House Logistics (R${(restaurant.customDeliveryFee ?? 20).toFixed(0)} fee)`}
+                                </span>
+                              )}
+                              {restaurant.transportContractorId && (
+                                <span className="px-2 py-0.5 bg-cyan-500/15 text-cyan-900 border border-cyan-500/30 rounded text-[9px] font-black uppercase tracking-wider flex items-center gap-1">
+                                  <Bike size={10} className="text-cyan-700" />
+                                  Rental Gateway: {restaurant.transportContractorName || transportContractors.find(c => c.id === restaurant.transportContractorId)?.name || 'Contractor'}
+                                </span>
+                              )}
                             </div>
                             <p className="text-xs text-text-dim line-clamp-1">{restaurant.description}</p>
                           </div>
                         </div>
-                        <div className="flex items-center gap-8">
+                        <div className="flex items-center gap-6">
                           <div className="text-right">
                             <div className="text-[10px] font-bold text-text-dim uppercase">Category</div>
                             <div className="text-sm font-bold text-stone-600">{restaurant.category || 'N/A'}</div>
                           </div>
                           <div className="text-right">
                             <div className="text-[10px] font-bold text-text-dim uppercase">Commission</div>
-                            <div className="text-sm font-bold text-stone-600">{restaurant.commissionPercentage ?? 13}%</div>
+                            {(() => {
+                              const effectiveComm = getEffectiveCommissionPercentage(restaurant);
+                              const equivVis = getEffectiveVisibilityCommission(restaurant);
+                              return effectiveComm < 7 ? (
+                                <div>
+                                  <div className="text-sm font-black text-purple-700">{effectiveComm}%</div>
+                                  <div className="text-[9px] font-bold text-purple-600 whitespace-nowrap">Owner Special • {equivVis}% Vis</div>
+                                </div>
+                              ) : (
+                                <div>
+                                  <div className="text-sm font-bold text-stone-700">{effectiveComm}%</div>
+                                  <div className="text-[9px] font-bold text-amber-700 whitespace-nowrap">Equiv: {equivVis}% Vis</div>
+                                </div>
+                              );
+                            })()}
+                          </div>
+                          {/* In-House Drivers Toggle for Independent Restaurants */}
+                          <div className="text-right">
+                            <div className="text-[10px] font-bold text-text-dim uppercase mb-0.5">In-House Drivers</div>
+                            {!restaurant.isFranchise && !restaurant.franchiseId && !restaurant.isInformalSpot && restaurant.spotType !== 'kota_spot' ? (
+                              <div className="flex flex-col items-end gap-1">
+                                <button
+                                  type="button"
+                                  onClick={async (e) => {
+                                    e.stopPropagation();
+                                    const nextVal = !restaurant.hasInHouseDrivers;
+                                    const targetComm = getEffectiveCommissionPercentage(restaurant);
+                                    const updateData: any = {
+                                      hasInHouseDrivers: nextVal,
+                                      commissionPercentage: targetComm,
+                                    };
+                                    if (nextVal && restaurant.customDeliveryFee === undefined) {
+                                      updateData.customDeliveryFee = 20;
+                                    }
+                                    try {
+                                      await updateDoc(doc(db, 'restaurants', restaurant.id), updateData);
+                                      setRestaurants(prev => prev.map(r => r.id === restaurant.id ? { ...r, ...updateData } : r));
+                                      await recalculateRestaurantProductPrices(restaurant.id, targetComm);
+                                    } catch (err: any) {
+                                      alert('Failed to update in-house drivers status: ' + err.message);
+                                    }
+                                  }}
+                                  className={cn(
+                                    "flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider transition-all border cursor-pointer shadow-sm",
+                                    restaurant.hasInHouseDrivers
+                                      ? "bg-blue-600 text-white border-blue-700 shadow-blue-500/20 hover:bg-blue-700"
+                                      : "bg-stone-100 text-stone-600 border-stone-300 hover:bg-stone-200"
+                                  )}
+                                  title={restaurant.hasInHouseDrivers 
+                                    ? "In-house drivers active: Self-assigned drivers, custom delivery fee (5% platform fee if > R10)" 
+                                    : "Click to toggle ON In-House Drivers mode for this independent restaurant"}
+                                >
+                                  <Bike size={12} className={restaurant.hasInHouseDrivers ? "text-white" : "text-stone-400"} />
+                                  <span>{restaurant.hasInHouseDrivers ? "ON (7%-9%)" : "OFF"}</span>
+                                </button>
+                                {restaurant.hasInHouseDrivers && (
+                                  <span className="text-[9px] font-bold text-stone-500">
+                                    {restaurant.inHouseDeliveryFeeMode === 'bicycle_vehicle'
+                                      ? `🚲 R${restaurant.inHouseBicycleDeliveryFee ?? 10} (≤3km) • 🚗 R${restaurant.inHouseDeliveryBaseFee ?? 15}+R${restaurant.inHouseDeliveryPerKmRate ?? 6}/km`
+                                      : restaurant.inHouseDeliveryFeeMode === 'formula'
+                                        ? `Formula: R${restaurant.inHouseDeliveryBaseFee ?? 15} + R${restaurant.inHouseDeliveryPerKmRate ?? 6}/km`
+                                        : `Fee: R${(restaurant.customDeliveryFee ?? 20).toFixed(0)}`}
+                                  </span>
+                                )}
+                              </div>
+                            ) : (restaurant.isInformalSpot || restaurant.spotType === 'kota_spot') ? (
+                              <button
+                                type="button"
+                                onClick={async (e) => {
+                                  e.stopPropagation();
+                                  const nextVal = !restaurant.hasInHouseDrivers;
+                                  const targetComm = getEffectiveCommissionPercentage(restaurant);
+                                  const updateData: any = {
+                                    hasInHouseDrivers: nextVal,
+                                    commissionPercentage: targetComm,
+                                  };
+                                  try {
+                                    await updateDoc(doc(db, 'restaurants', restaurant.id), updateData);
+                                    setRestaurants(prev => prev.map(r => r.id === restaurant.id ? { ...r, ...updateData } : r));
+                                  } catch (err: any) {
+                                    alert('Failed to update in-house drivers status: ' + err.message);
+                                  }
+                                }}
+                                className={cn(
+                                  "flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider transition-all border cursor-pointer shadow-sm",
+                                  restaurant.hasInHouseDrivers
+                                    ? "bg-amber-500 text-stone-950 border-amber-600 hover:bg-amber-600"
+                                    : "bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100"
+                                )}
+                                title={`Informal spot commission: 7%-9% (${isOwner ? 'Owner can set 5%-9%' : '5%-6.9% Owner only'})`}
+                              >
+                                <Bike size={11} />
+                                <span>{restaurant.hasInHouseDrivers ? "In-House ON" : "In-House OFF"}</span>
+                              </button>
+                            ) : (
+                              <span className="text-[10px] font-bold text-stone-500 bg-stone-100 px-2 py-0.5 rounded border border-stone-200">
+                                Couriers
+                              </span>
+                            )}
                           </div>
                           <div className="text-right">
                             <div className="text-[10px] font-bold text-text-dim uppercase mb-0.5">Visibility Radius</div>
@@ -2617,6 +5649,7 @@ export default function AdminDashboard() {
                               }}
                               className="text-xs font-bold text-stone-700 bg-stone-50 border border-stone-200 rounded px-1.5 py-0.5 outline-none cursor-pointer hover:border-primary focus:ring-1 focus:ring-primary"
                             >
+                              <option value={999999}>Global (Worldwide)</option>
                               <option value={6}>&lt; or = 6km visibility</option>
                               <option value={4.5}>&lt; or = 4,5 km visibility</option>
                               <option value={3}>&lt; or =3 km visibility</option>
@@ -2673,27 +5706,94 @@ export default function AdminDashboard() {
                               </button>
                             </div>
                           )}
+                          {restaurant.pendingRefundDebt !== undefined && restaurant.pendingRefundDebt > 0 && (
+                            <div className="text-right bg-indigo-50 px-2.5 py-1 rounded-xl border border-indigo-200 flex flex-col items-end gap-1">
+                              <div className="text-[10px] font-bold text-indigo-800 uppercase">Refund Recovery Debt</div>
+                              <div className="text-xs font-bold text-indigo-900 font-mono">R{(restaurant.pendingRefundDebt ?? 0).toFixed(2)}</div>
+                              <button
+                                onClick={async (e) => {
+                                  e.stopPropagation();
+                                  try {
+                                    await updateDoc(doc(db, 'restaurants', restaurant.id), { pendingRefundDebt: 0 });
+                                    setRestaurants(prev => prev.map(r => r.id === restaurant.id ? { ...r, pendingRefundDebt: 0 } : r));
+                                  } catch (error: any) {
+                                    alert('Failed to clear refund recovery debt: ' + error.message);
+                                  }
+                                }}
+                                className="px-1.5 py-0.5 bg-indigo-600 hover:bg-indigo-700 text-white text-[8px] font-black uppercase rounded cursor-pointer transition-colors"
+                              >
+                                Clear
+                              </button>
+                            </div>
+                          )}
                           <div className="text-right">
                             <div className="text-[10px] font-bold text-text-dim uppercase">Contract</div>
                             {(restaurant as any).contractAccepted ? (
-                              <a 
-                                href={(restaurant as any).contractDriveFileUrl || '#'} 
-                                target="_blank" 
-                                rel="noreferrer"
-                                className="text-xs font-black text-[#005f73] hover:underline flex items-center gap-1 uppercase"
-                                title={`Signed by ${(restaurant as any).contractRepresentativeName} on ${new Date((restaurant as any).contractAcceptedAt).toLocaleDateString()}`}
-                              >
-                                Signed 
-                                <ExternalLink size={10} />
-                              </a>
+                              (restaurant as any).contractDriveFileUrl ? (
+                                <a 
+                                  href={(restaurant as any).contractDriveFileUrl} 
+                                  target="_blank" 
+                                  rel="noreferrer"
+                                  className="text-xs font-black text-[#005f73] hover:underline flex items-center gap-1 uppercase"
+                                  title={`Signed by ${(restaurant as any).contractRepresentativeName} on ${new Date((restaurant as any).contractAcceptedAt).toLocaleDateString()}`}
+                                >
+                                  Signed 
+                                  <ExternalLink size={10} />
+                                </a>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setActiveTab('drive_backup');
+                                  }}
+                                  className="text-xs font-black text-amber-600 hover:underline flex items-center gap-1 uppercase cursor-pointer"
+                                  title={`Signed on ${new Date((restaurant as any).contractAcceptedAt || restaurant.createdAt).toLocaleDateString()} — awaiting ${OWNER_ARCHIVE_EMAIL} Google Drive archive`}
+                                >
+                                  Signed (Drive Pending)
+                                </button>
+                              )
                             ) : (
                               <span className="text-xs font-bold text-stone-400 uppercase">Unsigned</span>
                             )}
                           </div>
+                          <div className="text-right flex flex-col items-end gap-1">
+                            <div className="text-[10px] font-bold text-text-dim uppercase">Paystack Subaccount</div>
+                            <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                              <PaystackSubaccountStatusBadge
+                                code={restaurant.paystackSubaccountCode}
+                                isVerified={restaurant.paystackSubaccountVerified}
+                                active={restaurant.paystackSubaccountActive}
+                                settlementBank={restaurant.paystackSubaccountSettlementBank}
+                                accountNumberMask={restaurant.paystackSubaccountAccountNumberMask}
+                                compact
+                              />
+                              {restaurant.paystackSubaccountCode && (
+                                <button
+                                  type="button"
+                                  disabled={verifyingSubaccountKey === `restaurant_${restaurant.id}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleVerifySubaccountStatus(restaurant.paystackSubaccountCode!, 'restaurant', restaurant.id);
+                                  }}
+                                  className="px-1.5 py-0.5 bg-stone-100 hover:bg-stone-200 text-stone-700 text-[9px] font-bold rounded border border-stone-200 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                  title="Check Verified & Active status on Paystack"
+                                >
+                                  {verifyingSubaccountKey === `restaurant_${restaurant.id}` ? <Loader2 size={10} className="animate-spin" /> : <RefreshCw size={10} />}
+                                  Verify
+                                </button>
+                              )}
+                            </div>
+                            {restaurant.paystackSubaccountCode && (
+                              <span className="text-[9px] font-mono text-stone-400">
+                                {restaurant.paystackSubaccountCode}{restaurant.paystackSubaccountSettlementBank ? ` · ${restaurant.paystackSubaccountSettlementBank}` : ''}
+                              </span>
+                            )}
+                          </div>
                           <div className="text-right">
                             <div className="text-[10px] font-bold text-text-dim uppercase">Status</div>
-                            <span className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${restaurant.isOpen ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}>
-                              {restaurant.isOpen ? 'Open' : 'Closed'}
+                            <span className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${isRestaurantOpen(restaurant) ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}>
+                              {isRestaurantOpen(restaurant) ? 'Open' : 'Closed'}
                             </span>
                           </div>
                           <div className="flex gap-2">
@@ -2725,16 +5825,17 @@ export default function AdminDashboard() {
                 </h3>
                 
                 <div className="grid grid-cols-1 gap-6">
-                  {restaurants.filter(r => r.isFranchise && !r.franchiseId).map(franchise => (
+                  {restaurants.filter(r => r.isFranchise && !r.franchiseId).map((franchise, fIdx) => (
                     editingRestaurant?.id === franchise.id ? (
                       <RestaurantEditor 
-                        key={franchise.id}
+                        key={franchise.id || `franchise-edit-${fIdx}`}
                         initialData={franchise}
+                        defaultGatewayMode={businessSettings?.paymentMode === 'test' ? 'test' : 'live'}
                         onSave={handleSaveRestaurant}
                         onCancel={() => setEditingRestaurant(null)}
                       />
                     ) : (
-                      <div key={franchise.id} className="card bg-stone-50/40 border border-stone-200/80 rounded-3xl p-6 space-y-6">
+                      <div key={franchise.id || `franchise-card-${fIdx}`} className="card bg-stone-50/40 border border-stone-200/80 rounded-3xl p-6 space-y-6">
                         <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 border-b border-stone-100 pb-4">
                           <div className="flex items-center gap-4">
                             {franchise.imageUrl ? (
@@ -2816,10 +5917,10 @@ export default function AdminDashboard() {
                             </div>
                           ) : (
                             <div className="grid grid-cols-1 gap-3">
-                              {restaurants.filter(r => r.franchiseId === franchise.id).map(outlet => {
+                              {restaurants.filter(r => r.franchiseId === franchise.id).map((outlet, oIdx) => {
                                 const outletAuth = authorizedUsers.find(au => au.restaurantId === outlet.id);
                                 return (
-                                  <div key={outlet.id} className="bg-white border border-stone-150 rounded-2xl p-4 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 hover:shadow-sm transition-shadow">
+                                  <div key={outlet.id || `outlet-${oIdx}`} className="bg-white border border-stone-150 rounded-2xl p-4 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 hover:shadow-sm transition-shadow">
                                     <div className="space-y-1 min-w-0 flex-1">
                                       <div className="flex items-center gap-2">
                                         <span className="font-extrabold text-xs bg-[#f58220]/5 border border-[#f58220]/15 text-[#f58220] px-2 py-0.5 rounded uppercase">Outlet</span>
@@ -2852,7 +5953,7 @@ export default function AdminDashboard() {
                                             {outlet.isBatchingDisabled ? "OFF" : "ON"}
                                           </button>
                                         </div>
-                                        <span className="font-semibold">Commission: <strong className="text-stone-700">{outlet.commissionPercentage ?? 13}%</strong></span>
+                                        <span className="font-semibold">Commission: <strong className="text-stone-700">{getEffectiveCommissionPercentage(outlet)}%</strong></span>
                                         <div className="flex items-center gap-1">
                                           <span className="font-semibold text-stone-500">Visibility:</span>
                                           <select
@@ -2868,13 +5969,40 @@ export default function AdminDashboard() {
                                             }}
                                             className="text-[10px] font-bold text-stone-700 bg-stone-50 border border-stone-200 rounded px-1.5 py-0.5 outline-none cursor-pointer hover:border-primary focus:ring-1 focus:ring-primary"
                                           >
+                                            <option value={999999}>Global (Worldwide)</option>
                                             <option value={6}>&lt; or = 6km visibility</option>
                                             <option value={4.5}>&lt; or = 4,5 km visibility</option>
                                             <option value={3}>&lt; or =3 km visibility</option>
                                           </select>
                                         </div>
-                                        {outlet.paystackSubaccountCode && (
-                                          <span className="font-semibold font-mono">Paystack: <strong className="text-stone-700">{outlet.paystackSubaccountCode}</strong></span>
+                                        {outlet.paystackSubaccountCode ? (
+                                          <span className="font-semibold font-mono inline-flex items-center gap-1.5 flex-wrap">
+                                            <span>Paystack: <strong className="text-stone-700">{outlet.paystackSubaccountCode}</strong></span>
+                                            <PaystackSubaccountStatusBadge
+                                              code={outlet.paystackSubaccountCode}
+                                              isVerified={outlet.paystackSubaccountVerified}
+                                              active={outlet.paystackSubaccountActive}
+                                              settlementBank={outlet.paystackSubaccountSettlementBank}
+                                              accountNumberMask={outlet.paystackSubaccountAccountNumberMask}
+                                              compact
+                                            />
+                                            <button
+                                              type="button"
+                                              disabled={verifyingSubaccountKey === `restaurant_${outlet.id}`}
+                                              onClick={() => handleVerifySubaccountStatus(outlet.paystackSubaccountCode!, 'restaurant', outlet.id)}
+                                              className="px-1.5 py-0.5 bg-stone-100 hover:bg-stone-200 text-stone-700 text-[9px] font-bold rounded border border-stone-200 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                            >
+                                              {verifyingSubaccountKey === `restaurant_${outlet.id}` ? <Loader2 size={9} className="animate-spin" /> : <RefreshCw size={9} />}
+                                              Check
+                                            </button>
+                                          </span>
+                                        ) : (
+                                          <PaystackSubaccountStatusBadge compact />
+                                        )}
+                                        {outlet.transportContractorId && (
+                                          <span className="font-semibold bg-cyan-50 text-cyan-800 border border-cyan-200 px-2 py-0.5 rounded flex items-center gap-1">
+                                            <Bike size={10} /> Rental Gateway: {outlet.transportContractorName || transportContractors.find(c => c.id === outlet.transportContractorId)?.name || 'Assigned'}
+                                          </span>
                                         )}
                                         {outletAuth && (
                                           <span className="font-semibold bg-primary/5 px-2 py-0.5 rounded text-primary flex items-center gap-1">
@@ -2885,8 +6013,8 @@ export default function AdminDashboard() {
                                     </div>
 
                                     <div className="flex items-center gap-2 shrink-0">
-                                      <span className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${outlet.isOpen ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}>
-                                        {outlet.isOpen ? 'Open' : 'Closed'}
+                                      <span className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${isRestaurantOpen(outlet) ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}>
+                                        {isRestaurantOpen(outlet) ? 'Open' : 'Closed'}
                                       </span>
                                       <button 
                                         onClick={() => setEditingOutlet(outlet)}
@@ -2914,6 +6042,105 @@ export default function AdminDashboard() {
                   ))}
                 </div>
               </div>
+
+              {/* DUPLICATE RESTAURANTS DETECTOR & CLEANUP (e.g. if duplicate The Crave was saved previously) */}
+              {(() => {
+                const nameCounts: Record<string, Restaurant[]> = {};
+                restaurants.forEach(r => {
+                  const key = r.name.trim().toLowerCase();
+                  if (!nameCounts[key]) nameCounts[key] = [];
+                  nameCounts[key].push(r);
+                });
+
+                const duplicateGroups = Object.values(nameCounts).filter(group => group.length > 1);
+                if (duplicateGroups.length === 0) return null;
+
+                return (
+                  <div className="mt-8 pt-6 border-t border-amber-200 bg-amber-50/60 p-6 rounded-3xl space-y-4">
+                    <div>
+                      <h4 className="text-xs font-black text-amber-700 uppercase tracking-widest flex items-center gap-2">
+                        <TriangleAlert size={16} />
+                        Duplicate Restaurant Entries Detected ({duplicateGroups.length} Name Conflicts)
+                      </h4>
+                      <p className="text-xs text-stone-600 mt-1">
+                        The following restaurant entries share identical names. Remove any unintended duplicate copies below to clean up your database.
+                      </p>
+                    </div>
+
+                    <div className="space-y-3">
+                      {duplicateGroups.map((group, gIdx) => (
+                        <div key={group[0]?.name ? `dup-group-${group[0].name}-${gIdx}` : `dup-group-${gIdx}`} className="bg-white border border-amber-200 rounded-2xl p-4 space-y-3">
+                          <div className="font-black text-sm text-amber-900 uppercase tracking-wider">
+                            "{group[0].name}" ({group.length} entries)
+                          </div>
+                          <div className="grid grid-cols-1 gap-2">
+                            {group.map((item, idx) => (
+                              <div key={item.id ? `dup-item-${item.id}` : `dup-item-${idx}`} className="flex justify-between items-center p-3 bg-stone-50 rounded-xl border border-stone-200 text-xs">
+                                <div>
+                                  <div className="font-extrabold text-stone-900">
+                                    {item.name} {idx === 0 ? '(Original / Older)' : '(Potential Duplicate)'}
+                                  </div>
+                                  <div className="text-[10px] text-stone-500 font-mono mt-0.5">
+                                    ID: {item.id} | Subaccount: <span className="font-bold">{item.paystackSubaccountCode || 'None'}</span> | Type: {item.isFranchise ? 'Franchise HQ' : (item.franchiseId ? 'Outlet' : 'Independent')}
+                                  </div>
+                                </div>
+                                <button
+                                  onClick={() => setDeleteRestaurantId(item.id)}
+                                  className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white font-bold text-[11px] rounded-lg flex items-center gap-1 transition-all shadow-sm cursor-pointer"
+                                >
+                                  <Trash2 size={12} />
+                                  Delete Copy
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* ORPHANED OUTLETS SECTION (Outlets whose HQ was deleted) */}
+              {(() => {
+                const franchiseHqIds = new Set(restaurants.filter(r => r.isFranchise && !r.franchiseId).map(r => r.id));
+                const orphanedOutlets = restaurants.filter(r => r.franchiseId && !franchiseHqIds.has(r.franchiseId));
+                if (orphanedOutlets.length === 0) return null;
+
+                return (
+                  <div className="mt-8 pt-6 border-t border-red-200 bg-red-50/50 p-6 rounded-3xl space-y-4">
+                    <div className="flex justify-between items-center">
+                      <div>
+                        <h4 className="text-xs font-black text-red-600 uppercase tracking-widest flex items-center gap-2">
+                          <TriangleAlert size={16} />
+                          Orphaned Outlets / Pending Cleanup ({orphanedOutlets.length})
+                        </h4>
+                        <p className="text-xs text-stone-500 mt-1">
+                          These outlets belong to deleted parent franchises. Delete them below so they are completely removed from the database.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3">
+                      {orphanedOutlets.map((outlet, oIdx) => (
+                        <div key={outlet.id || `orphan-${oIdx}`} className="bg-white border border-red-200 rounded-2xl p-4 flex justify-between items-center gap-4">
+                          <div>
+                            <div className="font-extrabold text-sm text-stone-900">{outlet.name} — {outlet.address || 'No address'}</div>
+                            <div className="text-xs text-stone-400 mt-0.5 font-mono">ID: {outlet.id} (Franchise HQ ID: {outlet.franchiseId})</div>
+                          </div>
+                          <button
+                            onClick={() => setDeleteRestaurantId(outlet.id)}
+                            className="px-3.5 py-2 bg-red-600 hover:bg-red-700 text-white font-bold text-xs rounded-xl flex items-center gap-1.5 transition-all shadow-sm cursor-pointer"
+                          >
+                            <Trash2 size={14} />
+                            Delete Outlet
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           </div>
         </div>
@@ -2948,17 +6175,17 @@ export default function AdminDashboard() {
                 onCancel={() => setIsAddingProduct(false)} 
               />
             )}
-            {products.map(product => (
+            {products.map((product, pIdx) => (
               editingProduct?.id === product.id ? (
                 <ProductEditor 
-                  key={product.id}
+                  key={product.id || `prod-edit-${pIdx}`}
                   restaurants={restaurants}
                   initialData={product}
                   onSave={handleSaveProduct}
                   onCancel={() => setEditingProduct(null)}
                 />
               ) : (
-                <div key={product.id} className="card flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+                <div key={product.id || `prod-card-${pIdx}`} className="card flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
                   <div className="flex items-center gap-4">
                     {product.imageUrl ? (
                       <div className="w-12 h-12 rounded-2xl overflow-hidden border border-stone-100 shadow-sm shrink-0">
@@ -2990,6 +6217,11 @@ export default function AdminDashboard() {
                     <div className="text-right">
                       <div className="text-[10px] font-bold text-text-dim uppercase">Price</div>
                       <div className="font-bold text-primary">{formatCurrency(product.price)}</div>
+                      {typeof product.originalPrice === 'number' && product.originalPrice > 0 && (
+                        <div className="text-[10px] text-text-dim font-mono">
+                          Base {formatCurrency(product.originalPrice)} + {product.appliedCommissionPercentage ?? getEffectiveCommissionPercentage(restaurants.find(r => r.id === product.restaurantId))}%
+                        </div>
+                      )}
                     </div>
                     {product.category && (
                       <div className="text-right">
@@ -3031,7 +6263,10 @@ export default function AdminDashboard() {
               <h2 className="text-2xl font-bold">Team Management</h2>
             </div>
             <button 
-              onClick={() => setIsAddingTeamMember(true)}
+              onClick={() => {
+                setEditingTeamMember(null);
+                setIsAddingTeamMember(true);
+              }}
               className="btn-primary flex items-center gap-2"
             >
               <Plus size={18} />
@@ -3039,60 +6274,134 @@ export default function AdminDashboard() {
             </button>
           </div>
 
+          {teamAssignSuccess && (
+            <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-0.5 text-xs text-emerald-900">
+                <div className="font-black uppercase tracking-wider flex items-center gap-1.5">
+                  <ShieldCheck size={15} className="text-emerald-600" />
+                  Portal Assigned — Share Access Code with User
+                </div>
+                <div>
+                  Email: <strong className="font-mono">{teamAssignSuccess.email}</strong> · Role:{' '}
+                  <strong className="uppercase">{teamAssignSuccess.role.replace('_', ' ')}</strong>
+                  {teamAssignSuccess.entityName ? ` (${teamAssignSuccess.entityName})` : ''} · Access Code:{' '}
+                  <strong className="font-mono text-sm bg-white px-2 py-0.5 rounded border border-emerald-300">{teamAssignSuccess.accessCode}</strong>
+                </div>
+                {teamAssignSuccess.role === 'driver' && (
+                  <div className="text-[11px] font-bold text-emerald-800 pt-0.5">
+                    Driver Payout Method: Thursday ERP / CSV Driver Payouts (Weekly 23:59 CAT)
+                  </div>
+                )}
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(teamAssignSuccess.accessCode);
+                  }}
+                  className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold cursor-pointer"
+                >
+                  Copy Code
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTeamAssignSuccess(null)}
+                  className="px-2 py-1.5 text-emerald-700 hover:text-emerald-950 text-xs font-bold cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 gap-4">
-            {isAddingTeamMember && (
+            {(isAddingTeamMember || editingTeamMember) && (
               <TeamMemberEditor 
                 restaurants={restaurants.filter(r => r.id && r.name)}
+                transportContractors={transportContractors}
+                initialContractorId={prefillContractorIdForTeam}
+                initialMember={editingTeamMember}
                 onSave={handleAddAuthorizedUser} 
-                onCancel={() => setIsAddingTeamMember(false)} 
+                onCancel={() => {
+                  setIsAddingTeamMember(false);
+                  setEditingTeamMember(null);
+                  setPrefillContractorIdForTeam('');
+                }} 
               />
             )}
-            <div className="bg-white rounded-3xl border border-stone-200 overflow-hidden shadow-sm">
+            <div className="bg-white rounded-3xl border border-stone-200 overflow-x-auto shadow-sm">
               <table className="w-full text-left">
                 <thead className="bg-stone-50 border-b border-stone-200">
                   <tr>
                     <th className="px-6 py-4 text-sm font-bold text-stone-500 uppercase">Email</th>
                     <th className="px-6 py-4 text-sm font-bold text-stone-500 uppercase">Role</th>
-                    <th className="px-6 py-4 text-sm font-bold text-stone-500 uppercase">Assigned Entity</th>
+                    <th className="px-6 py-4 text-sm font-bold text-stone-500 uppercase">Assigned Entity / Payout</th>
                     <th className="px-6 py-4 text-sm font-bold text-stone-500 uppercase">Access Code</th>
                     <th className="px-6 py-4 text-sm font-bold text-stone-500 uppercase text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-stone-100">
                   {authorizedUsers.map((member) => (
-                    <tr key={member.email} className="hover:bg-stone-50 transition-colors">
-                      <td className="px-6 py-4 font-medium">{member.email}</td>
-                      <td className="px-6 py-4">
-                        <span className={`px-3 py-1 rounded-full text-[10px] font-bold uppercase ${
-                          member.role.startsWith('admin') ? 'bg-purple-100 text-purple-700' : 
-                          member.role === 'restaurant' ? 'bg-orange-100 text-orange-700' : 'bg-blue-100 text-blue-700'
-                        }`}>
-                          {member.role.replace('_', ' ')}
-                        </span>
-                      </td>
-                      <td className="px-6 py-4">
-                        {member.role === 'restaurant' && member.restaurantId ? (
-                          <div className="flex items-center gap-2">
-                            <Store size={14} className="text-primary" />
-                            <span className="text-sm font-bold">
-                              {restaurants.find(r => r.id === member.restaurantId)?.name || 'Unknown Restaurant'}
-                            </span>
+                      <tr key={member.email} className="hover:bg-stone-50 transition-colors">
+                        <td className="px-6 py-4 font-medium">{member.email}</td>
+                        <td className="px-6 py-4">
+                          <span className={`px-3 py-1 rounded-full text-[10px] font-bold uppercase ${
+                            member.role.startsWith('admin') ? 'bg-purple-100 text-purple-700' : 
+                            member.role === 'restaurant' ? 'bg-orange-100 text-orange-700' :
+                            member.role === 'rental_contractor' ? 'bg-cyan-100 text-cyan-800' : 'bg-blue-100 text-blue-700'
+                          }`}>
+                            {member.role.replace('_', ' ')}
+                          </span>
+                        </td>
+                        <td className="px-6 py-4">
+                          {member.role === 'restaurant' && member.restaurantId ? (
+                            <div className="flex items-center gap-2">
+                              <Store size={14} className="text-primary" />
+                              <span className="text-sm font-bold">
+                                {restaurants.find(r => r.id === member.restaurantId)?.name || 'Unknown Restaurant'}
+                              </span>
+                            </div>
+                          ) : member.role === 'rental_contractor' && member.contractorId ? (
+                            <div className="flex items-center gap-2">
+                              <Bike size={14} className="text-cyan-700" />
+                              <span className="text-sm font-bold text-cyan-900">
+                                {transportContractors.find(c => c.id === member.contractorId)?.name || 'Rental Contractor'}
+                              </span>
+                            </div>
+                          ) : member.role === 'driver' ? (
+                            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-black uppercase bg-amber-50 text-amber-800 border border-amber-200">
+                              <Clock size={11} />
+                              Thursday ERP / CSV Payouts
+                            </div>
+                          ) : (
+                            <span className="text-xs text-stone-400 font-medium">Business Wide</span>
+                          )}
+                        </td>
+                        <td className="px-6 py-4 font-mono text-sm">{member.accessCode}</td>
+                        <td className="px-6 py-4 text-right">
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsAddingTeamMember(false);
+                                setEditingTeamMember(member);
+                              }}
+                              className="p-2 hover:bg-stone-100 rounded-lg text-text-dim hover:text-primary transition-colors cursor-pointer"
+                              title="Edit Role & Access Code"
+                            >
+                              <Edit2 size={16} />
+                            </button>
+                            <button 
+                              onClick={() => setDeleteAuthEmail(member.email)}
+                              className="p-2 hover:bg-red-50 rounded-lg text-text-dim hover:text-red-600 transition-colors cursor-pointer"
+                              title="Remove Member"
+                            >
+                              <Trash2 size={18} />
+                            </button>
                           </div>
-                        ) : (
-                          <span className="text-xs text-stone-400 font-medium">Business Wide</span>
-                        )}
-                      </td>
-                      <td className="px-6 py-4 font-mono text-sm">{member.accessCode}</td>
-                      <td className="px-6 py-4 text-right">
-                        <button 
-                          onClick={() => setDeleteAuthEmail(member.email)}
-                          className="p-2 hover:bg-red-50 rounded-lg text-text-dim hover:text-red-600 transition-colors"
-                        >
-                          <Trash2 size={18} />
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
+                        </td>
+                      </tr>
+                    ))}
                 </tbody>
               </table>
             </div>
@@ -3144,17 +6453,26 @@ export default function AdminDashboard() {
 
           {(() => {
             const drivers = customers.filter(c => c.role === 'driver');
+            const deliveryPricingConfig: DeliveryPricingConfig = {
+              deliveryBaseFee: businessSettings?.deliveryBaseFee,
+              deliveryPerKmRate: businessSettings?.deliveryPerKmRate,
+              deliveryFee: businessSettings?.deliveryFee
+            };
+            const effectiveRates = resolveEffectiveDeliveryRates(deliveryPricingConfig);
             
-            // Calculate global stats
+            // Calculate global stats across Thursday ERP / CSV drivers
             let totalDueAll = 0;
             let totalUnpaidRunsAll = 0;
             let totalUnpaidOrdersAll = 0;
+            let totalCodDeductionAll = 0;
             
             const driverPayoutData = drivers.map(d => {
-              const dueInfo = calculateDriverDue(orders, d.uid || d.id || d.email || '', businessSettings?.deliveryPerKmRate);
+              const dueInfo = calculateDriverDue(orders, d.uid || d.id || d.email || '', deliveryPricingConfig);
               totalDueAll += dueInfo.totalDue;
               totalUnpaidRunsAll += dueInfo.unpaidRunsCount;
               totalUnpaidOrdersAll += dueInfo.unpaidOrdersCount;
+              totalCodDeductionAll += dueInfo.totalCodDeductionDue;
+
               return {
                 driver: d,
                 dueInfo
@@ -3172,8 +6490,13 @@ export default function AdminDashboard() {
                       {formatCurrency(totalDueAll)}
                     </h2>
                     <p className="text-white/40 text-[10px] font-bold uppercase tracking-wider">
-                      Pending transfers for {totalUnpaidRunsAll} delivery runs ({totalUnpaidOrdersAll} orders)
+                      Thursday ERP / CSV Batch · {totalUnpaidRunsAll} runs ({totalUnpaidOrdersAll} orders)
                     </p>
+                    {totalCodDeductionAll > 0 && (
+                      <p className="text-amber-400/90 text-[10px] font-bold mt-1">
+                        Includes -{formatCurrency(totalCodDeductionAll)} COD 5% platform deductions
+                      </p>
+                    )}
                   </div>
 
                   <div className="bg-white/5 border border-white/10 p-6 rounded-[2rem]">
@@ -3182,29 +6505,31 @@ export default function AdminDashboard() {
                       {drivers.length}
                     </h2>
                     <p className="text-white/40 text-[10px] font-bold uppercase tracking-wider">
-                      Registered delivery agent accounts
+                      All paid via Thursday 23:59 CAT ERP / CSV
                     </p>
                   </div>
 
                   <div className="bg-white/5 border border-white/10 p-6 rounded-[2rem] flex flex-col justify-between">
                     <div>
                       <h3 className="text-xs font-black text-white uppercase tracking-wider mb-2 flex items-center gap-1.5">
-                        ⚙️ Compensation Policy
+                        ⚙️ Compensation Policy (Pricing Config − 5%)
                       </h3>
                       <ul className="space-y-1 text-[11px] font-semibold text-white/50">
                         <li className="flex justify-between">
-                          <span>Base fee:</span>
-                          <span className="text-white font-bold">R30.00 / delivery run</span>
+                          <span>OSM Base Fee (≤ 3 km):</span>
+                          <span className="text-white font-bold">{formatCurrency(effectiveRates.baseFee)} / order</span>
                         </li>
                         <li className="flex justify-between">
-                          <span>Batch extra rate:</span>
-                          <span className="text-white font-bold">+R15.00 / order (when N &gt; 1)</span>
+                          <span>Per KM Rate (&gt; 3 km):</span>
+                          <span className="text-white font-bold">+{formatCurrency(effectiveRates.perKmRate)} / km</span>
                         </li>
-                        <li className="flex justify-between flex-col gap-0.5 mt-2 pt-2 border-t border-white/5">
-                          <span className="text-white font-bold">Extra Distance Rate (+R{(businessSettings?.deliveryPerKmRate || 6).toFixed(2)}/km):</span>
-                          <span className="text-white/40 text-[10px] font-medium leading-normal block">
-                            For every kilometer exceeded past the 3.0 km baseline, the driver earns R{(businessSettings?.deliveryPerKmRate || 6).toFixed(2)} per kilometer (calculated proportionally, e.g., an extra 1.5 km adds R{((businessSettings?.deliveryPerKmRate || 6) * 1.5).toFixed(2)}).
-                          </span>
+                        <li className="flex justify-between">
+                          <span>Fallback Flat Fee:</span>
+                          <span className="text-white font-bold">{formatCurrency(effectiveRates.fallbackFee)} (no GPS)</span>
+                        </li>
+                        <li className="flex justify-between">
+                          <span>Platform Fee:</span>
+                          <span className="text-amber-400 font-bold">5% (Online 95% + 85% tips; COD 5% offset)</span>
                         </li>
                       </ul>
                     </div>
@@ -3217,7 +6542,7 @@ export default function AdminDashboard() {
                     <div className="text-center py-20 bg-white/5 border border-dashed border-white/10 rounded-[2rem]">
                       <span className="text-4xl">🛵</span>
                       <h3 className="text-lg font-bold text-white mt-4">No Driver Profiles Found</h3>
-                      <p className="text-white/40 text-sm max-w-xs mx-auto mt-1">Assign users the 'Driver' role in the Customers tab to register them here.</p>
+                      <p className="text-white/40 text-sm max-w-xs mx-auto mt-1">Assign users the 'Driver' role in Team Management to register them here.</p>
                     </div>
                   ) : (
                     driverPayoutData.map(({ driver, dueInfo }) => {
@@ -3233,7 +6558,12 @@ export default function AdminDashboard() {
                                 {driver.displayName?.slice(0, 2).toUpperCase() || 'DR'}
                               </div>
                               <div>
-                                <h3 className="text-xl font-black text-white uppercase italic">{driver.displayName || 'Unnamed Driver'}</h3>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <h3 className="text-xl font-black text-white uppercase italic">{driver.displayName || 'Unnamed Driver'}</h3>
+                                  <span className="px-2.5 py-0.5 rounded-full text-[9px] font-black uppercase bg-amber-500/15 border border-amber-500/30 text-amber-300">
+                                    Thursday ERP / CSV
+                                  </span>
+                                </div>
                                 <p className="text-xs text-white/40 font-bold mt-0.5">{driver.email || 'No Email'} • {driver.phone || 'No Phone'}</p>
                               </div>
                             </div>
@@ -3245,12 +6575,18 @@ export default function AdminDashboard() {
                                 <span className="text-[10px] text-white/40 font-bold uppercase block mt-0.5">
                                   {dueInfo.unpaidRunsCount} runs ({dueInfo.unpaidOrdersCount} orders) unpaid
                                 </span>
+                                {dueInfo.totalCodDeductionDue > 0 && (
+                                  <span className="text-[10px] text-amber-300 font-bold block mt-0.5">
+                                    COD 5% Offset: -{formatCurrency(dueInfo.totalCodDeductionDue)}
+                                    {dueInfo.carriedCodDebtBalance > 0 ? ` (${formatCurrency(dueInfo.carriedCodDebtBalance)} carried)` : ''}
+                                  </span>
+                                )}
                               </div>
 
-                              <div className="flex gap-3">
+                              <div className="flex flex-wrap gap-3">
                                 <button
                                   onClick={() => setExpandedDriverId(isExpanded ? null : driverUid)}
-                                  className="px-5 py-3 bg-white/5 border border-white/10 text-white rounded-xl font-black text-xs uppercase tracking-wider hover:bg-white/10 transition-all flex items-center gap-2"
+                                  className="px-5 py-3 bg-white/5 border border-white/10 text-white rounded-xl font-black text-xs uppercase tracking-wider hover:bg-white/10 transition-all flex items-center gap-2 cursor-pointer"
                                 >
                                   {isExpanded ? 'Hide Details' : 'View Deliveries'}
                                 </button>
@@ -3258,7 +6594,7 @@ export default function AdminDashboard() {
                                 <button
                                   disabled={dueInfo.totalDue === 0 || resettingDriverId === driverUid}
                                   onClick={() => handleResetDriverPayout(driverUid, driver.displayName || 'Driver')}
-                                  className="px-5 py-3 bg-red-600 disabled:opacity-40 text-white rounded-xl font-black text-xs uppercase tracking-widest hover:bg-red-500 disabled:hover:bg-red-600 transition-all flex items-center gap-2 shadow-lg shadow-red-900/20"
+                                  className="px-5 py-3 bg-red-600 disabled:opacity-40 text-white rounded-xl font-black text-xs uppercase tracking-widest hover:bg-red-500 disabled:hover:bg-red-600 transition-all flex items-center gap-2 shadow-lg shadow-red-900/20 cursor-pointer"
                                 >
                                   {resettingDriverId === driverUid ? (
                                     <>
@@ -3279,7 +6615,7 @@ export default function AdminDashboard() {
                           <div className="mt-4 pt-4 border-t border-white/5 grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
                             <div className="bg-[#111] p-4 rounded-2xl border border-white/5 space-y-2">
                               <span className="text-[10px] font-black uppercase tracking-widest text-primary block">
-                                📞 Contact & Details
+                                📞 Contact &amp; Payout Process
                               </span>
                               <div className="flex flex-col gap-1 text-white/70">
                                 <div className="flex justify-between">
@@ -3290,13 +6626,19 @@ export default function AdminDashboard() {
                                   <span>Email:</span>
                                   <span className="font-semibold text-white/50">{driver.email || 'N/A'}</span>
                                 </div>
+                                <div className="flex justify-between items-center pt-1">
+                                  <span>Payout Process:</span>
+                                  <span className="text-[10px] font-bold text-amber-400">
+                                    Thursday ERP / Capitec CSV (Weekly 23:59 CAT)
+                                  </span>
+                                </div>
                               </div>
                             </div>
 
                             <div className="bg-[#111] p-4 rounded-2xl border border-white/5 space-y-2">
                               <div className="flex justify-between items-center">
                                 <span className="text-[10px] font-black uppercase tracking-widest text-emerald-400 block">
-                                  🏦 Banking details for payout
+                                  🏦 Banking details for Thursday ERP / CSV
                                 </span>
                                 {driver.bankName ? (
                                   <span className="px-1.5 py-0.5 bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-[8px] font-black uppercase rounded">
@@ -3350,7 +6692,7 @@ export default function AdminDashboard() {
                                 ) : (
                                   <div className="space-y-4">
                                     {dueInfo.unpaidRuns.map((run, index) => (
-                                      <div key={run.id} className="bg-white/5 p-5 rounded-2xl border border-white/5 space-y-4">
+                                      <div key={run.id || `unpaid-run-${index}`} className="bg-white/5 p-5 rounded-2xl border border-white/5 space-y-4">
                                         <div className="flex justify-between items-start border-b border-white/5 pb-3">
                                           <div>
                                             <span className="text-xs font-black text-primary uppercase tracking-widest">Run #{dueInfo.unpaidRuns.length - index}</span>
@@ -3359,7 +6701,12 @@ export default function AdminDashboard() {
                                             </span>
                                           </div>
                                           <div className="text-right">
-                                            <span className="text-lg font-black text-white block">{formatCurrency(run.payout)}</span>
+                                            <span className={cn(
+                                              'text-lg font-black block',
+                                              run.payout < 0 ? 'text-amber-400' : 'text-white'
+                                            )}>
+                                              {run.payout < 0 ? `-${formatCurrency(Math.abs(run.payout))}` : formatCurrency(run.payout)}
+                                            </span>
                                             <span className="text-[9px] text-white/40 font-bold uppercase tracking-widest">
                                               Grouped Batch ({run.orders.length} order{run.orders.length > 1 ? 's' : ''})
                                             </span>
@@ -3369,36 +6716,42 @@ export default function AdminDashboard() {
                                         {/* Detailed Pricing Transparency Breakdown */}
                                         <div className="bg-white/[0.02] border border-white/5 rounded-2xl p-4 mb-4 grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs font-semibold text-white/70">
                                           <div className="space-y-1.5">
-                                            <span className="text-[9px] font-black uppercase text-white/40 tracking-widest block mb-1">Fee Breakdown</span>
+                                            <span className="text-[9px] font-black uppercase text-white/40 tracking-widest block mb-1">Fee Breakdown (Pricing Config)</span>
                                             <div className="flex justify-between">
-                                              <span className="text-white/50">Base fee (First 3km):</span>
+                                              <span className="text-white/50">OSM Base Fee (First 3km):</span>
                                               <span className="text-white font-bold">{formatCurrency(run.basePayout)}</span>
                                             </div>
-                                            {run.smallOrderDeduction > 0 && (
-                                              <div className="flex justify-between text-red-400">
-                                                <span>Small order deduction (&lt;R150):</span>
-                                                <span className="font-bold">-{formatCurrency(run.smallOrderDeduction)}</span>
-                                              </div>
-                                            )}
-                                            {(run as any).smallOrderBonus !== undefined && (run as any).smallOrderBonus > 0 && (
-                                              <div className="flex justify-between text-emerald-400">
-                                                <span>Small-Order Recovery Bonus:</span>
-                                                <span className="font-bold">+{formatCurrency((run as any).smallOrderBonus)}</span>
-                                              </div>
-                                            )}
-                                            {(run as any).premiumBonus !== undefined && (run as any).premiumBonus > 0 && (
-                                              <div className="flex justify-between text-emerald-400">
-                                                <span>Premium High-Volume Bonus:</span>
-                                                <span className="font-bold">+{formatCurrency((run as any).premiumBonus)}</span>
-                                              </div>
-                                            )}
                                             <div className="flex justify-between">
-                                              <span className="text-white/50">Extra distance payout:</span>
+                                              <span className="text-white/50">Extra Distance (&gt; 3km):</span>
                                               <span className="text-emerald-400 font-bold">+{formatCurrency(run.extraDistancePayout)}</span>
                                             </div>
+                                            <div className="flex justify-between border-t border-white/5 pt-1">
+                                              <span className="text-white/60">Gross Delivery Earnings:</span>
+                                              <span className="text-white font-bold">{formatCurrency(run.grossDeliveryEarnings)}</span>
+                                            </div>
+                                            <div className="flex justify-between text-amber-400">
+                                              <span>Platform Fee (5%):</span>
+                                              <span className="font-bold">-{formatCurrency(run.platformFee)}</span>
+                                            </div>
+                                            <div className="flex justify-between text-emerald-400">
+                                              <span>Net Delivery Pay (95%):</span>
+                                              <span className="font-bold">{formatCurrency(run.netDeliveryEarnings)}</span>
+                                            </div>
+                                            {run.customerTips !== undefined && run.customerTips > 0 && (
+                                              <div className="flex justify-between text-emerald-400">
+                                                <span>Customer Tips (85%):</span>
+                                                <span className="font-bold">+{formatCurrency(run.customerTips)}</span>
+                                              </div>
+                                            )}
+                                            {run.codPlatformDeduction > 0 && (
+                                              <div className="flex justify-between text-amber-400 border-t border-white/5 pt-1">
+                                                <span>COD 5% Platform Deduction ({run.codOrdersCount} COD):</span>
+                                                <span className="font-bold">-{formatCurrency(run.codPlatformDeduction)}</span>
+                                              </div>
+                                            )}
                                           </div>
                                           <div className="space-y-1.5 border-t sm:border-t-0 sm:border-l border-white/5 pt-3 sm:pt-0 sm:pl-4">
-                                            <span className="text-[9px] font-black uppercase text-white/40 tracking-widest block mb-1">Route & Paystack Share</span>
+                                            <span className="text-[9px] font-black uppercase text-white/40 tracking-widest block mb-1">Route &amp; Paystack Share</span>
                                             <div className="flex justify-between">
                                               <span className="text-white/50">Total OSM route:</span>
                                               <span className="text-white font-bold">{run.totalDistance} km</span>
@@ -3410,7 +6763,7 @@ export default function AdminDashboard() {
                                                   <span className="font-bold">{formatCurrency(run.paystackFeeTotal)}</span>
                                                 </div>
                                                 <div className="flex justify-between text-emerald-400">
-                                                  <span>Driver's share:</span>
+                                                  <span>Driver's Paystack share:</span>
                                                   <span className="font-extrabold">R0.00 (Excluded)</span>
                                                 </div>
                                               </>
@@ -3419,14 +6772,19 @@ export default function AdminDashboard() {
                                         </div>
 
                                         <div className="space-y-2">
-                                          {run.orders.map(order => (
-                                            <div key={order.id} className="p-3 bg-[#111] border border-white/5 rounded-xl flex justify-between items-center text-xs">
+                                          {run.orders.map((order, oIdx) => (
+                                            <div key={order.id || `run-order-${oIdx}`} className="p-3 bg-[#111] border border-white/5 rounded-xl flex justify-between items-center text-xs">
                                               <div>
                                                 <div className="flex items-center gap-2">
                                                   <span className="font-bold text-white/80">#{order.id.slice(-6).toUpperCase()}</span>
                                                   <span className="px-1.5 py-0.5 bg-primary/10 border border-primary/20 text-primary text-[9px] font-black uppercase rounded">
                                                     {order.restaurantName}
                                                   </span>
+                                                  {(order.paymentMethod === 'cod' || order.isCod) && (
+                                                    <span className="px-1.5 py-0.5 bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[9px] font-black uppercase rounded">
+                                                      COD
+                                                    </span>
+                                                  )}
                                                 </div>
                                                 <p className="font-semibold text-white/60 mt-1">Customer: {order.customerName} • {order.location.address}</p>
                                               </div>
@@ -3450,7 +6808,7 @@ export default function AdminDashboard() {
                                   </h4>
                                   <div className="grid grid-cols-1 gap-3">
                                     {dueInfo.paidRuns.map((run, index) => (
-                                      <div key={run.id} className="p-5 bg-white/5 rounded-2xl border border-white/5 opacity-80 hover:opacity-100 transition-opacity space-y-3">
+                                      <div key={run.id || `paid-run-${index}`} className="p-5 bg-white/5 rounded-2xl border border-white/5 opacity-80 hover:opacity-100 transition-opacity space-y-3">
                                         <div className="flex justify-between items-center">
                                           <div>
                                             <span className="text-xs font-black text-white/70 block">Payout Run #{dueInfo.paidRuns.length - index}</span>
@@ -3459,43 +6817,54 @@ export default function AdminDashboard() {
                                             </span>
                                           </div>
                                           <div className="text-right">
-                                            <span className="text-md font-black text-emerald-400 block">{formatCurrency(run.payout)}</span>
+                                            <span className={cn(
+                                              'text-md font-black block',
+                                              run.payout < 0 ? 'text-amber-400' : 'text-emerald-400'
+                                            )}>
+                                              {run.payout < 0 ? `-${formatCurrency(Math.abs(run.payout))}` : formatCurrency(run.payout)}
+                                            </span>
                                           </div>
                                         </div>
 
                                         {/* Detailed Pricing Transparency Breakdown */}
                                         <div className="bg-white/[0.02] border border-white/5 rounded-2xl p-4 grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs font-semibold text-white/50">
                                           <div className="space-y-1.5">
-                                            <span className="text-[9px] font-black uppercase text-white/30 tracking-widest block mb-1">Fee Breakdown</span>
+                                            <span className="text-[9px] font-black uppercase text-white/30 tracking-widest block mb-1">Fee Breakdown (Pricing Config)</span>
                                             <div className="flex justify-between">
-                                              <span>Base fee (First 3km):</span>
+                                              <span>OSM Base Fee (First 3km):</span>
                                               <span className="text-white/70 font-bold">{formatCurrency(run.basePayout)}</span>
                                             </div>
-                                            {run.smallOrderDeduction > 0 && (
-                                              <div className="flex justify-between text-red-400/80">
-                                                <span>Small order deduction (&lt;R150):</span>
-                                                <span className="font-bold">-{formatCurrency(run.smallOrderDeduction)}</span>
-                                              </div>
-                                            )}
-                                            {(run as any).smallOrderBonus !== undefined && (run as any).smallOrderBonus > 0 && (
-                                              <div className="flex justify-between text-emerald-400/80">
-                                                <span>Small-Order Recovery Bonus:</span>
-                                                <span className="font-bold">+{formatCurrency((run as any).smallOrderBonus)}</span>
-                                              </div>
-                                            )}
-                                            {(run as any).premiumBonus !== undefined && (run as any).premiumBonus > 0 && (
-                                              <div className="flex justify-between text-emerald-400/80">
-                                                <span>Premium High-Volume Bonus:</span>
-                                                <span className="font-bold">+{formatCurrency((run as any).premiumBonus)}</span>
-                                              </div>
-                                            )}
                                             <div className="flex justify-between">
-                                              <span>Extra distance payout:</span>
+                                              <span>Extra Distance (&gt; 3km):</span>
                                               <span className="text-emerald-400/80 font-bold">+{formatCurrency(run.extraDistancePayout)}</span>
                                             </div>
+                                            <div className="flex justify-between border-t border-white/5 pt-1">
+                                              <span>Gross Delivery Earnings:</span>
+                                              <span className="text-white/70 font-bold">{formatCurrency(run.grossDeliveryEarnings)}</span>
+                                            </div>
+                                            <div className="flex justify-between text-amber-400/80">
+                                              <span>Platform Fee (5%):</span>
+                                              <span className="font-bold">-{formatCurrency(run.platformFee)}</span>
+                                            </div>
+                                            <div className="flex justify-between text-emerald-400/80">
+                                              <span>Net Delivery Pay (95%):</span>
+                                              <span className="font-bold">{formatCurrency(run.netDeliveryEarnings)}</span>
+                                            </div>
+                                            {run.customerTips !== undefined && run.customerTips > 0 && (
+                                              <div className="flex justify-between text-emerald-400/80">
+                                                <span>Customer Tips (85%):</span>
+                                                <span className="font-bold">+{formatCurrency(run.customerTips)}</span>
+                                              </div>
+                                            )}
+                                            {run.codPlatformDeduction > 0 && (
+                                              <div className="flex justify-between text-amber-400/80 border-t border-white/5 pt-1">
+                                                <span>COD 5% Platform Deduction ({run.codOrdersCount} COD):</span>
+                                                <span className="font-bold">-{formatCurrency(run.codPlatformDeduction)}</span>
+                                              </div>
+                                            )}
                                           </div>
                                           <div className="space-y-1.5 border-t sm:border-t-0 sm:border-l border-white/5 pt-3 sm:pt-0 sm:pl-4">
-                                            <span className="text-[9px] font-black uppercase text-white/30 tracking-widest block mb-1">Route & Paystack Share</span>
+                                            <span className="text-[9px] font-black uppercase text-white/30 tracking-widest block mb-1">Route &amp; Paystack Share</span>
                                             <div className="flex justify-between">
                                               <span>Total OSM route:</span>
                                               <span className="text-white/70 font-bold">{run.totalDistance} km</span>
@@ -3507,7 +6876,7 @@ export default function AdminDashboard() {
                                                   <span className="font-bold">{formatCurrency(run.paystackFeeTotal)}</span>
                                                 </div>
                                                 <div className="flex justify-between text-emerald-400/80">
-                                                  <span>Driver's share:</span>
+                                                  <span>Driver's Paystack share:</span>
                                                   <span className="font-extrabold">R0.00 (Excluded)</span>
                                                 </div>
                                               </>
@@ -3540,6 +6909,26 @@ export default function AdminDashboard() {
 
         return (
           <div className="space-y-8">
+            {refundFeedbackBanner && (
+              <div className={cn(
+                "p-4 rounded-2xl border flex items-center justify-between gap-3 text-xs font-bold",
+                refundFeedbackBanner.type === 'success'
+                  ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                  : "bg-red-50 border-red-200 text-red-700"
+              )}>
+                <div className="flex items-center gap-2">
+                  {refundFeedbackBanner.type === 'success' ? <CheckCircle size={16} /> : <TriangleAlert size={16} />}
+                  <span>{refundFeedbackBanner.text}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setRefundFeedbackBanner(null)}
+                  className="p-1 hover:bg-black/5 rounded-lg cursor-pointer"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            )}
             <div className="space-y-4">
               <div className="flex items-center gap-2 border-b border-stone-100 pb-1">
                 <button 
@@ -3580,8 +6969,16 @@ export default function AdminDashboard() {
                           </div>
                           
                           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                            {pendingOrders.map(alert => (
-                              <div key={alert.id} className="bg-white p-6 rounded-3xl border border-red-200 shadow-sm relative overflow-hidden">
+                            {pendingOrders.map((alert, aIdx) => {
+                              const matchingOrder = orders.find(o => o.id === alert.orderId);
+                              const canRefundInApp = Boolean(
+                                matchingOrder &&
+                                matchingOrder.paymentMethod === 'online' &&
+                                matchingOrder.paystackReference &&
+                                !['pending', 'processing', 'processed'].includes((matchingOrder.refundStatus || '').toLowerCase())
+                              );
+                              return (
+                              <div key={alert.id || `pending-alert-${aIdx}`} className="bg-white p-6 rounded-3xl border border-red-200 shadow-sm relative overflow-hidden">
                                 <div className="absolute top-0 right-0 p-3 bg-red-50 rounded-bl-2xl text-[10px] font-black text-red-600 uppercase tracking-tighter">
                                   Cancellation Alert
                                 </div>
@@ -3610,15 +7007,25 @@ export default function AdminDashboard() {
                                   </div>
                                 </div>
 
-                                <div className="flex gap-2">
-                                  <a 
-                                    href="https://dashboard.paystack.com/#/transactions" 
-                                    target="_blank" 
-                                    rel="noopener noreferrer"
-                                    className="flex-1 bg-primary text-white py-3 rounded-xl font-bold text-xs flex items-center justify-center gap-2"
-                                  >
-                                    <CreditCard size={14} /> Open Paystack
-                                  </a>
+                                <div className="flex flex-wrap gap-2">
+                                  {canRefundInApp && matchingOrder ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => openPaystackRefundModal(matchingOrder, alert.id)}
+                                      className="flex-1 bg-red-600 hover:bg-red-700 text-white py-3 px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer"
+                                    >
+                                      <RotateCcw size={14} /> Refund via Paystack
+                                    </button>
+                                  ) : (
+                                    <a 
+                                      href="https://dashboard.paystack.com/#/transactions" 
+                                      target="_blank" 
+                                      rel="noopener noreferrer"
+                                      className="flex-1 bg-primary text-white py-3 px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-2"
+                                    >
+                                      <CreditCard size={14} /> Open Paystack
+                                    </a>
+                                  )}
                                   <button 
                                     disabled={loadingAlertId === alert.id}
                                     onClick={async () => {
@@ -3649,7 +7056,7 @@ export default function AdminDashboard() {
                                       }
                                     }}
                                     className={cn(
-                                      "flex-1 py-3 rounded-xl font-bold text-xs flex items-center justify-center gap-2 transition-all",
+                                      "flex-1 py-3 px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer",
                                       loadingAlertId === `confirm_${alert.id}` 
                                         ? "bg-orange-100 text-orange-700 border border-orange-200"
                                         : "bg-green-50 text-green-700 border border-green-200 hover:bg-green-100",
@@ -3663,11 +7070,12 @@ export default function AdminDashboard() {
                                     ) : (
                                       <CheckCircle size={14} />
                                     )}
-                                    {loadingAlertId === `confirm_${alert.id}` ? "Confirm Refund?" : "Mark Refunded"}
+                                    {loadingAlertId === `confirm_${alert.id}` ? "Confirm Resolved?" : "Mark Resolved Manually"}
                                   </button>
                                 </div>
                               </div>
-                            ))}
+                            );
+                            })}
                           </div>
                         </div>
                       )}
@@ -3682,8 +7090,8 @@ export default function AdminDashboard() {
                           </div>
 
                           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                            {pendingAdRefunds.map(ad => (
-                              <div key={ad.id} className="bg-white p-6 rounded-3xl border border-amber-200 shadow-sm relative overflow-hidden flex flex-col justify-between">
+                            {pendingAdRefunds.map((ad, adIdx) => (
+                              <div key={ad.id || `pending-ad-${adIdx}`} className="bg-white p-6 rounded-3xl border border-amber-200 shadow-sm relative overflow-hidden flex flex-col justify-between">
                                 <div className="absolute top-0 right-0 p-3 bg-amber-50 rounded-bl-2xl text-[10px] font-black text-amber-600 uppercase tracking-tighter">
                                   Ad Banner Refund
                                 </div>
@@ -3795,10 +7203,10 @@ export default function AdminDashboard() {
                         <div className="space-y-4">
                           <h3 className="text-lg font-bold text-text-dim">Resolved Order Refunds</h3>
                           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                            {resolvedOrders.map(alert => (
-                              <div key={alert.id} className="bg-white p-6 rounded-3xl border border-stone-200 shadow-sm relative opacity-75 grayscale hover:grayscale-0 transition-all">
+                            {resolvedOrders.map((alert, aIdx) => (
+                              <div key={alert.id || `res-alert-${aIdx}`} className="bg-white p-6 rounded-3xl border border-stone-200 shadow-sm relative opacity-75 grayscale hover:grayscale-0 transition-all">
                                 <div className="absolute top-0 right-0 p-3 bg-green-50 rounded-bl-2xl text-[10px] font-black text-green-600 uppercase tracking-tighter">
-                                  Resolved
+                                  {alert.refundStatus ? `Paystack: ${alert.refundStatus}` : 'Resolved'}
                                 </div>
                                 <div className="flex items-center gap-4 mb-4">
                                   <div className="w-12 h-12 bg-green-100 text-green-600 rounded-2xl flex items-center justify-center shrink-0">
@@ -3817,12 +7225,18 @@ export default function AdminDashboard() {
                                   </div>
                                   <div className="flex justify-between text-sm">
                                     <span className="text-text-dim">Refund Amount:</span>
-                                    <span className="font-bold text-stone-600">{formatCurrency(alert.totalAmount)}</span>
+                                    <span className="font-bold text-stone-600">{formatCurrency(alert.refundAmount ?? alert.totalAmount)}</span>
                                   </div>
                                   <div className="flex justify-between text-sm">
                                     <span className="text-text-dim">Paystack Ref:</span>
                                     <span className="font-mono text-[11px] font-bold bg-stone-100 px-2 rounded">{alert.paystackReference}</span>
                                   </div>
+                                  {typeof alert.refundRestaurantDebtCharged === 'number' && alert.refundRestaurantDebtCharged > 0 && (
+                                    <div className="flex justify-between text-xs pt-2 border-t border-stone-100 text-indigo-700 font-bold">
+                                      <span>Restaurant Recovery Queued:</span>
+                                      <span>{formatCurrency(alert.refundRestaurantDebtCharged)}</span>
+                                    </div>
+                                  )}
                                 </div>
                               </div>
                             ))}
@@ -3834,8 +7248,8 @@ export default function AdminDashboard() {
                         <div className="space-y-4 pt-6 border-t border-stone-100">
                           <h3 className="text-lg font-bold text-text-dim">Resolved Promotional Ad Refunds</h3>
                           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                            {resolvedAdRefunds.map(ad => (
-                              <div key={ad.id} className="bg-white p-6 rounded-3xl border border-stone-200 shadow-sm relative opacity-75 grayscale hover:grayscale-0 transition-all">
+                            {resolvedAdRefunds.map((ad, adIdx) => (
+                              <div key={ad.id || `res-ad-${adIdx}`} className="bg-white p-6 rounded-3xl border border-stone-200 shadow-sm relative opacity-75 grayscale hover:grayscale-0 transition-all">
                                 <div className="absolute top-0 right-0 p-3 bg-green-50 rounded-bl-2xl text-[10px] font-black text-green-600 uppercase tracking-tighter">
                                   Resolved
                                 </div>
@@ -4072,6 +7486,141 @@ export default function AdminDashboard() {
                 </div>
 
                 <div className="border-t border-stone-200 pt-5 space-y-4">
+                  {/* Owner-Exclusive (236lack@gmail.com) Google Drive OAuth Authorization */}
+                  {(() => {
+                    const isOwnerDriveUser = isOwnerArchiveAccount(user?.email);
+                    const pendingRestaurants = restaurants.filter(isRestaurantContractPendingDrive);
+                    const pendingDrivers = driverAgreements.filter(isDriverAgreementPendingDrive);
+                    const pendingSeniorAdmins = signedSeniorContracts.filter(isSeniorAdminContractPendingDrive);
+                    const totalPendingContracts =
+                      pendingRestaurants.length + pendingDrivers.length + pendingSeniorAdmins.length;
+
+                    const ensureOwnerToken = async (): Promise<string | null> => {
+                      if (!isOwnerDriveUser) {
+                        setDriveArchiveFeedback({
+                          type: 'error',
+                          text: `Only ${OWNER_ARCHIVE_EMAIL} can authorize Google Drive archival.`
+                        });
+                        return null;
+                      }
+                      const existing = getInMemoryOwnerDriveToken();
+                      if (existing) return existing;
+                      const authRes = await authorizeOwnerGoogleDrive();
+                      if (!authRes.token) {
+                        setDriveArchiveFeedback({
+                          type: 'error',
+                          text: authRes.error || `Please authorize ${OWNER_ARCHIVE_EMAIL} to save contracts to Google Drive.`
+                        });
+                        return null;
+                      }
+                      return authRes.token;
+                    };
+
+                    return (
+                      <div className="p-4 bg-teal-50 border border-teal-200 rounded-2xl space-y-3">
+                        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+                          <div className="space-y-1">
+                            <h4 className="text-xs font-black uppercase text-teal-800 flex items-center gap-1.5">
+                              <Folder size={14} /> Owner Google Drive Authorization ({OWNER_ARCHIVE_EMAIL})
+                            </h4>
+                            <p className="text-[11px] text-teal-700 font-medium">
+                              {!isOwnerDriveUser
+                                ? `Signed contracts from partners, drivers, and admins are safely stored in Firestore and archived exclusively into ${OWNER_ARCHIVE_EMAIL}'s Google Drive.`
+                                : hasOwnerDriveToken
+                                  ? `Authorized as ${OWNER_ARCHIVE_EMAIL}. Contracts can be saved directly to your Google Drive.`
+                                  : `Authorize ${OWNER_ARCHIVE_EMAIL} to archive signed contracts directly into your Google Drive.`}
+                            </p>
+                          </div>
+
+                          {isOwnerDriveUser && (
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  setDriveArchiveFeedback(null);
+                                  const res = await authorizeOwnerGoogleDrive();
+                                  if (res.token) {
+                                    setDriveArchiveFeedback({
+                                      type: 'success',
+                                      text: `Google Drive authorized for ${OWNER_ARCHIVE_EMAIL}.`
+                                    });
+                                  } else if (res.error) {
+                                    setDriveArchiveFeedback({ type: 'error', text: res.error });
+                                  }
+                                }}
+                                className="h-10 px-4 bg-white hover:bg-stone-100 text-[#1f1f1f] border border-[#747775]/40 rounded-xl text-xs font-semibold transition-all flex items-center gap-2 shrink-0 cursor-pointer shadow-sm"
+                              >
+                                <svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" className="w-4 h-4 shrink-0">
+                                  <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
+                                  <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
+                                  <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
+                                  <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
+                                </svg>
+                                <span>{hasOwnerDriveToken ? 'Re-authorize Google Drive' : 'Authorize Google Drive'}</span>
+                              </button>
+
+                              {totalPendingContracts > 0 && (
+                                <button
+                                  type="button"
+                                  disabled={isArchivingAllContracts}
+                                  onClick={async () => {
+                                    setDriveArchiveFeedback(null);
+                                    setIsArchivingAllContracts(true);
+                                    try {
+                                      const token = await ensureOwnerToken();
+                                      if (!token) return;
+                                      const result = await archiveAllPendingContractsToOwnerDrive({
+                                        pendingRestaurants,
+                                        pendingDrivers,
+                                        pendingSeniorAdmins,
+                                        token,
+                                        masterFolderId: businessSettings?.adminDriveFolderId || DEFAULT_ADMIN_DRIVE_FOLDER_ID
+                                      });
+                                      if (result.authExpired) {
+                                        setDriveArchiveFeedback({
+                                          type: 'error',
+                                          text: 'Google Drive session expired. Please authorize again.'
+                                        });
+                                      } else if (result.failedCount > 0) {
+                                        setDriveArchiveFeedback({
+                                          type: 'error',
+                                          text: `Archived ${result.archivedCount} contract(s); ${result.failedCount} failed (${result.errors[0] || ''}).`
+                                        });
+                                      } else {
+                                        setDriveArchiveFeedback({
+                                          type: 'success',
+                                          text: `Archived ${result.archivedCount} signed contract(s) to ${OWNER_ARCHIVE_EMAIL}'s Google Drive.`
+                                        });
+                                      }
+                                    } finally {
+                                      setIsArchivingAllContracts(false);
+                                    }
+                                  }}
+                                  className="h-10 px-4 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-black transition-all flex items-center gap-1.5 cursor-pointer shadow-sm disabled:opacity-50"
+                                >
+                                  {isArchivingAllContracts ? <Loader2 size={14} className="animate-spin" /> : <Upload size={14} />}
+                                  <span>Archive All Pending ({totalPendingContracts})</span>
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        {driveArchiveFeedback && (
+                          <div
+                            className={`px-3 py-2 rounded-xl text-xs font-semibold border ${
+                              driveArchiveFeedback.type === 'success'
+                                ? 'bg-emerald-100 border-emerald-300 text-emerald-800'
+                                : 'bg-red-100 border-red-300 text-red-800'
+                            }`}
+                          >
+                            {driveArchiveFeedback.text}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
                   <div>
                     <label className="block text-[10px] font-black text-stone-400 uppercase tracking-widest mb-1.5">Backup Google Drive Folder ID</label>
                     <input 
@@ -4119,6 +7668,507 @@ export default function AdminDashboard() {
                 </div>
               </div>
             </div>
+
+            {/* Signed Restaurant & Merchant Agreements Repository */}
+            <div className="bg-stone-900 text-white p-6 sm:p-8 rounded-[2rem] border border-teal-500/30 shadow-2xl space-y-5">
+              <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-teal-500/20 pb-4">
+                <div className="flex items-center gap-3">
+                  <div className="w-11 h-11 rounded-2xl bg-teal-500/20 border border-teal-500/30 flex items-center justify-center text-teal-400 shrink-0">
+                    <Store size={22} />
+                  </div>
+                  <div>
+                    <span className="px-2.5 py-0.5 bg-teal-500/20 text-teal-300 border border-teal-500/30 text-[9px] font-black uppercase tracking-widest rounded-full">
+                      Merchant Contracts • Saved to {OWNER_ARCHIVE_EMAIL}
+                    </span>
+                    <h3 className="font-extrabold text-lg text-white mt-1">
+                      Signed Restaurant & Informal Merchant Agreements
+                    </h3>
+                  </div>
+                </div>
+              </div>
+
+              {(() => {
+                const signedRestaurants = restaurants.filter((r) => Boolean(r.contractAccepted));
+                if (signedRestaurants.length === 0) {
+                  return (
+                    <div className="p-6 text-center bg-white/5 border border-white/10 rounded-2xl text-stone-400 text-xs">
+                      No restaurant agreements have been signed yet. Partners sign without connecting Google Drive, and contracts queue here for {OWNER_ARCHIVE_EMAIL}.
+                    </div>
+                  );
+                }
+
+                return (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    {signedRestaurants.map((rest) => {
+                      const isPending = isRestaurantContractPendingDrive(rest);
+                      const isWorking = archivingContractKey === `rest_${rest.id}`;
+                      return (
+                        <div key={rest.id} className="bg-black/60 border border-white/10 rounded-2xl p-4 space-y-3 flex flex-col justify-between">
+                          <div className="space-y-1.5">
+                            <div className="flex items-start justify-between gap-2">
+                              <div>
+                                <h4 className="text-sm font-extrabold text-white">{rest.name}</h4>
+                                <p className="text-[11px] text-stone-400">
+                                  Signee: {rest.contractRepresentativeName || 'Authorized Representative'} ({rest.contractRepresentativeTitle || 'Owner'})
+                                </p>
+                              </div>
+                              <span className={`px-2 py-0.5 text-[10px] font-extrabold rounded-lg uppercase shrink-0 border ${
+                                isPending
+                                  ? 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+                                  : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
+                              }`}>
+                                {isPending ? 'Pending Drive' : 'Archived'}
+                              </span>
+                            </div>
+                            <p className="text-[10px] text-stone-500 font-mono">
+                              Signed: {rest.contractAcceptedAt ? new Date(rest.contractAcceptedAt).toLocaleString() : 'Recorded'}
+                            </p>
+                          </div>
+
+                          <div className="flex flex-wrap gap-2 pt-2 border-t border-white/10">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSelectedContractModalDoc({
+                                  name: rest.name,
+                                  idNumber: rest.contractRepresentativeName || 'Merchant Signee',
+                                  signedAt: rest.contractAcceptedAt,
+                                  contractText: rest.contractText || buildRestaurantContractFallbackText(rest),
+                                  driveWebViewLink: rest.contractDriveFileUrl || null
+                                })
+                              }
+                              className="flex-1 py-2 px-3 bg-white/10 hover:bg-white/20 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                            >
+                              <FileText size={13} /> View Text
+                            </button>
+
+                            {rest.contractDriveFileUrl ? (
+                              <a
+                                href={rest.contractDriveFileUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="flex-1 py-2 px-3 bg-emerald-600/25 hover:bg-emerald-600/35 text-emerald-300 border border-emerald-500/40 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5"
+                              >
+                                <ExternalLink size={13} /> Open in Drive
+                              </a>
+                            ) : isOwnerArchiveAccount(user?.email) ? (
+                              <button
+                                type="button"
+                                disabled={isWorking}
+                                onClick={async () => {
+                                  setArchivingContractKey(`rest_${rest.id}`);
+                                  setDriveArchiveFeedback(null);
+                                  try {
+                                    let token = getInMemoryOwnerDriveToken();
+                                    if (!token) {
+                                      const authRes = await authorizeOwnerGoogleDrive();
+                                      token = authRes.token;
+                                      if (!token) {
+                                        setDriveArchiveFeedback({ type: 'error', text: authRes.error || 'Authorization required.' });
+                                        return;
+                                      }
+                                    }
+                                    const res = await archiveRestaurantContractToOwnerDrive(
+                                      rest,
+                                      token,
+                                      businessSettings?.adminDriveFolderId || DEFAULT_ADMIN_DRIVE_FOLDER_ID
+                                    );
+                                    if (res.success) {
+                                      setDriveArchiveFeedback({ type: 'success', text: `Saved ${rest.name} contract to ${OWNER_ARCHIVE_EMAIL} Drive.` });
+                                    } else {
+                                      setDriveArchiveFeedback({ type: 'error', text: res.error || 'Archive failed.' });
+                                    }
+                                  } finally {
+                                    setArchivingContractKey(null);
+                                  }
+                                }}
+                                className="flex-1 py-2 px-3 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                              >
+                                {isWorking ? <Loader2 size={13} className="animate-spin" /> : <Upload size={13} />}
+                                Save to My Drive
+                              </button>
+                            ) : null}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
+            </div>
+
+            {/* Signed Driver Contractor Agreements Repository */}
+            <div className="bg-stone-900 text-white p-6 sm:p-8 rounded-[2rem] border border-blue-500/30 shadow-2xl space-y-5">
+              <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-blue-500/20 pb-4">
+                <div className="flex items-center gap-3">
+                  <div className="w-11 h-11 rounded-2xl bg-blue-500/20 border border-blue-500/30 flex items-center justify-center text-blue-400 shrink-0">
+                    <Truck size={22} />
+                  </div>
+                  <div>
+                    <span className="px-2.5 py-0.5 bg-blue-500/20 text-blue-300 border border-blue-500/30 text-[9px] font-black uppercase tracking-widest rounded-full">
+                      Driver Contracts • Saved to {OWNER_ARCHIVE_EMAIL}
+                    </span>
+                    <h3 className="font-extrabold text-lg text-white mt-1">
+                      Signed Driver Independent Contractor Agreements
+                    </h3>
+                  </div>
+                </div>
+              </div>
+
+              {(() => {
+                const signedDrivers = driverAgreements.filter((d) => Boolean(d.fullName || d.driverId));
+                if (signedDrivers.length === 0) {
+                  return (
+                    <div className="p-6 text-center bg-white/5 border border-white/10 rounded-2xl text-stone-400 text-xs">
+                      No driver agreements have been signed yet. Drivers sign inside their portal and contracts queue here for {OWNER_ARCHIVE_EMAIL}.
+                    </div>
+                  );
+                }
+
+                return (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    {signedDrivers.map((drv) => {
+                      const isPending = isDriverAgreementPendingDrive(drv);
+                      const isWorking = archivingContractKey === `drv_${drv.id}`;
+                      return (
+                        <div key={drv.id} className="bg-black/60 border border-white/10 rounded-2xl p-4 space-y-3 flex flex-col justify-between">
+                          <div className="space-y-1.5">
+                            <div className="flex items-start justify-between gap-2">
+                              <div>
+                                <h4 className="text-sm font-extrabold text-white">{drv.fullName || 'Driver'}</h4>
+                                <p className="text-[11px] text-stone-400">
+                                  ID: <span className="font-mono">{drv.saIdNumber || 'N/A'}</span> • {drv.phone || drv.driverEmail || drv.driverId}
+                                </p>
+                              </div>
+                              <span className={`px-2 py-0.5 text-[10px] font-extrabold rounded-lg uppercase shrink-0 border ${
+                                isPending
+                                  ? 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+                                  : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
+                              }`}>
+                                {isPending ? 'Pending Drive' : 'Archived'}
+                              </span>
+                            </div>
+                            <p className="text-[10px] text-stone-500 font-mono">
+                              Signed: {drv.acceptedAt ? new Date(drv.acceptedAt).toLocaleString() : 'Recorded'}
+                            </p>
+                          </div>
+
+                          <div className="flex flex-wrap gap-2 pt-2 border-t border-white/10">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSelectedContractModalDoc({
+                                  name: drv.fullName || 'Driver Agreement',
+                                  idNumber: drv.saIdNumber || 'Recorded',
+                                  signedAt: drv.acceptedAt,
+                                  contractText: drv.agreementText || buildDriverAgreementFallbackText(drv),
+                                  driveWebViewLink: drv.driveWebViewLink || null
+                                })
+                              }
+                              className="flex-1 py-2 px-3 bg-white/10 hover:bg-white/20 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                            >
+                              <FileText size={13} /> View Text
+                            </button>
+
+                            {drv.driveWebViewLink ? (
+                              <a
+                                href={drv.driveWebViewLink}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="flex-1 py-2 px-3 bg-emerald-600/25 hover:bg-emerald-600/35 text-emerald-300 border border-emerald-500/40 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5"
+                              >
+                                <ExternalLink size={13} /> Open in Drive
+                              </a>
+                            ) : isOwnerArchiveAccount(user?.email) ? (
+                              <button
+                                type="button"
+                                disabled={isWorking}
+                                onClick={async () => {
+                                  setArchivingContractKey(`drv_${drv.id}`);
+                                  setDriveArchiveFeedback(null);
+                                  try {
+                                    let token = getInMemoryOwnerDriveToken();
+                                    if (!token) {
+                                      const authRes = await authorizeOwnerGoogleDrive();
+                                      token = authRes.token;
+                                      if (!token) {
+                                        setDriveArchiveFeedback({ type: 'error', text: authRes.error || 'Authorization required.' });
+                                        return;
+                                      }
+                                    }
+                                    const res = await archiveDriverContractToOwnerDrive(
+                                      drv,
+                                      token,
+                                      businessSettings?.adminDriveFolderId || DEFAULT_ADMIN_DRIVE_FOLDER_ID
+                                    );
+                                    if (res.success) {
+                                      setDriveArchiveFeedback({ type: 'success', text: `Saved ${drv.fullName || 'Driver'} agreement to ${OWNER_ARCHIVE_EMAIL} Drive.` });
+                                    } else {
+                                      setDriveArchiveFeedback({ type: 'error', text: res.error || 'Archive failed.' });
+                                    }
+                                  } finally {
+                                    setArchivingContractKey(null);
+                                  }
+                                }}
+                                className="flex-1 py-2 px-3 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                              >
+                                {isWorking ? <Loader2 size={13} className="animate-spin" /> : <Upload size={13} />}
+                                Save to My Drive
+                              </button>
+                            ) : null}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
+            </div>
+
+            {/* Executed Senior Admin Contracts Archival Repository */}
+            <div className="bg-stone-900 text-white p-6 sm:p-8 rounded-[2rem] border border-amber-500/30 shadow-2xl space-y-6">
+              <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-amber-500/20 pb-5">
+                <div className="flex items-center gap-3">
+                  <div className="w-11 h-11 rounded-2xl bg-amber-500/20 border border-amber-500/30 flex items-center justify-center text-amber-400 shrink-0">
+                    <ShieldCheck size={24} />
+                  </div>
+                  <div>
+                    <span className="px-2.5 py-0.5 bg-amber-500/20 text-amber-400 border border-amber-500/30 text-[9px] font-black uppercase tracking-widest rounded-full">
+                      Legal Compliance & Archival Records
+                    </span>
+                    <h3 className="font-extrabold text-lg text-white mt-1">
+                      Executed Senior Admin Interactive Contracts Archive
+                    </h3>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {signedSeniorContracts.some(c => (c.name === 'Senior Admin' && (!c.signedAt || !c.contractText)) || !c.email) && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const invalidDocs = signedSeniorContracts.filter(c => (c.name === 'Senior Admin' && (!c.signedAt || !c.contractText)) || !c.email || c.status === 'EMPTY');
+                        if (confirm(`Purge ${invalidDocs.length} empty placeholder "Senior Admin" record(s) from Firestore?`)) {
+                          for (const docToDel of invalidDocs) {
+                            try {
+                              await deleteDoc(doc(db, 'signedSeniorAdminContracts', docToDel.id));
+                            } catch (err) {
+                              console.warn('Purge error:', err);
+                            }
+                          }
+                          alert('Empty placeholder records successfully purged!');
+                        }
+                      }}
+                      className="px-3 py-2 bg-red-500/20 hover:bg-red-500/30 text-red-300 border border-red-500/40 rounded-xl font-bold text-xs transition-all flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Trash2 size={14} /> Purge Empty Records
+                    </button>
+                  )}
+
+                  {businessSettings?.adminDriveFolderId && (
+                    <a
+                      href={`https://drive.google.com/drive/folders/${businessSettings.adminDriveFolderId}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-4 py-2.5 bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 rounded-xl font-bold text-xs transition-all flex items-center gap-2 shrink-0"
+                    >
+                      <Folder size={16} /> Open Google Drive Backup Folder ↗
+                    </a>
+                  )}
+                </div>
+              </div>
+
+              <p className="text-xs text-stone-300 leading-relaxed">
+                Whenever senior administrators sign the Interactive Senior Admin & Shareholder Agreement, an executed copy is legally recorded under South African law (ECTA Act 25 of 2002) in Firestore and queued for archival in {OWNER_ARCHIVE_EMAIL}'s Google Drive. Below are all senior admin signatures and their current Google Drive backup status:
+              </p>
+
+              {/* List of Signed Senior Admin Contracts */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
+                {(() => {
+                  const validSignedContracts = signedSeniorContracts.filter((contract) => {
+                    if (!contract) return false;
+                    const name = (contract.name || '').trim();
+                    const email = (contract.email || '').trim();
+                    if (name === 'Senior Admin' && (!contract.signedAt || !contract.contractText || !email)) return false;
+                    if (!email && name === 'Senior Admin') return false;
+                    if (!email && !name) return false;
+                    if (contract.status === 'EMPTY') return false;
+                    return true;
+                  });
+
+                  if (validSignedContracts.length === 0) {
+                    return (
+                      <div className="col-span-full p-8 text-center bg-white/5 border border-white/10 rounded-2xl text-stone-400 text-xs space-y-2">
+                        <p className="font-bold text-amber-400">No external Senior Admin signed contracts recorded in Firestore yet.</p>
+                        <p className="text-[11px] text-stone-400">
+                          When a Senior Admin (Frans, Bongani, Linda, etc.) logs in and signs the contract, their signed document will appear here automatically with direct Google Drive links and backup buttons.
+                        </p>
+                      </div>
+                    );
+                  }
+
+                  return validSignedContracts.map((contract) => {
+                    const isResyncing = resyncingContractUid === contract.id;
+                    const matchedUser = customers.find((u: any) => u.uid === contract.id || u.uid === contract.uid || u.email === contract.email);
+                    const cardDisplayName = (contract.name && contract.name !== 'Senior Admin') 
+                      ? contract.name 
+                      : (matchedUser && (matchedUser.firstName || matchedUser.lastName) ? `${matchedUser.firstName || ''} ${matchedUser.lastName || ''}`.trim() : '')
+                      || (contract.email?.includes('frans') ? 'Frans Sibiya' : contract.email?.includes('bongani') ? 'Bongani Sithole' : contract.email?.includes('linda') || contract.email?.includes('236lack') ? 'Linda Mabuya' : 'Senior Admin');
+
+                    return (
+                      <div key={contract.id} className="bg-black/60 border border-white/10 rounded-2xl p-5 space-y-4 shadow-lg hover:border-amber-500/40 transition-all flex flex-col justify-between">
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-2.5">
+                            <div>
+                              <h4 className="text-sm font-extrabold text-white flex items-center gap-1.5">
+                                <span>{cardDisplayName}</span>
+                              </h4>
+                              <p className="text-[11px] text-stone-400 font-medium">{contract.email}</p>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <span className="px-2.5 py-1 bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 text-[10px] font-extrabold rounded-lg uppercase tracking-wider shrink-0">
+                                EXECUTED
+                              </span>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  if (confirm(`Remove contract record for ${cardDisplayName} from Firestore?`)) {
+                                    try {
+                                      await deleteDoc(doc(db, 'signedSeniorAdminContracts', contract.id));
+                                      alert('Contract record removed.');
+                                    } catch (err: any) {
+                                      alert('Delete failed: ' + (err?.message || err));
+                                    }
+                                  }
+                                }}
+                                className="p-1.5 text-stone-400 hover:text-red-400 hover:bg-white/10 rounded-lg transition-all cursor-pointer"
+                                title="Delete Record"
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2 text-[11px] pt-1">
+                            <div className="bg-white/5 p-2.5 rounded-xl border border-white/5">
+                              <span className="text-stone-400 text-[9px] uppercase font-bold block">SA ID Number</span>
+                              <strong className="text-amber-300 font-mono font-bold">{contract.idNumber || 'N/A'}</strong>
+                            </div>
+                            <div className="bg-white/5 p-2.5 rounded-xl border border-white/5">
+                              <span className="text-stone-400 text-[9px] uppercase font-bold block">Capacity</span>
+                              <span className="text-stone-200 font-semibold truncate block">{contract.roleDescription || 'Senior Administrator'}</span>
+                            </div>
+                          </div>
+
+                          <div className="text-[10px] text-stone-400 font-mono flex items-center justify-between pt-1">
+                            <span>Signed on: {contract.signedAt ? new Date(contract.signedAt).toLocaleString() : 'Recently'}</span>
+                          </div>
+                        </div>
+
+                        {/* Actions */}
+                        <div className="space-y-2 pt-2 border-t border-white/10">
+                          {contract.driveWebViewLink ? (
+                            <a
+                              href={contract.driveWebViewLink}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="w-full py-2.5 px-3 bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/40 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2"
+                            >
+                              <ExternalLink size={14} /> Open Signed Copy in Google Drive
+                            </a>
+                          ) : (
+                            <div className="p-2 bg-amber-500/10 border border-amber-500/20 rounded-xl text-[10px] text-amber-300 text-center font-medium">
+                              Queued for {OWNER_ARCHIVE_EMAIL} Google Drive archival
+                            </div>
+                          )}
+
+                          <div className="flex gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setSelectedContractModalDoc(contract)}
+                              className="flex-1 py-2 px-3 bg-white/10 hover:bg-white/20 text-white rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                            >
+                              <FileText size={13} /> View Full Text
+                            </button>
+
+                            {isOwnerArchiveAccount(user?.email) && (
+                              <button
+                                type="button"
+                                disabled={isResyncing}
+                                onClick={async () => {
+                                  setResyncingContractUid(contract.id);
+                                  setDriveArchiveFeedback(null);
+                                  try {
+                                    let token = getInMemoryOwnerDriveToken();
+                                    if (!token) {
+                                      const authRes = await authorizeOwnerGoogleDrive();
+                                      token = authRes.token;
+                                      if (!token) {
+                                        setDriveArchiveFeedback({
+                                          type: 'error',
+                                          text: authRes.error || `Please authorize ${OWNER_ARCHIVE_EMAIL} first.`
+                                        });
+                                        return;
+                                      }
+                                    }
+
+                                    const userObj = customers.find((u: any) => u.uid === contract.id || u.uid === contract.uid || u.email === contract.email);
+                                    const resolvedName = contract.name || (userObj && (userObj.firstName || userObj.lastName) ? `${userObj.firstName || ''} ${userObj.lastName || ''}`.trim() : '') || contract.email || 'Senior Admin';
+                                    const hydratedContract = {
+                                      ...contract,
+                                      name: resolvedName,
+                                      idNumber: contract.idNumber || userObj?.idNumber || '0009195210084',
+                                      email: contract.email || userObj?.email || '',
+                                      roleDescription: contract.roleDescription || 'Senior Administrator'
+                                    };
+
+                                    const driveRes = await archiveSeniorAdminContractToOwnerDrive(
+                                      hydratedContract,
+                                      token,
+                                      businessSettings?.adminDriveFolderId || DEFAULT_ADMIN_DRIVE_FOLDER_ID
+                                    );
+
+                                    if (driveRes.success && driveRes.webViewLink) {
+                                      setDriveArchiveFeedback({
+                                        type: 'success',
+                                        text: `Contract for ${resolvedName} archived to ${OWNER_ARCHIVE_EMAIL} Google Drive.`
+                                      });
+                                    } else {
+                                      setDriveArchiveFeedback({
+                                        type: 'error',
+                                        text: driveRes.error || 'Upload to Google Drive failed.'
+                                      });
+                                    }
+                                  } catch (err: any) {
+                                    setDriveArchiveFeedback({
+                                      type: 'error',
+                                      text: err?.message || 'Error syncing to Google Drive'
+                                    });
+                                  } finally {
+                                    setResyncingContractUid(null);
+                                  }
+                                }}
+                                className="flex-1 py-2 px-3 bg-amber-500 hover:bg-amber-600 text-stone-900 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                              >
+                                {isResyncing ? (
+                                  <>
+                                    <Loader2 size={13} className="animate-spin" /> Syncing...
+                                  </>
+                                ) : (
+                                  <>
+                                    <RefreshCw size={13} /> Save to {OWNER_ARCHIVE_EMAIL} Drive
+                                  </>
+                                )}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  });
+                })()}
+              </div>
+            </div>
           </div>
         </div>
       )}
@@ -4143,7 +8193,7 @@ export default function AdminDashboard() {
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                 {adImages.map((ad) => {
                   const associatedRestaurant = restaurants.find(r => r.id === ad.restaurantId);
-                  const commPercentage = associatedRestaurant?.commissionPercentage ?? 13;
+                  const commPercentage = getEffectiveVisibilityCommission(associatedRestaurant);
                   const isBronze = commPercentage >= 13 && commPercentage < 16;
                   const isSilver = commPercentage >= 16 && commPercentage < 18;
                   const isGold = commPercentage >= 18;
@@ -4180,17 +8230,17 @@ export default function AdminDashboard() {
                         <div className="absolute bottom-3 left-3 z-10 flex gap-2">
                           {isBronze && (
                             <span className="px-2 py-0.5 bg-amber-800 text-amber-100 border border-amber-600 font-black text-[9px] uppercase rounded-full shadow flex items-center gap-1">
-                              Bronze Credits Tag
+                              Basic Tier (R220+ Off)
                             </span>
                           )}
                           {isSilver && (
                             <span className="px-2 py-0.5 bg-slate-200 text-slate-900 border border-slate-300 font-black text-[9px] uppercase rounded-full shadow flex items-center gap-1">
-                              Silver Credits Tag
+                              Silver Tier (R160+ Off)
                             </span>
                           )}
                           {isGold && (
                             <span className="px-2 py-0.5 bg-amber-400 text-amber-950 border border-amber-300 font-black text-[9px] uppercase rounded-full shadow flex items-center gap-1 animate-pulse">
-                              Gold Credits Tag
+                              Gold Tier (R120+ Off)
                             </span>
                           )}
                         </div>
@@ -4202,6 +8252,14 @@ export default function AdminDashboard() {
                           <p className="text-xs text-stone-500 font-mono mt-1">
                             Uploaded on: {ad.createdAt ? new Date(ad.createdAt).toLocaleDateString() : ''}
                           </p>
+                          {ad.message && (
+                            <div className="mt-2.5 p-2.5 bg-amber-50/80 border border-amber-200/60 rounded-xl space-y-1">
+                              <span className="text-[10px] font-bold text-amber-800 uppercase tracking-wider block flex items-center gap-1">
+                                💬 Customer Lock Screen Notification Message:
+                              </span>
+                              <p className="text-xs text-stone-800 font-medium italic">"{ad.message}"</p>
+                            </div>
+                          )}
                         </div>
 
                         <div className="flex gap-2 mt-4 pt-4 border-t border-stone-100">
@@ -4211,7 +8269,21 @@ export default function AdminDashboard() {
                                 onClick={async () => {
                                   try {
                                     await updateDoc(doc(db, 'ad_images', ad.id), { status: 'approved', updatedAt: new Date().toISOString() });
-                                    alert('Promotional ad approved successfully!');
+                                    
+                                    const idToken = user ? await user.getIdToken() : '';
+                                    const pushResult = await notifyCustomersInRestaurantRadiusForApprovedBanner({
+                                      bannerId: ad.id,
+                                      restaurantId: ad.restaurantId,
+                                      restaurantName: ad.restaurantName,
+                                      message: ad.message,
+                                      imageUrl: ad.imageUrl
+                                    }, idToken);
+
+                                    if (pushResult.success) {
+                                      alert(`Promotional ad approved. Expo accepted the announcement for ${pushResult.recipientCount} customer devices inside the restaurant’s visibility radius.`);
+                                    } else {
+                                      alert(`Promotional ad was approved, but its nearby customer push could not be sent: ${pushResult.error || 'No push-enabled customers inside the restaurant’s visibility radius were found.'}`);
+                                    }
                                   } catch (error) {
                                     console.error('Error approving ad:', error);
                                   }
@@ -4239,6 +8311,38 @@ export default function AdminDashboard() {
                                 Disapprove & Refund
                               </button>
                             </>
+                          )}
+                          {ad.status === 'approved' && (
+                            <div className="flex-1 space-y-2">
+                              <p className={`text-[10px] font-bold ${ad.pushNotificationStatus === 'sent' ? 'text-green-700' : 'text-amber-700'}`}>
+                                {ad.pushNotificationStatus === 'sent'
+                                  ? `Nearby push accepted for ${ad.pushNotificationRecipientCount || 0} devices.`
+                                  : ad.pushNotificationError || 'Nearby customer push has not been sent yet.'}
+                              </p>
+                              {ad.pushNotificationStatus !== 'sent' && (
+                                <button
+                                  onClick={async () => {
+                                    try {
+                                      const idToken = user ? await user.getIdToken() : '';
+                                      const pushResult = await notifyCustomersInRestaurantRadiusForApprovedBanner({
+                                        bannerId: ad.id,
+                                        restaurantId: ad.restaurantId
+                                      }, idToken);
+                                      if (pushResult.success) {
+                                        alert(`Expo accepted the announcement for ${pushResult.recipientCount} customer devices inside the restaurant’s visibility radius.`);
+                                      } else {
+                                        alert(`The nearby customer push could not be sent: ${pushResult.error || 'No push-enabled customers inside the restaurant’s visibility radius were found.'}`);
+                                      }
+                                    } catch (error) {
+                                      console.error('Error retrying approved banner push:', error);
+                                    }
+                                  }}
+                                  className="w-full px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white font-bold text-xs uppercase rounded-xl transition-all"
+                                >
+                                  Retry Nearby Customer Push
+                                </button>
+                              )}
+                            </div>
                           )}
                           {ad.status !== 'pending' && (
                             <button
@@ -4295,6 +8399,57 @@ export default function AdminDashboard() {
               <div>
                 <h2 className="text-2xl font-bold text-white font-sans uppercase italic tracking-tight">Partner Applications</h2>
                 <p className="text-white/40 text-xs font-bold uppercase tracking-wider mt-1">Review, manage, approve, or reject Crave Driver and Merchant Partner registration applications.</p>
+              </div>
+            </div>
+
+            {/* Master Google Drive Archive Repository Banner */}
+            <div className="bg-gradient-to-r from-teal-950/70 via-stone-900 to-stone-900 border border-teal-500/40 rounded-3xl p-6 shadow-2xl flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+              <div className="flex items-center gap-4">
+                <div className="w-12 h-12 rounded-2xl bg-teal-500/20 border border-teal-500/40 flex items-center justify-center text-teal-400 shrink-0 shadow-lg">
+                  <Folder size={26} />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2.5">
+                    <h3 className="font-extrabold text-lg text-white">Master Google Drive Archive Repository</h3>
+                    <span className="px-2.5 py-0.5 bg-teal-500/20 text-teal-300 border border-teal-500/30 text-[10px] font-black uppercase tracking-wider rounded-full">
+                      Protected & Connected
+                    </span>
+                  </div>
+                  <p className="text-xs text-stone-300 mt-1 max-w-2xl leading-relaxed">
+                    Driver and merchant supporting documents are filed into organized folders named by applicant (<code className="text-teal-300 font-mono text-[11px]">[Driver] Name</code> or <code className="text-teal-300 font-mono text-[11px]">[Merchant] Name</code>) inside your Master Drive: <span className="font-mono text-teal-300 font-bold">{businessSettings?.adminDriveFolderId || DEFAULT_ADMIN_DRIVE_FOLDER_ID}</span>. Review all files below or open the master repository.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5 shrink-0 w-full md:w-auto">
+                <a
+                  href={businessSettings?.adminDriveFolderUrl || DEFAULT_ADMIN_DRIVE_FOLDER_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-4 py-2.5 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 shadow-md shrink-0 cursor-pointer"
+                >
+                  <Folder size={15} />
+                  <span>Open Master Drive Archive</span>
+                  <ExternalLink size={13} />
+                </a>
+
+                {isOwnerArchiveAccount(user?.email) && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const authRes = await authorizeOwnerGoogleDrive();
+                      if (authRes.token) {
+                        alert(`✅ Google Drive successfully authorized for ${OWNER_ARCHIVE_EMAIL}!`);
+                      } else if (authRes.error) {
+                        alert(authRes.error);
+                      }
+                    }}
+                    className="px-3.5 py-2.5 bg-stone-800 hover:bg-stone-700 text-stone-300 hover:text-white border border-white/10 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+                  >
+                    <Key size={13} className="text-amber-400" />
+                    <span>{hasOwnerDriveToken ? 'Re-auth Drive' : 'Authorize Owner Drive'}</span>
+                  </button>
+                )}
               </div>
             </div>
 
@@ -4481,55 +8636,156 @@ export default function AdminDashboard() {
 
                             {/* Verification Documents & Drive Folders */}
                             <div className="space-y-4">
-                              <div className="flex justify-between items-center">
-                                <h4 className="text-sm font-bold text-white uppercase tracking-wider">Drive Uploads</h4>
-                                {app.driveFolderUrl && (
-                                  <a
-                                    href={app.driveFolderUrl}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="text-xs text-primary font-bold hover:underline flex items-center gap-1"
-                                  >
-                                    📂 View Drive Folder <ExternalLink size={12} />
-                                  </a>
-                                )}
+                              <div className="flex flex-wrap justify-between items-center gap-2">
+                                <h4 className="text-sm font-bold text-white uppercase tracking-wider flex items-center gap-2">
+                                  <Folder size={16} className="text-teal-400" />
+                                  Google Drive Archives & Documents
+                                </h4>
+                                
+                                <div className="flex flex-wrap items-center gap-2">
+                                  {/* Master Drive Subfolder link */}
+                                  {(app.adminBackupFolderUrl || app.adminBackupFolderId) ? (
+                                    <a
+                                      href={app.adminBackupFolderUrl || `https://drive.google.com/drive/folders/${app.adminBackupFolderId}`}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="px-3 py-1.5 bg-teal-500/20 hover:bg-teal-500/30 text-teal-300 border border-teal-500/40 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm"
+                                    >
+                                      <Folder size={13} className="text-teal-400" />
+                                      <span>Master Archive Folder</span>
+                                      <ExternalLink size={11} />
+                                    </a>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSyncApplicationToMasterDrive(app)}
+                                      disabled={syncingAppId === app.id}
+                                      className="px-3 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow-sm"
+                                    >
+                                      {syncingAppId === app.id ? <Loader2 size={13} className="animate-spin" /> : <Folder size={13} />}
+                                      <span>Save to Master Drive</span>
+                                    </button>
+                                  )}
+
+                                  {/* Candidate's Own Drive Folder link */}
+                                  {app.driveFolderUrl && (
+                                    <a
+                                      href={app.driveFolderUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="px-3 py-1.5 bg-white/5 hover:bg-white/10 text-white/70 border border-white/10 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5"
+                                    >
+                                      <span>Applicant Personal Folder</span>
+                                      <ExternalLink size={11} />
+                                    </a>
+                                  )}
+                                </div>
+                              </div>
+
+                              {/* Master Archive Subfolder Path info */}
+                              <div className="bg-teal-950/30 border border-teal-500/20 rounded-xl px-3.5 py-2 text-[11px] text-teal-300/80 flex items-center justify-between gap-2">
+                                <span className="truncate">
+                                  📁 Archive Target: <strong className="text-white font-mono">[{app.type === 'driver' ? 'Driver' : app.type === 'franchise' ? 'Franchise' : 'Merchant'}] {app.name}</strong>
+                                </span>
+                                <span className="shrink-0 text-white/40 text-[10px]">
+                                  {app.adminBackupFolderId ? '✅ Archived in Master Drive' : 'Pending Master Sync'}
+                                </span>
                               </div>
 
                               <div className="space-y-2">
-                                {app.documents && Object.keys(app.documents).length > 0 ? (
-                                  Object.entries(app.documents).map(([key, docInfo]: [string, any]) => (
-                                    <div
-                                      key={key}
-                                      className="bg-white/5 border border-white/10 rounded-xl p-3 flex justify-between items-center hover:bg-white/10 transition-all text-sm"
-                                    >
-                                      <div className="flex items-center gap-3 font-sans">
-                                        <div className="p-2 bg-white/5 rounded-lg text-white/60">
-                                          <FileText size={16} />
+                                {(() => {
+                                  const PARTNER_DOC_LABELS: Record<string, string> = {
+                                    license: "Driver License",
+                                    prdp: "PrDP Permit",
+                                    background: "Background Check (HURU)",
+                                    licenseDisc: "Vehicle License Disc",
+                                    banking: "Bank Confirmation",
+                                    insurance: "Vehicle Insurance",
+                                    sars: "SARS Tax Document",
+                                    coa: "Certificate of Acceptability",
+                                    registration: "Business Registration",
+                                    ownerId: "Owner Identity Document",
+                                    safetyPermit: "Health and Safety Permit",
+                                    liquorLicense: "Liquor License",
+                                    bankAccount: "Bank Account Proof",
+                                    taxClearance: "SARS Tax Clearance",
+                                    franchiseAgreement: "Franchise Agreement",
+                                    applicationSummary: "Application Summary Dossier"
+                                  };
+
+                                  const allDocs = { ...(app.documents || {}), ...(app.adminDocuments || {}) };
+                                  const docEntries = Object.entries(allDocs);
+
+                                  if (docEntries.length === 0) {
+                                    return (
+                                      <div className="text-center py-6 text-white/30 text-xs italic bg-white/5 border border-white/10 rounded-2xl">
+                                        No direct Drive files uploaded or tracked in metadata.
+                                      </div>
+                                    );
+                                  }
+
+                                  return docEntries.map(([key, docInfo]: [string, any]) => {
+                                    const isString = typeof docInfo === 'string';
+                                    const docUrl = isString ? docInfo : (docInfo?.url || docInfo?.webViewLink || '');
+                                    const docLabel = PARTNER_DOC_LABELS[key] || (!isString && docInfo?.label ? docInfo.label : key.replace(/([A-Z])/g, ' $1').trim());
+                                    const docName = (!isString && docInfo?.name) ? docInfo.name : `${app.name} - ${docLabel}.pdf`;
+                                    const fileIdMatch = docUrl.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) || docUrl.match(/\/d\/([a-zA-Z0-9_-]+)/) || docUrl.match(/id=([a-zA-Z0-9_-]+)/);
+                                    const fileId = (!isString && docInfo?.id) ? docInfo.id : (fileIdMatch ? fileIdMatch[1] : undefined);
+
+                                    return (
+                                      <div
+                                        key={key}
+                                        className="bg-white/5 border border-white/10 rounded-xl p-3 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 hover:bg-white/10 transition-all text-sm"
+                                      >
+                                        <div className="flex items-center gap-3 font-sans overflow-hidden">
+                                          <div className="p-2 bg-primary/10 text-primary rounded-lg shrink-0">
+                                            <FileText size={18} />
+                                          </div>
+                                          <div className="min-w-0">
+                                            <div className="font-semibold text-white truncate">
+                                              {docLabel}
+                                            </div>
+                                            <div className="text-[11px] text-teal-300 font-mono truncate max-w-[260px] sm:max-w-[320px]">
+                                              {docName}
+                                            </div>
+                                          </div>
                                         </div>
-                                        <div>
-                                          <div className="font-semibold text-white capitalize">
-                                            {key.replace(/([A-Z])/g, ' $1').trim()}
-                                          </div>
-                                          <div className="text-xs text-white/40 mt-0.5 truncate max-w-[200px]">
-                                            {docInfo.name || 'document.pdf'}
-                                          </div>
+
+                                        <div className="flex items-center gap-2 shrink-0 self-end sm:self-auto">
+                                          {/* In-app Preview Modal Button */}
+                                          <button
+                                            type="button"
+                                            onClick={() => setPreviewDocModal({
+                                              isOpen: true,
+                                              title: docLabel,
+                                              applicantName: app.name,
+                                              type: app.type === 'driver' ? 'Driver Applicant' : app.type === 'franchise' ? 'Franchise Partner' : 'Merchant Partner',
+                                              url: docUrl,
+                                              fileId: fileId,
+                                              originalName: docName
+                                            })}
+                                            className="px-3 py-1.5 bg-teal-500/20 hover:bg-teal-500/30 text-teal-300 font-bold text-xs rounded-lg transition-all flex items-center gap-1.5 cursor-pointer shadow-sm"
+                                          >
+                                            <span>Review / Preview</span>
+                                          </button>
+
+                                          {/* Direct Google Drive link */}
+                                          {docUrl && (
+                                            <a
+                                              href={docUrl}
+                                              target="_blank"
+                                              rel="noopener noreferrer"
+                                              className="px-2.5 py-1.5 bg-white/10 hover:bg-white/20 text-white font-bold text-xs rounded-lg transition-all flex items-center gap-1"
+                                              title="Open directly in Google Drive"
+                                            >
+                                              <ExternalLink size={12} />
+                                            </a>
+                                          )}
                                         </div>
                                       </div>
-                                      <a
-                                        href={docInfo.url}
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                        className="px-3 py-1.5 bg-primary/20 hover:bg-primary/30 text-primary font-bold text-xs rounded-lg transition-all flex items-center gap-1"
-                                      >
-                                        Open <ExternalLink size={12} />
-                                      </a>
-                                    </div>
-                                  ))
-                                ) : (
-                                  <div className="text-center py-6 text-white/30 text-xs italic bg-white/5 border border-white/10 rounded-2xl">
-                                    No direct Drive files uploaded or tracked in metadata.
-                                  </div>
-                                )}
+                                    );
+                                  });
+                                })()}
                               </div>
                             </div>
                           </div>
@@ -4593,202 +8849,313 @@ export default function AdminDashboard() {
 
       {activeTab === 'business_plan' && (
         <div className="space-y-8 text-stone-900 font-sans">
+          {/* Business Plan Selector Tabs */}
+          <div className="flex flex-wrap items-center justify-between gap-4 bg-white p-3 rounded-2xl border border-stone-200/80 shadow-sm">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setSelectedPlanView('master')}
+                className={cn(
+                  "px-5 py-2.5 rounded-xl text-xs font-black transition-all flex items-center gap-2 cursor-pointer",
+                  selectedPlanView === 'master'
+                    ? "bg-[#f58220] text-white shadow-md shadow-amber-500/20"
+                    : "bg-stone-100 text-stone-600 hover:bg-stone-200 hover:text-stone-900"
+                )}
+              >
+                <Sparkles size={16} />
+                <span>Full Master Enterprise Plan (40-Page Comprehensive Edition)</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSelectedPlanView('executive')}
+                className={cn(
+                  "px-5 py-2.5 rounded-xl text-xs font-black transition-all flex items-center gap-2 cursor-pointer",
+                  selectedPlanView === 'executive'
+                    ? "bg-stone-900 text-white shadow-md"
+                    : "bg-stone-100 text-stone-600 hover:bg-stone-200 hover:text-stone-900"
+                )}
+              >
+                <FileText size={16} />
+                <span>Executive Summary Model (10-Page Snapshot)</span>
+              </button>
+            </div>
+
+            <div className="text-xs font-bold text-stone-500 px-2">
+              Showing: <span className="text-stone-900">{selectedPlanView === 'master' ? 'Full 40-Page Enterprise Edition' : '10-Page Executive Snapshot'}</span>
+            </div>
+          </div>
+
           {/* Top Banner / Document Controls */}
-          <div className="bg-gradient-to-r from-stone-900 via-stone-800 to-stone-900 border border-stone-800 p-6 md:p-8 rounded-3xl shadow-2xl flex flex-wrap items-center justify-between gap-6 text-white">
-            <div className="flex items-center gap-5">
-              <div className="bg-white/10 p-3 rounded-2xl border border-white/20 backdrop-blur">
-                <img src={logo} alt="The Crave Logo" className="h-12 md:h-14 object-contain" />
-              </div>
-              <div>
-                <span className="text-[10px] font-extrabold uppercase tracking-widest text-[#f58220] bg-[#f58220]/20 px-2.5 py-1 rounded-full border border-[#f58220]/30">
-                  {ADMIN_BUSINESS_PLAN.companyName}
-                </span>
-                <h2 className="text-xl md:text-3xl font-black text-white mt-1">
-                  {ADMIN_BUSINESS_PLAN.documentTitle}
-                </h2>
-                <p className="text-xs text-stone-400 mt-1 max-w-xl">
-                  Official Strategic Blueprint, Algorithmic Mechanics, Tiered Commission Structure & Financial Unit Economics
-                </p>
-              </div>
-            </div>
+          {(() => {
+            const planData = selectedPlanView === 'master' ? COMPREHENSIVE_MASTER_BUSINESS_PLAN : ADMIN_BUSINESS_PLAN;
+            return (
+              <>
+                <div className="bg-gradient-to-r from-stone-900 via-stone-800 to-stone-900 border border-stone-800 p-6 md:p-8 rounded-3xl shadow-2xl flex flex-wrap items-center justify-between gap-6 text-white">
+                  <div className="flex items-center gap-5">
+                    <div className="bg-white/10 p-3 rounded-2xl border border-white/20 backdrop-blur">
+                      <img src={logo} alt="The Crave Logo" className="h-12 md:h-14 object-contain" />
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-extrabold uppercase tracking-widest text-[#f58220] bg-[#f58220]/20 px-2.5 py-1 rounded-full border border-[#f58220]/30">
+                        {'companyName' in planData ? (planData as any).companyName : "THE CRAVE DELIVERY"}
+                      </span>
+                      <h2 className="text-xl md:text-3xl font-black text-white mt-1">
+                        {'documentTitle' in planData ? (planData as any).documentTitle : (planData as any).title}
+                      </h2>
+                      <p className="text-xs text-stone-400 mt-1 max-w-xl">
+                        {planData.subtitle}
+                      </p>
+                    </div>
+                  </div>
 
-            <div className="flex flex-wrap items-center gap-3">
-              <button
-                type="button"
-                onClick={async () => {
-                  setIsGeneratingDoc(true);
-                  try {
-                    await generatePdfDocument('business_plan');
-                  } catch (e) {
-                    console.error('Error generating PDF:', e);
-                  } finally {
-                    setIsGeneratingDoc(false);
-                  }
-                }}
-                disabled={isGeneratingDoc}
-                className="px-5 py-3 bg-[#f58220] hover:bg-amber-600 text-white font-extrabold text-xs rounded-xl flex items-center gap-2 shadow-lg hover:shadow-amber-500/20 transition-all disabled:opacity-50 cursor-pointer"
-              >
-                {isGeneratingDoc ? <Loader2 size={16} className="animate-spin" /> : <Download size={16} />}
-                <span>Download PDF Plan</span>
-              </button>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setIsGeneratingDoc(true);
+                        try {
+                          await generatePdfDocument('business_plan', undefined, selectedPlanView);
+                        } catch (e) {
+                          console.error('Error generating PDF:', e);
+                        } finally {
+                          setIsGeneratingDoc(false);
+                        }
+                      }}
+                      disabled={isGeneratingDoc}
+                      className="px-5 py-3 bg-[#f58220] hover:bg-amber-600 text-white font-extrabold text-xs rounded-xl flex items-center gap-2 shadow-lg hover:shadow-amber-500/20 transition-all disabled:opacity-50 cursor-pointer"
+                    >
+                      {isGeneratingDoc ? <Loader2 size={16} className="animate-spin" /> : <Download size={16} />}
+                      <span>Download PDF ({selectedPlanView === 'master' ? '40-Page Plan' : 'PDF Plan'})</span>
+                    </button>
 
-              <button
-                type="button"
-                onClick={async () => {
-                  setIsGeneratingDoc(true);
-                  try {
-                    await generateDocxBusinessPlan();
-                  } catch (e) {
-                    console.error('Error generating DOCX:', e);
-                  } finally {
-                    setIsGeneratingDoc(false);
-                  }
-                }}
-                disabled={isGeneratingDoc}
-                className="px-5 py-3 bg-stone-700 hover:bg-stone-600 text-white font-extrabold text-xs rounded-xl flex items-center gap-2 border border-stone-600 shadow transition-all disabled:opacity-50 cursor-pointer"
-              >
-                {isGeneratingDoc ? <Loader2 size={16} className="animate-spin" /> : <FileText size={16} />}
-                <span>Download DOCX Plan</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Quick Stats Grid */}
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-            <div className="bg-white p-5 rounded-2xl border border-stone-200/80 shadow-sm">
-              <span className="text-[10px] font-bold uppercase text-stone-400 tracking-wider">Default Commission</span>
-              <div className="text-2xl font-black text-stone-900 mt-1">18% <span className="text-xs text-stone-500 font-normal">/ order</span></div>
-              <p className="text-[11px] text-stone-500 mt-1">Tiered down to 15% (Tier 2) & 12% (Tier 3)</p>
-            </div>
-            <div className="bg-white p-5 rounded-2xl border border-stone-200/80 shadow-sm">
-              <span className="text-[10px] font-bold uppercase text-stone-400 tracking-wider">Batch Window</span>
-              <div className="text-2xl font-black text-[#f58220] mt-1">5 Minutes</div>
-              <p className="text-[11px] text-stone-500 mt-1">Exact timer calculated from original order timestamp</p>
-            </div>
-            <div className="bg-white p-5 rounded-2xl border border-stone-200/80 shadow-sm">
-              <span className="text-[10px] font-bold uppercase text-stone-400 tracking-wider">Driver Capacity</span>
-              <div className="text-2xl font-black text-stone-900 mt-1">2 - 3 Orders</div>
-              <p className="text-[11px] text-stone-500 mt-1">Max 2 for Bikes/Scooters, auto-escalate to 3 for Cars</p>
-            </div>
-            <div className="bg-white p-5 rounded-2xl border border-stone-200/80 shadow-sm">
-              <span className="text-[10px] font-bold uppercase text-stone-400 tracking-wider">Verification Security</span>
-              <div className="text-2xl font-black text-stone-900 mt-1">4-Digit PIN</div>
-              <p className="text-[11px] text-stone-500 mt-1">Mandatory customer PIN for secure handover completion</p>
-            </div>
-          </div>
-
-          {/* Business Plan Sections */}
-          <div className="space-y-6">
-            {ADMIN_BUSINESS_PLAN.sections.map((sec, idx) => (
-              <div key={idx} className="bg-white rounded-3xl p-6 md:p-8 shadow-sm border border-stone-200/80 space-y-4">
-                <div className="flex items-center justify-between border-b border-stone-100 pb-3">
-                  <h3 className="text-lg md:text-xl font-black text-stone-900 flex items-center gap-3">
-                    <span className="w-8 h-8 rounded-xl bg-amber-500/10 text-[#f58220] font-extrabold text-sm flex items-center justify-center border border-amber-500/20">
-                      {idx + 1}
-                    </span>
-                    {sec.heading}
-                  </h3>
-                  <span className="text-[10px] font-bold uppercase text-stone-400 tracking-widest">Section {idx + 1} of {ADMIN_BUSINESS_PLAN.sections.length}</span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setIsGeneratingDoc(true);
+                        try {
+                          await generateDocxBusinessPlan(selectedPlanView);
+                        } catch (e) {
+                          console.error('Error generating DOCX:', e);
+                        } finally {
+                          setIsGeneratingDoc(false);
+                        }
+                      }}
+                      disabled={isGeneratingDoc}
+                      className="px-5 py-3 bg-stone-700 hover:bg-stone-600 text-white font-extrabold text-xs rounded-xl flex items-center gap-2 border border-stone-600 shadow transition-all disabled:opacity-50 cursor-pointer"
+                    >
+                      {isGeneratingDoc ? <Loader2 size={16} className="animate-spin" /> : <FileText size={16} />}
+                      <span>Download DOCX ({selectedPlanView === 'master' ? '40-Page Plan' : 'DOCX Plan'})</span>
+                    </button>
+                  </div>
                 </div>
 
-                {sec.content.map((p, pIdx) => (
-                  <p key={pIdx} className="text-xs md:text-sm text-stone-600 leading-relaxed">
-                    {p}
-                  </p>
-                ))}
+                {/* Quick Stats Grid */}
+                <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+                  <div className="bg-white p-5 rounded-2xl border border-stone-200/80 shadow-sm">
+                    <span className="text-[10px] font-bold uppercase text-stone-400 tracking-wider">Default Commission</span>
+                    <div className="text-2xl font-black text-stone-900 mt-1">7% - 9% <span className="text-xs text-stone-500 font-normal">/ order</span></div>
+                    <p className="text-[11px] text-stone-500 mt-1">7% Basic, 8% Silver, 9% Gold (Owner 5%-6.9% floor)</p>
+                  </div>
+                  <div className="bg-white p-5 rounded-2xl border border-stone-200/80 shadow-sm">
+                    <span className="text-[10px] font-bold uppercase text-stone-400 tracking-wider">Batch Window</span>
+                    <div className="text-2xl font-black text-[#f58220] mt-1">5 Minutes</div>
+                    <p className="text-[11px] text-stone-500 mt-1">Exact timer calculated from original order timestamp</p>
+                  </div>
+                  <div className="bg-white p-5 rounded-2xl border border-stone-200/80 shadow-sm">
+                    <span className="text-[10px] font-bold uppercase text-stone-400 tracking-wider">Total Detailed Chapters</span>
+                    <div className="text-2xl font-black text-stone-900 mt-1">{planData.sections.length} Chapters</div>
+                    <p className="text-[11px] text-stone-500 mt-1">Full operational, technological & financial schedules</p>
+                  </div>
+                  <div className="bg-white p-5 rounded-2xl border border-stone-200/80 shadow-sm">
+                    <span className="text-[10px] font-bold uppercase text-stone-400 tracking-wider">Target Market Target</span>
+                    <div className="text-2xl font-black text-stone-900 mt-1">ZAR 945M GMV</div>
+                    <p className="text-[11px] text-stone-500 mt-1">Projected 5-Year target across South African metros</p>
+                  </div>
+                </div>
 
-                {sec.bullets && (
-                  <div className="bg-stone-50/80 p-4 md:p-5 rounded-2xl border border-stone-100">
-                    <ul className="space-y-2.5">
-                      {sec.bullets.map((b, bIdx) => (
-                        <li key={bIdx} className="text-xs md:text-sm text-stone-700 flex items-start gap-3">
-                          <Check size={16} className="text-[#f58220] flex-shrink-0 mt-0.5" />
-                          <span>{b}</span>
-                        </li>
+                {/* Business Plan Sections */}
+                <div className="space-y-6">
+                  {planData.sections.map((sec, idx) => (
+                    <div key={idx} className="bg-white rounded-3xl p-6 md:p-8 shadow-sm border border-stone-200/80 space-y-4">
+                      <div className="flex items-center justify-between border-b border-stone-100 pb-3">
+                        <h3 className="text-lg md:text-xl font-black text-stone-900 flex items-center gap-3">
+                          <span className="w-8 h-8 rounded-xl bg-amber-500/10 text-[#f58220] font-extrabold text-sm flex items-center justify-center border border-amber-500/20">
+                            {idx + 1}
+                          </span>
+                          {sec.heading}
+                        </h3>
+                        <span className="text-[10px] font-bold uppercase text-stone-400 tracking-widest">Chapter {idx + 1} of {planData.sections.length}</span>
+                      </div>
+
+                      {sec.content.map((p, pIdx) => (
+                        <p key={pIdx} className="text-xs md:text-sm text-stone-600 leading-relaxed">
+                          {p}
+                        </p>
                       ))}
-                    </ul>
-                  </div>
-                )}
 
-                {sec.table && (
-                  <div className="pt-2 overflow-x-auto">
-                    <table className="w-full text-left text-xs md:text-sm border-collapse border border-stone-200 rounded-2xl overflow-hidden shadow-sm">
-                      <thead>
-                        <tr className="bg-stone-900 text-white font-bold text-xs uppercase tracking-wider">
-                          {sec.table.headers.map((h, hIdx) => (
-                            <th key={hIdx} className="p-4 border-b border-stone-800">{h}</th>
-                          ))}
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {sec.table.rows.map((row, rIdx) => (
-                          <tr key={rIdx} className={rIdx % 2 === 0 ? "bg-stone-50/50 hover:bg-stone-100/50" : "bg-white hover:bg-stone-50/50"}>
-                            {row.map((cell, cIdx) => (
-                              <td key={cIdx} className="p-4 border-t border-stone-200/80 text-stone-700 font-medium">{cell}</td>
+                      {sec.bullets && (
+                        <div className="bg-stone-50/80 p-4 md:p-5 rounded-2xl border border-stone-100">
+                          <ul className="space-y-2.5">
+                            {sec.bullets.map((b, bIdx) => (
+                              <li key={bIdx} className="text-xs md:text-sm text-stone-700 flex items-start gap-3">
+                                <Check size={16} className="text-[#f58220] flex-shrink-0 mt-0.5" />
+                                <span>{b}</span>
+                              </li>
                             ))}
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                          </ul>
+                        </div>
+                      )}
+
+                      {sec.table && (
+                        <div className="pt-2 overflow-x-auto">
+                          <table className="w-full text-left text-xs md:text-sm border-collapse border border-stone-200 rounded-2xl overflow-hidden shadow-sm">
+                            <thead>
+                              <tr className="bg-stone-900 text-white font-bold text-xs uppercase tracking-wider">
+                                {sec.table.headers.map((h, hIdx) => (
+                                  <th key={hIdx} className="p-4 border-b border-stone-800">{h}</th>
+                                ))}
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {sec.table.rows.map((row, rIdx) => (
+                                <tr key={rIdx} className={rIdx % 2 === 0 ? "bg-stone-50/50 hover:bg-stone-100/50" : "bg-white hover:bg-stone-50/50"}>
+                                  {row.map((cell, cIdx) => (
+                                    <td key={cIdx} className="p-4 border-t border-stone-200/80 text-stone-700 font-medium">{cell}</td>
+                                  ))}
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+
+                {/* Download Action Footer Banner */}
+                <div className="bg-stone-900 text-white p-6 md:p-8 rounded-3xl flex flex-wrap items-center justify-between gap-6 shadow-xl border border-stone-800">
+                  <div>
+                    <h4 className="text-lg font-extrabold text-white">Need an offline copy for investors or bank presentation?</h4>
+                    <p className="text-xs text-stone-400 mt-1">Download this comprehensive business plan in PDF or editable DOCX format with embedded Crave logo branding.</p>
                   </div>
-                )}
-              </div>
-            ))}
-          </div>
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setIsGeneratingDoc(true);
+                        try {
+                          await generatePdfDocument('business_plan', undefined, selectedPlanView);
+                        } catch (e) {
+                          console.error('Error generating PDF:', e);
+                        } finally {
+                          setIsGeneratingDoc(false);
+                        }
+                      }}
+                      disabled={isGeneratingDoc}
+                      className="px-6 py-3 bg-[#f58220] hover:bg-amber-600 text-white font-extrabold text-xs rounded-xl flex items-center gap-2 shadow transition-all disabled:opacity-50 cursor-pointer"
+                    >
+                      {isGeneratingDoc ? <Loader2 size={16} className="animate-spin" /> : <Download size={16} />}
+                      <span>Download PDF ({selectedPlanView === 'master' ? '40-Page Plan' : 'PDF Plan'})</span>
+                    </button>
 
-          {/* Download Action Footer Banner */}
-          <div className="bg-stone-900 text-white p-6 md:p-8 rounded-3xl flex flex-wrap items-center justify-between gap-6 shadow-xl border border-stone-800">
-            <div>
-              <h4 className="text-lg font-extrabold text-white">Need an offline copy for investors or bank presentation?</h4>
-              <p className="text-xs text-stone-400 mt-1">Download this comprehensive business plan in PDF or editable DOCX format with embedded Crave logo branding.</p>
-            </div>
-            <div className="flex items-center gap-3">
-              <button
-                type="button"
-                onClick={async () => {
-                  setIsGeneratingDoc(true);
-                  try {
-                    await generatePdfDocument('business_plan');
-                  } catch (e) {
-                    console.error('Error generating PDF:', e);
-                  } finally {
-                    setIsGeneratingDoc(false);
-                  }
-                }}
-                disabled={isGeneratingDoc}
-                className="px-6 py-3 bg-[#f58220] hover:bg-amber-600 text-white font-extrabold text-xs rounded-xl flex items-center gap-2 shadow transition-all disabled:opacity-50 cursor-pointer"
-              >
-                {isGeneratingDoc ? <Loader2 size={16} className="animate-spin" /> : <Download size={16} />}
-                <span>Download PDF Document</span>
-              </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setIsGeneratingDoc(true);
+                        try {
+                          await generateDocxBusinessPlan(selectedPlanView);
+                        } catch (e) {
+                          console.error('Error generating DOCX:', e);
+                        } finally {
+                          setIsGeneratingDoc(false);
+                        }
+                      }}
+                      disabled={isGeneratingDoc}
+                      className="px-6 py-3 bg-stone-800 hover:bg-stone-700 text-white font-extrabold text-xs rounded-xl flex items-center gap-2 border border-stone-700 shadow transition-all disabled:opacity-50 cursor-pointer"
+                    >
+                      {isGeneratingDoc ? <Loader2 size={16} className="animate-spin" /> : <FileText size={16} />}
+                      <span>Download Word DOCX ({selectedPlanView === 'master' ? '40-Page Plan' : 'DOCX Plan'})</span>
+                    </button>
+                  </div>
+                </div>
+              </>
+            );
+          })()}
+        </div>
+      )}
 
-              <button
-                type="button"
-                onClick={async () => {
-                  setIsGeneratingDoc(true);
-                  try {
-                    await generateDocxBusinessPlan();
-                  } catch (e) {
-                    console.error('Error generating DOCX:', e);
-                  } finally {
-                    setIsGeneratingDoc(false);
-                  }
-                }}
-                disabled={isGeneratingDoc}
-                className="px-6 py-3 bg-stone-800 hover:bg-stone-700 text-white font-extrabold text-xs rounded-xl flex items-center gap-2 border border-stone-700 shadow transition-all disabled:opacity-50 cursor-pointer"
-              >
-                {isGeneratingDoc ? <Loader2 size={16} className="animate-spin" /> : <FileText size={16} />}
-                <span>Download Word DOCX</span>
-              </button>
-            </div>
-          </div>
+      {activeTab === 'erp_bridge' && isOwner && (
+        <ERPBridgePanel 
+          orders={orders} 
+          customers={customers} 
+          deliveryBaseFee={businessSettings?.deliveryBaseFee}
+          deliveryPerKmRate={businessSettings?.deliveryPerKmRate}
+          deliveryFee={businessSettings?.deliveryFee}
+          onNavigateToAccounting={() => setActiveTab('accounting')}
+        />
+      )}
+
+      {activeTab === 'erp_bridge' && !isOwner && (
+        <div className="p-12 text-center bg-stone-900 rounded-3xl border border-stone-800 text-white space-y-4 my-6 shadow-2xl">
+          <ShieldCheck size={48} className="mx-auto text-amber-500 animate-bounce" />
+          <h2 className="text-2xl font-black italic uppercase tracking-wider">Access Restricted</h2>
+          <p className="text-stone-400 text-sm max-w-md mx-auto">
+            Only the primary owner account (<strong className="text-amber-400">236lack@gmail.com</strong>) has permission to open and manage ERP Bridge settings.
+          </p>
+          <button
+            onClick={() => setActiveTab('orders')}
+            className="px-6 py-2.5 bg-primary hover:bg-primary-dark text-white font-black rounded-xl text-xs uppercase tracking-wider transition-all cursor-pointer shadow-md"
+          >
+            Return to Dashboard
+          </button>
+        </div>
+      )}
+
+      {activeTab === 'team_chat' && (isAdminJunior || isAccountant || isOwner) && (
+        <TeamChatPanel
+          currentUser={user}
+          currentProfile={profile}
+          allUsers={customers}
+          authorizedUsers={authorizedUsers}
+          chats={teamChats}
+          initialChatId={deepLinkChatId}
+        />
+      )}
+
+      {activeTab === 'accounting' && (isAdminSenior || isAccountant) && (
+        <AccountingDashboard
+          orders={orders}
+          customers={customers}
+          deliveryPricing={{
+            deliveryBaseFee: businessSettings?.deliveryBaseFee,
+            deliveryPerKmRate: businessSettings?.deliveryPerKmRate,
+            deliveryFee: businessSettings?.deliveryFee,
+          }}
+        />
+      )}
+
+      {activeTab === 'accounting' && !isAdminSenior && !isAccountant && (
+        <div className="p-12 text-center bg-stone-900 rounded-3xl border border-stone-800 text-white space-y-4 my-6 shadow-2xl">
+          <ShieldCheck size={48} className="mx-auto text-amber-500 animate-bounce" />
+          <h2 className="text-2xl font-black italic uppercase tracking-wider">Access Restricted</h2>
+          <p className="text-stone-400 text-sm max-w-md mx-auto">
+            Only accounts with the <strong className="text-amber-400">Admin Senior</strong> or <strong className="text-amber-400">Accountant</strong> role have permission to open and manage Accounting & Google Sheets.
+          </p>
+          <button
+            onClick={() => setActiveTab('orders')}
+            className="px-6 py-2.5 bg-primary hover:bg-primary-dark text-white font-black rounded-xl text-xs uppercase tracking-wider transition-all cursor-pointer shadow-md"
+          >
+            Return to Dashboard
+          </button>
         </div>
       )}
 
       <AnimatePresence>
         {deleteProfileId && (
-          <div className="fixed inset-0 z-[2000] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
+          <div key={`delete-profile-modal-backdrop-${deleteProfileId}`} className="fixed inset-0 z-[2000] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
             <motion.div
+              key={`delete-profile-modal-${deleteProfileId}`}
               initial={{ opacity: 0, scale: 0.95 }}
               animate={{ opacity: 1, scale: 1 }}
               exit={{ opacity: 0, scale: 0.95 }}
@@ -4891,6 +9258,372 @@ export default function AdminDashboard() {
                   className="w-full py-4 bg-stone-100 text-text-dim rounded-xl font-bold hover:bg-stone-200 transition-all"
                 >
                   Cancel
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+
+        {selectedContractModalDoc && (
+          <div 
+            className="fixed inset-0 z-[3000] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md overflow-y-auto"
+            style={{
+              paddingTop: 'max(44px, var(--admin-top-padding, 0px))',
+            }}
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              className="bg-stone-900 border border-amber-500/40 text-white rounded-3xl p-6 sm:p-8 max-w-3xl w-full max-h-[90vh] flex flex-col shadow-2xl relative overflow-hidden"
+            >
+              <div className="flex items-center justify-between border-b border-amber-500/30 pb-4 mb-4">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-2xl bg-amber-500/20 border border-amber-500/30 flex items-center justify-center text-amber-400">
+                    <ShieldCheck size={20} />
+                  </div>
+                  <div>
+                    <span className="text-[9px] font-black uppercase text-amber-400 tracking-widest block">
+                      EXECUTED CONTRACT DOCUMENT
+                    </span>
+                    <h3 className="text-base font-extrabold text-white">
+                      {selectedContractModalDoc.name || 'Senior Admin Contract'}
+                    </h3>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedContractModalDoc(null)}
+                  className="p-2 hover:bg-white/10 text-stone-400 hover:text-white rounded-xl transition-all cursor-pointer"
+                >
+                  <X size={20} />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs mb-4">
+                <div className="bg-white/5 p-2.5 rounded-xl border border-white/10">
+                  <span className="text-stone-400 text-[9px] uppercase font-bold block">Signatory</span>
+                  <span className="text-amber-400 font-bold">{selectedContractModalDoc.name}</span>
+                </div>
+                <div className="bg-white/5 p-2.5 rounded-xl border border-white/10">
+                  <span className="text-stone-400 text-[9px] uppercase font-bold block">Reference / ID</span>
+                  <span className="text-amber-300 font-mono font-bold">{selectedContractModalDoc.idNumber || 'Verified'}</span>
+                </div>
+                <div className="bg-white/5 p-2.5 rounded-xl border border-white/10 col-span-2 sm:col-span-1">
+                  <span className="text-stone-400 text-[9px] uppercase font-bold block">Signed Date</span>
+                  <span className="text-stone-300 font-mono text-[11px]">{selectedContractModalDoc.signedAt ? new Date(selectedContractModalDoc.signedAt).toLocaleString() : 'Executed'}</span>
+                </div>
+              </div>
+
+              <div className="flex-1 overflow-y-auto bg-black/70 border border-white/10 rounded-2xl p-4 text-xs font-mono text-stone-300 leading-relaxed space-y-2 whitespace-pre-wrap select-text mb-4">
+                {selectedContractModalDoc.contractText || generateFullSignedContractDocument({
+                  name: selectedContractModalDoc.name || 'Signatory',
+                  idNumber: selectedContractModalDoc.idNumber || 'N/A',
+                  email: selectedContractModalDoc.email || '',
+                  roleDescription: selectedContractModalDoc.roleDescription || 'Signatory'
+                }, selectedContractModalDoc.signedAt || new Date().toISOString())}
+              </div>
+
+              <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-3 border-t border-white/10">
+                <div className="text-[11px] text-stone-400">
+                  Status: <strong className="text-emerald-400">EXECUTED & DIGITALLY ARCHIVED (ECTA ACT 25 OF 2002)</strong>
+                </div>
+                <div className="flex gap-2 w-full sm:w-auto">
+                  {selectedContractModalDoc.driveWebViewLink && (
+                    <a
+                      href={selectedContractModalDoc.driveWebViewLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-all"
+                    >
+                      <ExternalLink size={14} /> Open in Google Drive
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setSelectedContractModalDoc(null)}
+                    className="px-5 py-2 bg-stone-800 hover:bg-stone-700 text-white font-bold text-xs rounded-xl transition-all"
+                  >
+                    Close Viewer
+                  </button>
+                </div>
+              </div>
+            </motion.div>
+          </div>
+        )}
+
+        {previewDocModal && (
+          <div 
+            className="fixed inset-0 z-[3000] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md overflow-y-auto"
+            style={{
+              paddingTop: 'max(44px, var(--admin-top-padding, 0px))',
+            }}
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              className="bg-stone-900 border border-teal-500/40 text-white rounded-3xl p-6 sm:p-8 max-w-4xl w-full max-h-[92vh] flex flex-col shadow-2xl relative overflow-hidden"
+            >
+              <div className="flex items-center justify-between border-b border-teal-500/30 pb-4 mb-4">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-2xl bg-teal-500/20 border border-teal-500/30 flex items-center justify-center text-teal-400">
+                    <FileText size={20} />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[9px] font-black uppercase text-teal-400 tracking-widest block">
+                        PARTNER APPLICATION VERIFICATION DOCUMENT
+                      </span>
+                      <span className="px-2 py-0.5 bg-teal-500/20 text-teal-300 text-[10px] font-bold rounded">
+                        {previewDocModal.type}
+                      </span>
+                    </div>
+                    <h3 className="text-base font-extrabold text-white">
+                      {previewDocModal.title} — {previewDocModal.applicantName}
+                    </h3>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPreviewDocModal(null)}
+                  className="p-2 hover:bg-white/10 text-stone-400 hover:text-white rounded-xl transition-all cursor-pointer"
+                >
+                  <X size={20} />
+                </button>
+              </div>
+
+              <div className="bg-stone-950/70 border border-white/10 rounded-2xl p-3 mb-3 text-xs flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 truncate">
+                  <span className="text-stone-400">Organized Filename:</span>
+                  <span className="font-mono text-teal-300 font-bold truncate">{previewDocModal.originalName}</span>
+                </div>
+                {previewDocModal.url && (
+                  <a
+                    href={previewDocModal.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-xs text-teal-400 hover:underline flex items-center gap-1 font-bold shrink-0"
+                  >
+                    <ExternalLink size={12} /> Open in Google Drive
+                  </a>
+                )}
+              </div>
+
+              <div className="flex-1 overflow-hidden bg-black/60 border border-white/10 rounded-2xl p-2 mb-4 min-h-[420px] flex items-center justify-center">
+                {previewDocModal.fileId && !previewDocModal.url?.startsWith('/api') && !previewDocModal.url?.startsWith('data:') ? (
+                  <iframe
+                    src={`https://drive.google.com/file/d/${previewDocModal.fileId}/preview`}
+                    className="w-full h-[58vh] rounded-xl border-0 bg-stone-900"
+                    allow="autoplay"
+                    title={previewDocModal.title}
+                  />
+                ) : previewDocModal.url ? (
+                  (previewDocModal.url.match(/\.(jpg|jpeg|png|webp)($|\?)/i) || previewDocModal.url.startsWith('data:image/')) ? (
+                    <img
+                      src={previewDocModal.url}
+                      alt={previewDocModal.title}
+                      className="max-h-[58vh] max-w-full object-contain rounded-xl mx-auto shadow-lg"
+                    />
+                  ) : (
+                    <iframe
+                      src={previewDocModal.url}
+                      className="w-full h-[58vh] rounded-xl border-0 bg-stone-900"
+                      title={previewDocModal.title}
+                    />
+                  )
+                ) : (
+                  <div className="text-center py-12 text-stone-400 text-sm">
+                    No preview available for this document format. Use the button below to view or download.
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-3 border-t border-white/10">
+                <div className="text-[11px] text-stone-400">
+                  Secured Archive: <strong className="text-teal-400">Master Drive Archive ({businessSettings?.adminDriveFolderId || DEFAULT_ADMIN_DRIVE_FOLDER_ID})</strong>
+                </div>
+                <div className="flex gap-2 w-full sm:w-auto">
+                  {previewDocModal.url && (
+                    <a
+                      href={previewDocModal.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-4 py-2 bg-teal-600 hover:bg-teal-700 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-all"
+                    >
+                      <ExternalLink size={14} /> View in Google Drive
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setPreviewDocModal(null)}
+                    className="px-5 py-2 bg-stone-800 hover:bg-stone-700 text-white font-bold text-xs rounded-xl transition-all cursor-pointer"
+                  >
+                    Close Review
+                  </button>
+                </div>
+              </div>
+            </motion.div>
+          </div>
+        )}
+        {refundModalState && (
+          <div className="fixed inset-0 z-[3200] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm overflow-y-auto">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              className="bg-white rounded-3xl p-6 sm:p-8 max-w-lg w-full shadow-2xl border border-stone-200 space-y-5"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-11 h-11 rounded-2xl bg-red-50 text-red-600 border border-red-100 flex items-center justify-center shrink-0">
+                    <RotateCcw size={20} />
+                  </div>
+                  <div>
+                    <h3 className="text-lg font-extrabold text-text-main">Issue Paystack Refund</h3>
+                    <p className="text-xs text-text-dim">
+                      Order #{refundModalState.order.id.slice(-6).toUpperCase()} • {refundModalState.order.customerName}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={refundModalState.submitting}
+                  onClick={() => setRefundModalState(null)}
+                  className="p-2 hover:bg-stone-100 rounded-xl text-stone-400 hover:text-stone-700 cursor-pointer"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+
+              <div className="bg-stone-50 rounded-2xl p-4 border border-stone-200 space-y-2 text-xs">
+                <div className="flex justify-between">
+                  <span className="text-text-dim">Original Paid Total:</span>
+                  <span className="font-extrabold text-text-main">{formatCurrency(refundModalState.maxRefundable)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-text-dim">Paystack Reference:</span>
+                  <span className="font-mono font-bold text-stone-700">{refundModalState.order.paystackReference}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-text-dim">Subaccount Split Used:</span>
+                  <span className="font-bold text-stone-700">
+                    {refundModalState.hasSubaccountSplit ? 'Yes (Restaurant Subaccount)' : 'No (100% Platform Balance)'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="space-y-4">
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-[11px] font-bold text-text-dim uppercase">Refund Amount to Customer (R)</label>
+                    <button
+                      type="button"
+                      onClick={() => setRefundModalState(prev => prev ? {
+                        ...prev,
+                        refundAmount: prev.maxRefundable.toFixed(2),
+                        restaurantRecoveryAmount: prev.recoveryEditedManually
+                          ? prev.restaurantRecoveryAmount
+                          : prev.estimatedRestaurantShare.toFixed(2)
+                      } : null)}
+                      className="text-[10px] font-bold text-primary hover:underline cursor-pointer"
+                    >
+                      Use Full Amount ({formatCurrency(refundModalState.maxRefundable)})
+                    </button>
+                  </div>
+                  <input
+                    type="number"
+                    min="0.01"
+                    max={refundModalState.maxRefundable}
+                    step="0.01"
+                    value={refundModalState.refundAmount}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setRefundModalState(prev => {
+                        if (!prev) return null;
+                        const num = Math.max(0, Number(val) || 0);
+                        const ratio = prev.maxRefundable > 0 ? Math.min(1, num / prev.maxRefundable) : 0;
+                        const nextRecovery = prev.recoveryEditedManually
+                          ? prev.restaurantRecoveryAmount
+                          : (Math.round(prev.estimatedRestaurantShare * ratio * 100) / 100).toFixed(2);
+                        return {
+                          ...prev,
+                          refundAmount: val,
+                          restaurantRecoveryAmount: nextRecovery,
+                          error: ''
+                        };
+                      });
+                    }}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-stone-200 focus:ring-2 focus:ring-primary/20 outline-none font-mono font-bold text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-text-dim uppercase mb-1">
+                    Recover from Restaurant Payouts (R)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    max={Number(refundModalState.refundAmount) || refundModalState.maxRefundable}
+                    step="0.01"
+                    value={refundModalState.restaurantRecoveryAmount}
+                    onChange={(e) => setRefundModalState(prev => prev ? {
+                      ...prev,
+                      restaurantRecoveryAmount: e.target.value,
+                      recoveryEditedManually: true,
+                      error: ''
+                    } : null)}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-indigo-200 bg-indigo-50/40 focus:ring-2 focus:ring-indigo-500/20 outline-none font-mono font-bold text-sm text-indigo-950"
+                  />
+                  <p className="text-[11px] text-text-dim mt-1.5 leading-relaxed">
+                    {refundModalState.hasSubaccountSplit
+                      ? `Estimated restaurant share was ${formatCurrency(refundModalState.estimatedRestaurantShare)}. This amount is added to the restaurant's recovery balance and automatically clawed back from their upcoming online Paystack payouts.`
+                      : 'No restaurant subaccount was used on this order, so default recovery is R0.00. You may still adjust this if needed.'}
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-text-dim uppercase mb-1">Reason / Customer Note</label>
+                  <input
+                    type="text"
+                    maxLength={250}
+                    value={refundModalState.reason}
+                    onChange={(e) => setRefundModalState(prev => prev ? { ...prev, reason: e.target.value } : null)}
+                    placeholder="e.g. Order cancelled — customer refund"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-stone-200 focus:ring-2 focus:ring-primary/20 outline-none text-sm"
+                  />
+                </div>
+
+                <div className="bg-blue-50 border border-blue-100 rounded-xl p-3 text-[11px] text-blue-900 leading-relaxed">
+                  Paystack refunds the customer directly from your platform Paystack balance (usually 3–10 business days) and sends them an email confirmation automatically.
+                </div>
+
+                {refundModalState.error && (
+                  <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs font-bold text-red-700 flex items-center gap-2">
+                    <TriangleAlert size={14} className="shrink-0" />
+                    <span>{refundModalState.error}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex gap-3 pt-2">
+                <button
+                  type="button"
+                  disabled={refundModalState.submitting}
+                  onClick={() => setRefundModalState(null)}
+                  className="flex-1 py-3 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-xl font-bold text-xs transition-all cursor-pointer disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={refundModalState.submitting}
+                  onClick={handleSubmitPaystackRefund}
+                  className="flex-1 py-3 bg-red-600 hover:bg-red-700 text-white rounded-xl font-bold text-xs flex items-center justify-center gap-2 shadow-lg shadow-red-100 transition-all cursor-pointer disabled:opacity-50"
+                >
+                  {refundModalState.submitting ? <Loader2 size={15} className="animate-spin" /> : <RotateCcw size={15} />}
+                  {refundModalState.submitting ? 'Submitting to Paystack...' : 'Confirm & Issue Refund'}
                 </button>
               </div>
             </motion.div>
@@ -5116,46 +9849,95 @@ function SupportTicketManager({
 
 function TeamMemberEditor({ 
   restaurants,
+  transportContractors = [],
+  initialContractorId = '',
+  initialMember,
   onSave, 
   onCancel 
 }: { 
   restaurants: Restaurant[];
-  onSave: (member: AuthorizedUser) => void; 
-  onCancel: () => void;
+  transportContractors?: TransportRentalContractor[];
+  initialContractorId?: string;
+  initialMember?: AuthorizedUser | null;
+  onSave: (m: AuthorizedUser) => void; 
+  onCancel: () => void; 
 }) {
-  const [formData, setFormData] = useState<AuthorizedUser>({
-    email: '',
-    role: 'driver',
-    accessCode: Math.floor(100000 + Math.random() * 900000).toString(),
-    restaurantId: ''
-  });
+  const buildInitialForm = (): AuthorizedUser => {
+    if (initialMember) {
+      return {
+        email: initialMember.email || '',
+        role: initialMember.role,
+        accessCode: initialMember.accessCode || Math.floor(100000 + Math.random() * 900000).toString(),
+        restaurantId: initialMember.restaurantId || '',
+        contractorId: initialMember.contractorId || '',
+        driverPayoutMode: initialMember.role === 'driver' ? 'thursday_erp_csv' : undefined
+      };
+    }
+    const prefilledContractor = initialContractorId ? transportContractors.find(c => c.id === initialContractorId) : undefined;
+    return {
+      email: prefilledContractor?.email || '',
+      role: initialContractorId ? 'rental_contractor' : 'driver',
+      accessCode: Math.floor(100000 + Math.random() * 900000).toString(),
+      restaurantId: '',
+      contractorId: initialContractorId || '',
+      driverPayoutMode: initialContractorId ? undefined : 'thursday_erp_csv'
+    };
+  };
+
+  const [formData, setFormData] = useState<AuthorizedUser>(buildInitialForm);
+
+  useEffect(() => {
+    setFormData(buildInitialForm());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialMember, initialContractorId]);
 
   return (
-    <div className="card border-2 border-primary/20 bg-primary/5">
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 mb-4">
+    <div className="card border-2 border-primary/20 bg-primary/5 space-y-4">
+      <div className="flex items-center justify-between">
+        <h3 className="text-sm font-black uppercase tracking-wider text-text-main">
+          {initialMember ? `Edit Team Member (${initialMember.email})` : 'Register Team Member & Assign Role'}
+        </h3>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
         <div>
           <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Google Email</label>
           <input 
             type="email"
             placeholder="user@gmail.com"
             value={formData.email}
+            readOnly={Boolean(initialMember)}
             onChange={e => setFormData({ ...formData, email: e.target.value })}
-            className="w-full px-3 py-2 rounded-lg border border-border-custom focus:ring-2 focus:ring-primary/20 outline-none"
+            className={cn(
+              "w-full px-3 py-2 rounded-lg border border-border-custom focus:ring-2 focus:ring-primary/20 outline-none",
+              initialMember ? "bg-stone-100 text-stone-600 cursor-not-allowed" : "bg-white"
+            )}
           />
         </div>
         <div>
           <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Role</label>
           <select 
             value={formData.role}
-            onChange={e => setFormData({ ...formData, role: e.target.value as any, restaurantId: '' })}
+            onChange={e => {
+              const nextRole = e.target.value as AuthorizedUser['role'];
+              setFormData({
+                ...formData,
+                role: nextRole,
+                restaurantId: '',
+                contractorId: '',
+                driverPayoutMode: nextRole === 'driver' ? 'thursday_erp_csv' : undefined
+              });
+            }}
             className="w-full px-3 py-2 rounded-lg border border-border-custom focus:ring-2 focus:ring-primary/20 outline-none bg-white font-bold"
           >
             <option value="driver">Driver</option>
             <option value="restaurant">Restaurant Partner</option>
             <option value="franchise">Franchise Partner</option>
+            <option value="rental_contractor">Transport Rental Contractor</option>
             <option value="admin">Admin</option>
             <option value="admin_junior">Admin Junior</option>
             <option value="admin_senior">Admin Senior</option>
+            <option value="accountant">Accountant</option>
           </select>
         </div>
         {formData.role === 'restaurant' && (
@@ -5188,6 +9970,30 @@ function TeamMemberEditor({
             </select>
           </div>
         )}
+        {formData.role === 'rental_contractor' && (
+          <div className="animate-in slide-in-from-left-2 duration-300">
+            <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Link to Rental Contractor</label>
+            <select 
+              value={formData.contractorId || ''}
+              onChange={e => {
+                const picked = transportContractors.find(c => c.id === e.target.value);
+                setFormData({
+                  ...formData,
+                  contractorId: e.target.value,
+                  email: formData.email || picked?.email || ''
+                });
+              }}
+              className="w-full px-3 py-2 rounded-lg border border-cyan-500/40 focus:ring-2 focus:ring-cyan-500/20 outline-none bg-white font-bold text-cyan-800"
+            >
+              <option value="">Select Contractor...</option>
+              {transportContractors.map(c => (
+                <option key={c.id} value={c.id}>
+                  {c.name} ({c.transportType === 'both' ? 'Bicycle & Scooter' : c.transportType})
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
         <div>
           <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Access Code</label>
           <div className="flex gap-2">
@@ -5195,11 +10001,12 @@ function TeamMemberEditor({
               type="text"
               value={formData.accessCode || ''}
               onChange={e => setFormData({ ...formData, accessCode: e.target.value })}
-              className="w-full px-3 py-2 rounded-lg border border-border-custom font-mono focus:ring-2 focus:ring-primary/20 outline-none"
+              className="w-full px-3 py-2 rounded-lg border border-border-custom font-mono focus:ring-2 focus:ring-primary/20 outline-none bg-white"
             />
             <button 
+              type="button"
               onClick={() => setFormData({ ...formData, accessCode: Math.floor(100000 + Math.random() * 900000).toString() })}
-              className="p-2 bg-white border border-stone-200 rounded-lg hover:bg-stone-50"
+              className="p-2 bg-white border border-stone-200 rounded-lg hover:bg-stone-50 cursor-pointer"
               title="Regenerate"
             >
               <Key size={18} />
@@ -5207,20 +10014,38 @@ function TeamMemberEditor({
           </div>
         </div>
       </div>
+
+      {formData.role === 'driver' && (
+        <div className="bg-amber-50/80 border border-amber-200 rounded-xl px-4 py-3 text-xs font-semibold text-amber-900 flex items-center gap-2.5">
+          <Clock size={16} className="text-amber-600 shrink-0" />
+          <span>
+            All platform drivers are paid via the <strong>Thursday 23:59 CAT ERP CSV</strong> batch EFT process (95% of Delivery Pricing Configuration + 85% tips on online orders, less 5% platform fee on completed COD orders).
+          </span>
+        </div>
+      )}
+
       <div className="flex justify-end gap-3">
         <button 
+          type="button"
           onClick={onCancel}
-          className="px-4 py-2 text-sm font-bold text-text-dim hover:text-text-main"
+          className="px-4 py-2 text-sm font-bold text-text-dim hover:text-text-main cursor-pointer"
         >
           Cancel
         </button>
         <button 
+          type="button"
           onClick={() => onSave(formData)}
-          disabled={!formData.email || !formData.accessCode || (formData.role === 'restaurant' && !formData.restaurantId) || (formData.role === 'franchise' && !formData.restaurantId)}
-          className="btn-primary flex items-center gap-2 px-6 disabled:opacity-50"
+          disabled={
+            !formData.email ||
+            !formData.accessCode ||
+            (formData.role === 'restaurant' && !formData.restaurantId) ||
+            (formData.role === 'franchise' && !formData.restaurantId) ||
+            (formData.role === 'rental_contractor' && !formData.contractorId)
+          }
+          className="btn-primary flex items-center gap-2 px-6 disabled:opacity-50 cursor-pointer"
         >
           <Save size={18} />
-          Register Member
+          {initialMember ? 'Update Member' : 'Register Member'}
         </button>
       </div>
     </div>
@@ -5239,8 +10064,12 @@ function ProductEditor({
   onCancel: () => void;
   key?: React.Key;
 }) {
+  const initialOriginalPrice = typeof initialData?.originalPrice === 'number' && initialData.originalPrice > 0
+    ? initialData.originalPrice
+    : (initialData?.price || 0);
   const [formData, setFormData] = useState<Partial<FoodProduct>>({
     name: initialData?.name || '',
+    originalPrice: initialOriginalPrice,
     price: initialData?.price || 0,
     category: initialData?.category || '',
     description: initialData?.description || '',
@@ -5251,11 +10080,16 @@ function ProductEditor({
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const selectedRestaurantObj = restaurants.find(r => r.id === formData.restaurantId);
+  const effectiveCommRate = getEffectiveCommissionPercentage(selectedRestaurantObj);
+  const originalPriceValue = Number(formData.originalPrice || 0);
+  const commissionFeeAmount = calculateCommissionFeeAmount(originalPriceValue, effectiveCommRate);
+  const computedFinalPrice = calculatePriceWithCommission(originalPriceValue, effectiveCommRate);
+
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    // Allow selecting files up to 20MB, but target compression to 0.5MB
     if (file.size > 20 * 1024 * 1024) {
       setError('File is too large. Max size is 20MB.');
       return;
@@ -5265,20 +10099,9 @@ function ProductEditor({
     setError(null);
 
     try {
-      const options = {
-        maxSizeMB: 0.5,
-        maxWidthOrHeight: 1280,
-        useWebWorker: true,
-      };
-
-      const compressedFile = await imageCompression(file, options);
-      const reader = new FileReader();
-      reader.readAsDataURL(compressedFile);
-      reader.onloadend = () => {
-        const base64data = reader.result as string;
-        setFormData(prev => ({ ...prev, imageUrl: base64data }));
-        setIsCompressing(false);
-      };
+      const base64data = await compressImage(file, { maxWidth: 800, maxHeight: 800, quality: 0.82 });
+      setFormData(prev => ({ ...prev, imageUrl: base64data }));
+      setIsCompressing(false);
     } catch (err) {
       console.error('Compression error:', err);
       setError('Failed to process image.');
@@ -5373,11 +10196,20 @@ function ProductEditor({
             </select>
           </div>
           <div>
-            <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Price (R)</label>
+            <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Original Price (R)</label>
             <input 
               type="number"
-              value={formData.price || 0}
-              onChange={e => setFormData({ ...formData, price: Number(e.target.value) })}
+              min="0"
+              step="0.01"
+              value={formData.originalPrice ?? ''}
+              onChange={e => {
+                const orig = Number(e.target.value);
+                setFormData({
+                  ...formData,
+                  originalPrice: orig,
+                  price: calculatePriceWithCommission(orig, effectiveCommRate),
+                });
+              }}
               className="w-full px-3 py-2 rounded-lg border border-border-custom focus:ring-2 focus:ring-primary/20 outline-none"
             />
           </div>
@@ -5390,6 +10222,18 @@ function ProductEditor({
               placeholder="e.g. Mains, Sides"
               className="w-full px-3 py-2 rounded-lg border border-border-custom focus:ring-2 focus:ring-primary/20 outline-none"
             />
+          </div>
+          <div className="md:col-span-2 bg-white border border-border-custom rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs text-stone-600">
+              <span className="block text-[10px] font-bold uppercase text-text-dim">
+                Auto Commission Markup ({effectiveCommRate}%)
+              </span>
+              Original {formatCurrency(originalPriceValue)} + Fee {formatCurrency(commissionFeeAmount)}
+            </div>
+            <div className="text-right">
+              <span className="block text-[9px] font-black uppercase text-emerald-700">Final Menu Price</span>
+              <span className="text-base font-black text-emerald-700 font-mono">{formatCurrency(computedFinalPrice)}</span>
+            </div>
           </div>
           <div className="md:col-span-2">
             <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Description</label>
@@ -5410,7 +10254,12 @@ function ProductEditor({
           Cancel
         </button>
         <button 
-          onClick={() => onSave(formData)}
+          onClick={() => onSave({
+            ...formData,
+            originalPrice: originalPriceValue,
+            price: computedFinalPrice,
+            appliedCommissionPercentage: effectiveCommRate,
+          })}
           className="btn-primary flex items-center gap-2 px-6"
         >
           <Save size={18} />
@@ -5423,54 +10272,115 @@ function ProductEditor({
 
 function RestaurantEditor({ 
   initialData, 
+  transportContractors = [],
   onSave, 
   onCancel,
-  defaultFranchise = false
+  defaultFranchise = false,
+  defaultInformalSpot = false,
+  defaultGatewayMode = 'live'
 }: { 
   initialData?: Restaurant; 
+  transportContractors?: TransportRentalContractor[];
   onSave: (r: Partial<Restaurant>) => void; 
   onCancel: () => void;
   key?: React.Key;
   defaultFranchise?: boolean;
+  defaultInformalSpot?: boolean;
+  defaultGatewayMode?: 'live' | 'test';
 }) {
+  const { isOwner } = useAuth();
   const [formData, setFormData] = useState<Partial<Restaurant>>({
+    id: initialData?.id,
+    franchiseId: initialData?.franchiseId,
     name: initialData?.name || '',
     description: initialData?.description || '',
     imageUrl: initialData?.imageUrl || '',
-    category: initialData?.category || '',
-    rating: initialData?.rating || 4.5,
+    category: initialData?.category || (defaultInformalSpot ? 'Kota / Informal Spot' : ''),
+    rating: (initialData?.ratingCount && initialData.ratingCount > 0 && typeof initialData?.rating === 'number') ? initialData.rating : 0,
+    ratingCount: initialData?.ratingCount || 0,
+    totalRatings: initialData?.totalRatings || 0,
     deliveryTime: initialData?.deliveryTime || '20-30 min',
     address: initialData?.address || '',
+    lat: initialData?.lat || 0,
+    lng: initialData?.lng || 0,
     isOpen: initialData?.isOpen ?? true,
     paystackSubaccountCode: initialData?.paystackSubaccountCode || '',
-    commissionPercentage: initialData?.commissionPercentage ?? 13,
+    paystackSubaccountVerified: initialData?.paystackSubaccountVerified,
+    paystackSubaccountActive: initialData?.paystackSubaccountActive,
+    paystackSubaccountSettlementBank: initialData?.paystackSubaccountSettlementBank,
+    paystackSubaccountAccountNumberMask: initialData?.paystackSubaccountAccountNumberMask,
+    paystackSubaccountAccountName: initialData?.paystackSubaccountAccountName,
+    paystackSubaccountCheckedAt: initialData?.paystackSubaccountCheckedAt,
+    commissionPercentage: initialData ? getEffectiveCommissionPercentage(initialData as Restaurant) : 7,
     visibilityPerimeter: initialData?.visibilityPerimeter ?? 6,
     isBatchingDisabled: initialData?.isBatchingDisabled ?? false,
     pendingTakebackAmount: initialData?.pendingTakebackAmount ?? 0,
     penaltyDebt: initialData?.penaltyDebt ?? 0,
-    isFranchise: initialData?.isFranchise ?? defaultFranchise
+    pendingRefundDebt: initialData?.pendingRefundDebt ?? 0,
+    isFranchise: initialData?.isFranchise ?? defaultFranchise,
+    isInformalSpot: initialData?.isInformalSpot ?? defaultInformalSpot,
+    spotType: initialData?.spotType ?? ((defaultInformalSpot || initialData?.isInformalSpot) ? 'kota_spot' : 'standard'),
+    customDeliveryFee: initialData?.customDeliveryFee ?? 20,
+    hasInHouseDrivers: initialData?.hasInHouseDrivers ?? defaultInformalSpot,
+    transportContractorId: initialData?.transportContractorId || '',
+    transportContractorName: initialData?.transportContractorName || '',
+    transportRentalVehicleType: initialData?.transportRentalVehicleType || 'bicycle',
+    transportRentalUnits: initialData?.transportRentalUnits ?? 1
   });
   const [isCompressing, setIsCompressing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const isInformalMode = Boolean(formData.isInformalSpot || formData.spotType === 'kota_spot');
+  const isFranchiseMode = Boolean(formData.isFranchise || formData.spotType === 'franchise_or_independent');
+
   const handleSave = () => {
-    const rate = Number(formData.commissionPercentage ?? 13);
-    if (isNaN(rate) || rate < 13 || rate > 18) {
-      setError('Commission percentage must be between 13% and 18%');
+    const isInformal = isInformalMode;
+    const isFranchise = isFranchiseMode;
+    const hasInHouse = Boolean(formData.hasInHouseDrivers && !isFranchise);
+
+    const rate = Number(formData.commissionPercentage ?? 7);
+    const preservedOwnerSpecialRate = Boolean(
+      initialData?.commissionPercentage !== undefined &&
+      initialData.commissionPercentage >= 5 &&
+      initialData.commissionPercentage < 7 &&
+      rate === initialData.commissionPercentage
+    );
+    if (isNaN(rate) || rate > 9) {
+      setError('Commission rate cannot exceed 9%. Standard range is 7% - 9% on top of original menu price.');
       return;
     }
-    onSave({
+    if (rate < 5) {
+      setError('Commission rate cannot be lower than 5%.');
+      return;
+    }
+    if (rate < 7 && !isOwner && !preservedOwnerSpecialRate) {
+      setError('Only the Platform Owner can set a commission rate below 7% (down to 5%). Standard range is 7% - 9%.');
+      return;
+    }
+    const savedId = initialData?.id || formData.id;
+    const payload: Partial<Restaurant> = {
+      ...initialData,
       ...formData,
-      commissionPercentage: rate
-    });
+      hasInHouseDrivers: hasInHouse,
+      commissionPercentage: rate,
+      spotType: isInformal ? 'kota_spot' : (isFranchise ? 'franchise_or_independent' : 'standard')
+    };
+    if (savedId) {
+      payload.id = savedId;
+    } else {
+      delete payload.id;
+    }
+    if (!payload.franchiseId) {
+      delete payload.franchiseId;
+    }
+    onSave(payload);
   };
 
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    // Allow selecting files up to 20MB, but target compression to 0.5MB
     if (file.size > 20 * 1024 * 1024) {
       setError('File is too large. Max size is 20MB.');
       return;
@@ -5480,20 +10390,9 @@ function RestaurantEditor({
     setError(null);
 
     try {
-      const options = {
-        maxSizeMB: 0.5,
-        maxWidthOrHeight: 1280,
-        useWebWorker: true,
-      };
-
-      const compressedFile = await imageCompression(file, options);
-      const reader = new FileReader();
-      reader.readAsDataURL(compressedFile);
-      reader.onloadend = () => {
-        const base64data = reader.result as string;
-        setFormData(prev => ({ ...prev, imageUrl: base64data }));
-        setIsCompressing(false);
-      };
+      const base64data = await compressImage(file, { maxWidth: 800, maxHeight: 800, quality: 0.82 });
+      setFormData(prev => ({ ...prev, imageUrl: base64data }));
+      setIsCompressing(false);
     } catch (err) {
       console.error('Compression error:', err);
       setError('Failed to process image.');
@@ -5602,35 +10501,293 @@ function RestaurantEditor({
               className="w-full px-3 py-2 rounded-lg border border-border-custom focus:ring-2 focus:ring-primary/20 outline-none"
             />
           </div>
-          <div className="flex flex-col justify-center bg-stone-50 border border-stone-200/60 rounded-xl px-4 py-2">
-            <span className="text-[10px] font-bold text-text-dim uppercase">Store Address</span>
-            <span className="text-xs font-bold text-primary truncate mt-0.5">
-              {formData.address || 'Synced automatically from partner account profile'}
-            </span>
+          <div className="md:col-span-2 bg-stone-50/80 border border-stone-200/80 rounded-2xl p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[10px] font-bold text-text-dim uppercase tracking-wider flex items-center gap-1.5">
+                <MapPin size={13} className="text-primary" /> Store Location & GPS Coordinates
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  if (navigator.geolocation) {
+                    navigator.geolocation.getCurrentPosition(
+                      (pos) => {
+                        setFormData(prev => ({
+                          ...prev,
+                          lat: Number(pos.coords.latitude.toFixed(6)),
+                          lng: Number(pos.coords.longitude.toFixed(6))
+                        }));
+                      },
+                      (err) => {
+                        console.warn("Could not get GPS position:", err);
+                      },
+                      { enableHighAccuracy: true, timeout: 10000 }
+                    );
+                  }
+                }}
+                className="text-[10px] font-bold text-primary hover:underline flex items-center gap-1 cursor-pointer"
+              >
+                <LocateFixed size={12} /> Auto-detect GPS Pin
+              </button>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+              <div className="md:col-span-1">
+                <label className="block text-[9px] font-bold text-stone-500 uppercase mb-0.5">Physical Address</label>
+                <input 
+                  type="text"
+                  value={formData.address || ''}
+                  onChange={e => setFormData({ ...formData, address: e.target.value })}
+                  placeholder="Street, City, Postal Code"
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-border-custom bg-white text-xs outline-none focus:ring-2 focus:ring-primary/20"
+                />
+              </div>
+              <div>
+                <label className="block text-[9px] font-bold text-stone-500 uppercase mb-0.5">Latitude</label>
+                <input 
+                  type="number"
+                  step="0.000001"
+                  value={formData.lat ?? 0}
+                  onChange={e => setFormData({ ...formData, lat: parseFloat(e.target.value) || 0 })}
+                  placeholder="-25.7479"
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-border-custom bg-white text-xs font-mono outline-none focus:ring-2 focus:ring-primary/20"
+                />
+              </div>
+              <div>
+                <label className="block text-[9px] font-bold text-stone-500 uppercase mb-0.5">Longitude</label>
+                <input 
+                  type="number"
+                  step="0.000001"
+                  value={formData.lng ?? 0}
+                  onChange={e => setFormData({ ...formData, lng: parseFloat(e.target.value) || 0 })}
+                  placeholder="28.2293"
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-border-custom bg-white text-xs font-mono outline-none focus:ring-2 focus:ring-primary/20"
+                />
+              </div>
+            </div>
+            <p className="text-[9px] text-stone-400">Used for customer delivery radius distance calculations and map markers on the customer storefront.</p>
           </div>
-          <div>
-            <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Paystack Subaccount Code</label>
-            <input 
-              type="text"
+          <div className="md:col-span-2">
+            <PaystackSubaccountField
+              label="Paystack Subaccount Code"
               value={formData.paystackSubaccountCode || ''}
-              onChange={e => setFormData({ ...formData, paystackSubaccountCode: e.target.value })}
-              placeholder="e.g. ACCT_xxxxxxxxx"
-              className="w-full px-3 py-2 rounded-lg border border-border-custom focus:ring-2 focus:ring-primary/20 outline-none"
+              meta={{
+                paystackSubaccountVerified: formData.paystackSubaccountVerified,
+                paystackSubaccountActive: formData.paystackSubaccountActive,
+                paystackSubaccountSettlementBank: formData.paystackSubaccountSettlementBank,
+                paystackSubaccountAccountNumberMask: formData.paystackSubaccountAccountNumberMask,
+                paystackSubaccountAccountName: formData.paystackSubaccountAccountName,
+                paystackSubaccountCheckedAt: formData.paystackSubaccountCheckedAt
+              }}
+              defaultBusinessName={formData.name || ''}
+              defaultPercentageCharge={Number(formData.commissionPercentage ?? 7)}
+              entityType="restaurant"
+              entityId={formData.id || initialData?.id}
+              defaultGatewayMode={defaultGatewayMode}
+              onChangeMeta={(meta) => setFormData(prev => ({ ...prev, ...meta }))}
             />
           </div>
           <div>
             <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Commission Percentage (%)</label>
             <input 
               type="number"
-              value={formData.commissionPercentage ?? 13}
+              value={formData.commissionPercentage ?? 7}
               onChange={e => setFormData({ ...formData, commissionPercentage: Number(e.target.value) })}
-              min="13"
-              max="18"
+              min={isOwner ? "5" : "7"}
+              max="9"
               step="0.1"
-              placeholder="13"
-              className="w-full px-3 py-2 rounded-lg border border-border-custom focus:ring-2 focus:ring-primary/20 outline-none"
+              placeholder="7"
+              className="w-full px-3 py-2 rounded-lg border border-border-custom focus:ring-2 focus:ring-primary/20 outline-none font-bold"
             />
-            <p className="text-[9px] text-text-dim mt-0.5">Default/Min: 13%, Max: 18%</p>
+            <p className="text-[9px] text-text-dim mt-0.5">
+              {isOwner
+                ? "Owner Access: 7% - 9% standard, or 5% - 6.9% Owner Special Rate (added on top of original menu price and paid to platform at checkout)."
+                : "Standard Commission Rate: 7% - 9% across all kitchens (Only the Platform Owner can set 5% - 6.9% in the Owner Portal)."}
+            </p>
+          </div>
+
+          {/* Independent Restaurant In-House Drivers Mode */}
+          {!formData.isInformalSpot && !formData.isFranchise && (
+            <div className="md:col-span-2 bg-blue-500/10 border border-blue-500/30 p-4 rounded-2xl space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span className="text-xs font-black uppercase text-blue-900 tracking-wider flex items-center gap-1.5">
+                    <Bike size={14} className="text-blue-700" />
+                    In-House Drivers Mode (Self-Delivery Logistics)
+                  </span>
+                  <p className="text-[10px] text-stone-600 font-medium mt-0.5">
+                    Assign in-house drivers and set custom delivery fees (5% platform fee applies at checkout on delivery fees over R10).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextVal = !formData.hasInHouseDrivers;
+                    setFormData({
+                      ...formData,
+                      hasInHouseDrivers: nextVal,
+                      commissionPercentage: formData.commissionPercentage && formData.commissionPercentage >= 5 && formData.commissionPercentage <= 9
+                        ? formData.commissionPercentage
+                        : 7,
+                      customDeliveryFee: nextVal ? (formData.customDeliveryFee ?? 20) : formData.customDeliveryFee
+                    });
+                  }}
+                  className={cn(
+                    "px-3 py-1.5 rounded-lg text-xs font-black uppercase tracking-wider transition-all border cursor-pointer flex items-center gap-1.5",
+                    formData.hasInHouseDrivers
+                      ? "bg-blue-600 text-white border-blue-700 shadow-sm"
+                      : "bg-white text-stone-600 border-stone-200 hover:bg-stone-50"
+                  )}
+                >
+                  <Bike size={13} />
+                  {formData.hasInHouseDrivers ? "IN-HOUSE DRIVERS ON" : "PLATFORM COURIERS"}
+                </button>
+              </div>
+
+              {formData.hasInHouseDrivers && (
+                <div className="space-y-3 pt-3 border-t border-blue-500/20">
+                  <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-2.5 text-[11px] text-blue-950 font-medium">
+                    <strong>Commission &amp; Delivery Fee Split:</strong> All kitchens run on <strong>7% – 9%</strong> (7% Basic = 2 Ads, 8% Silver = 4 Ads, 9% Gold = 10 Ads). Only the Owner can enter <strong>5% – 6.9%</strong> above. In-house delivery fees over R10 carry a 5% platform fee collected at checkout.
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[10px] font-bold text-blue-900 uppercase mb-1">
+                        Select Commission Tier (7% - 9%)
+                      </label>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {[
+                          { rate: 7, label: '7% Basic', equiv: 'Basic (2 Ads)' },
+                          { rate: 8, label: '8% Silver', equiv: 'Silver (4 Ads)' },
+                          { rate: 9, label: '9% Gold', equiv: 'Gold (10 Ads)' },
+                        ].map(tier => (
+                          <button
+                            key={tier.rate}
+                            type="button"
+                            onClick={() => setFormData({ ...formData, commissionPercentage: tier.rate })}
+                            className={cn(
+                              "p-2 rounded-lg border text-left cursor-pointer transition-all",
+                              formData.commissionPercentage === tier.rate
+                                ? "bg-blue-600 text-white border-blue-700 shadow-sm"
+                                : "bg-white text-stone-700 border-stone-200 hover:bg-stone-50"
+                            )}
+                          >
+                            <div className="text-xs font-black">{tier.label}</div>
+                            <div className={cn("text-[9px]", formData.commissionPercentage === tier.rate ? "text-blue-100" : "text-stone-500")}>
+                              {tier.equiv}
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-[10px] font-bold text-blue-900 uppercase mb-1">
+                        In-House Delivery Fee (Rands)
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="1"
+                        value={formData.customDeliveryFee ?? 20}
+                        onChange={e => setFormData({ ...formData, customDeliveryFee: Number(e.target.value) })}
+                        className="w-full px-3 py-2 rounded-lg border border-blue-300 bg-white text-xs font-bold focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                        placeholder="20"
+                      />
+                      <p className="text-[9px] text-blue-800 mt-0.5">Delivery fees over R10 incur a 5% platform fee taken at checkout; ≤ R10 has 0% platform fee.</p>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Informal / Kota Spot Configuration */}
+          <div className="md:col-span-2 bg-amber-500/10 border border-amber-500/30 p-4 rounded-2xl space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <span className="text-xs font-black uppercase text-amber-900 tracking-wider flex items-center gap-1.5">
+                  🥪 Informal Spot / Kota Spot Mode
+                </span>
+                <p className="text-[10px] text-stone-600 font-medium">
+                  Standard commission rate is 7% - 9% across all kitchens (Owner can set down to 5% in the Owner Portal).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const nextIsInformal = !formData.isInformalSpot;
+                  setFormData({
+                    ...formData,
+                    isInformalSpot: nextIsInformal,
+                    spotType: nextIsInformal ? 'kota_spot' : 'standard',
+                    hasInHouseDrivers: nextIsInformal ? true : formData.hasInHouseDrivers,
+                    commissionPercentage: formData.commissionPercentage && formData.commissionPercentage >= 5 && formData.commissionPercentage <= 9
+                      ? formData.commissionPercentage
+                      : 7,
+                    category: formData.category || (nextIsInformal ? 'Kota / Informal Spot' : '')
+                  });
+                }}
+                className={cn(
+                  "px-3 py-1.5 rounded-lg text-xs font-black uppercase tracking-wider transition-all border cursor-pointer",
+                  formData.isInformalSpot
+                    ? "bg-amber-500 text-stone-950 border-amber-600 shadow-sm"
+                    : "bg-white text-stone-600 border-stone-200 hover:bg-stone-50"
+                )}
+              >
+                {formData.isInformalSpot ? "INFORMAL KOTA SPOT" : "STANDARD RESTAURANT"}
+              </button>
+            </div>
+
+            {formData.isInformalSpot && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-amber-500/20">
+                <div>
+                  <label className="block text-[10px] font-bold text-amber-900 uppercase mb-1">
+                    In-House Delivery Fee (Rands)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    value={formData.customDeliveryFee ?? 20}
+                    onChange={e => setFormData({ ...formData, customDeliveryFee: Number(e.target.value) })}
+                    className="w-full px-3 py-1.5 rounded-lg border border-amber-300 bg-white text-xs font-bold focus:outline-none focus:ring-2 focus:ring-amber-500/20"
+                    placeholder="20"
+                  />
+                  <p className="text-[9px] text-amber-800 mt-0.5">5% platform fee is deducted at checkout when in-house delivery fee is over R10.</p>
+                </div>
+                <div className="flex flex-col justify-between">
+                  <div>
+                    <label className="block text-[10px] font-bold text-amber-900 uppercase mb-1">
+                      In-House Drivers Logistics
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextInHouse = !formData.hasInHouseDrivers;
+                        setFormData({
+                          ...formData,
+                          hasInHouseDrivers: nextInHouse
+                        });
+                      }}
+                      className={cn(
+                        "w-full px-3 py-1.5 rounded-lg text-xs font-black uppercase tracking-wider transition-all border cursor-pointer flex items-center justify-center gap-1.5",
+                        formData.hasInHouseDrivers
+                          ? "bg-amber-600 text-white border-amber-700 shadow-sm"
+                          : "bg-white text-stone-600 border-amber-300 hover:bg-amber-50"
+                      )}
+                    >
+                      <Bike size={13} />
+                      {formData.hasInHouseDrivers ? "IN-HOUSE DRIVERS ON" : "ENABLE IN-HOUSE DRIVERS"}
+                    </button>
+                  </div>
+                  <p className="text-[9px] text-amber-800 mt-1">
+                    {isOwner
+                      ? "Owner access: Commission can be set between 5% and 9%."
+                      : "Standard range 7%-9%. Only Platform Owner can set below 7% (down to 5%)."}
+                  </p>
+                </div>
+              </div>
+            )}
           </div>
           <div>
             <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Visibility Perimeter</label>
@@ -5639,11 +10796,12 @@ function RestaurantEditor({
               onChange={e => setFormData({ ...formData, visibilityPerimeter: Number(e.target.value) })}
               className="w-full px-3 py-2 rounded-lg border border-border-custom focus:ring-2 focus:ring-primary/20 outline-none text-xs font-bold bg-white"
             >
+              <option value={999999}>Global (Worldwide)</option>
               <option value={6}>&lt; or = 6km visibility</option>
               <option value={4.5}>&lt; or = 4,5 km visibility</option>
               <option value={3}>&lt; or =3 km visibility</option>
             </select>
-            <p className="text-[9px] text-text-dim mt-0.5">Limits customer visibility distance to prevent high delivery fees for duplicate items.</p>
+            <p className="text-[9px] text-text-dim mt-0.5">Limits customer visibility distance, or choose Global to allow customers anywhere in the world to view and order for in-store collection.</p>
           </div>
           <div>
             <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Customer Batch Countdown Window</label>
@@ -5689,6 +10847,113 @@ function RestaurantEditor({
               </button>
             </div>
           )}
+          {formData.pendingRefundDebt !== undefined && formData.pendingRefundDebt > 0 && (
+            <div className="flex flex-col justify-center bg-indigo-50 border border-indigo-200 rounded-xl px-4 py-2">
+              <span className="text-[10px] font-bold text-indigo-800 uppercase">Pending Customer Refund Recovery</span>
+              <span className="text-xs font-bold text-indigo-900 mt-0.5">
+                R {(formData.pendingRefundDebt ?? 0).toFixed(2)}
+              </span>
+              <p className="text-[8px] text-indigo-700 mb-1.5">Auto-deducted from upcoming online Paystack payouts.</p>
+              <button
+                type="button"
+                onClick={() => setFormData({ ...formData, pendingRefundDebt: 0 })}
+                className="px-2 py-0.5 bg-indigo-600 hover:bg-indigo-700 text-white text-[8px] font-black uppercase rounded cursor-pointer self-start"
+              >
+                Clear Refund Debt
+              </button>
+            </div>
+          )}
+          {/* Transport Rental Service Gateway Assignment */}
+          {!isFranchiseMode && (
+            <div className="md:col-span-2 bg-cyan-50/70 border border-cyan-200 p-4 rounded-2xl space-y-3">
+              <div>
+                <span className="text-xs font-black uppercase text-cyan-950 tracking-wider flex items-center gap-1.5">
+                  <Bike size={14} className="text-cyan-700" />
+                  Transport Rental Service — Restaurant Payment Gateway
+                </span>
+                <p className="text-[10px] text-cyan-900/75 font-medium mt-0.5">
+                  Select the bicycle/scooter rental contractor this restaurant rents from to activate a monthly Paystack rental gateway in their Restaurant Portal.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="md:col-span-1">
+                  <label className="block text-[10px] font-bold text-cyan-900 uppercase mb-1">Rental Contractor</label>
+                  <select
+                    value={formData.transportContractorId || ''}
+                    onChange={e => {
+                      const cId = e.target.value;
+                      const picked = transportContractors.find(c => c.id === cId);
+                      setFormData({
+                        ...formData,
+                        transportContractorId: cId,
+                        transportContractorName: picked?.name || '',
+                        transportRentalVehicleType: picked
+                          ? (picked.transportType === 'scooter' ? 'scooter' : 'bicycle')
+                          : 'bicycle',
+                        transportRentalUnits: formData.transportRentalUnits ?? 1
+                      });
+                    }}
+                    className="w-full px-3 py-2 rounded-lg border border-cyan-300 bg-white text-xs font-bold outline-none focus:ring-2 focus:ring-cyan-500/20"
+                  >
+                    <option value="">None (No Transport Rental)</option>
+                    {transportContractors.filter(c => c.isActive || c.id === formData.transportContractorId).map(c => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} ({c.transportType === 'both' ? `🚲 R${c.monthlyRateBicycle ?? 200} / 🛵 R${c.monthlyRateScooter ?? 200}` : c.transportType === 'scooter' ? `🛵 R${c.monthlyRateScooter ?? 200}` : `🚲 R${c.monthlyRateBicycle ?? 200}`}/mo)
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {formData.transportContractorId && (() => {
+                  const selectedContractor = transportContractors.find(c => c.id === formData.transportContractorId);
+                  return (
+                    <>
+                      <div>
+                        <label className="block text-[10px] font-bold text-cyan-900 uppercase mb-1">Rented Transport Type</label>
+                        <select
+                          value={formData.transportRentalVehicleType || 'bicycle'}
+                          onChange={e => setFormData({ ...formData, transportRentalVehicleType: e.target.value as TransportRentalVehicleType })}
+                          disabled={selectedContractor && selectedContractor.transportType !== 'both'}
+                          className="w-full px-3 py-2 rounded-lg border border-cyan-300 bg-white text-xs font-bold outline-none disabled:opacity-70"
+                        >
+                          {(!selectedContractor || selectedContractor.transportType === 'bicycle' || selectedContractor.transportType === 'both') && (
+                            <option value="bicycle">🚲 Bicycle (R{selectedContractor?.monthlyRateBicycle ?? 200}/mo)</option>
+                          )}
+                          {(!selectedContractor || selectedContractor.transportType === 'scooter' || selectedContractor.transportType === 'both') && (
+                            <option value="scooter">🛵 Scooter (R{selectedContractor?.monthlyRateScooter ?? 200}/mo)</option>
+                          )}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-bold text-cyan-900 uppercase mb-1">Units Rented</label>
+                        <input
+                          type="number"
+                          min="1"
+                          step="1"
+                          value={formData.transportRentalUnits ?? 1}
+                          onChange={e => setFormData({ ...formData, transportRentalUnits: Math.max(1, Number(e.target.value) || 1) })}
+                          className="w-full px-3 py-2 rounded-lg border border-cyan-300 bg-white text-xs font-bold font-mono outline-none"
+                        />
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
+              {formData.transportContractorId && (() => {
+                const selectedContractor = transportContractors.find(c => c.id === formData.transportContractorId);
+                if (!selectedContractor) return null;
+                const vType = formData.transportRentalVehicleType || (selectedContractor.transportType === 'scooter' ? 'scooter' : 'bicycle');
+                const unitPrice = vType === 'scooter' ? (selectedContractor.monthlyRateScooter ?? 200) : (selectedContractor.monthlyRateBicycle ?? 200);
+                const units = Math.max(1, Number(formData.transportRentalUnits || 1));
+                return (
+                  <div className="text-[10px] font-bold text-cyan-900 bg-white/80 px-3 py-2 rounded-lg border border-cyan-200 flex flex-wrap items-center justify-between gap-2">
+                    <span>Subaccount: <strong className="font-mono">{selectedContractor.paystackSubaccountCode}</strong></span>
+                    <span>Monthly Gateway Charge: <strong className="font-mono">R{(unitPrice * units).toFixed(2)} / month</strong></span>
+                  </div>
+                );
+              })()}
+            </div>
+          )}
+
           <div className="flex flex-wrap items-end pb-2 gap-4">
             <label className="flex items-center gap-2 cursor-pointer">
               <input 
@@ -5750,8 +11015,14 @@ function BankDetailsEditor({
     bankName: initialData?.bankName || '',
     accountNumber: initialData?.accountNumber || '',
     branchCode: initialData?.branchCode || '',
-    paystackPublicKey: initialData?.paystackPublicKey || ''
+    paystackPublicKey: initialData?.paystackPublicKey || '',
+    paystackLivePublicKey: initialData?.paystackLivePublicKey || (initialData?.paystackPublicKey?.trim().startsWith('pk_live_') ? initialData.paystackPublicKey : ''),
+    paystackTestPublicKey: initialData?.paystackTestPublicKey || (initialData?.paystackPublicKey?.trim().startsWith('pk_test_') ? initialData.paystackPublicKey : ''),
+    paystackLiveSecretKey: initialData?.paystackLiveSecretKey || '',
+    paystackTestSecretKey: initialData?.paystackTestSecretKey || ''
   });
+  const [showLiveSecret, setShowLiveSecret] = useState(false);
+  const [showTestSecret, setShowTestSecret] = useState(false);
   const [whatsapp, setWhatsapp] = useState(initialWhatsapp || '');
   const [deliveryFee, setDeliveryFee] = useState(initialDeliveryFee || 0);
   const [deliveryBaseFee, setDeliveryBaseFee] = useState(initialDeliveryBaseFee || 0);
@@ -5774,9 +11045,9 @@ function BankDetailsEditor({
               value={deliveryBaseFee}
               onChange={e => setDeliveryBaseFee(Number(e.target.value))}
               className="w-full px-4 py-2 rounded-xl border border-border-custom bg-white text-stone-950 focus:ring-2 focus:ring-primary/20 outline-none"
-              placeholder="e.g. 15 (Applied to first 1km or less)"
+              placeholder="e.g. 15 (Applied to first 3km or less)"
             />
-            <p className="text-[10px] text-text-dim mt-1">Charged for any distance ≤ 1km.</p>
+            <p className="text-[10px] text-text-dim mt-1">Charged for any distance ≤ 3km.</p>
           </div>
           <div>
             <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Per KM Rate (R/km)</label>
@@ -5801,6 +11072,13 @@ function BankDetailsEditor({
             placeholder="e.g. 50"
           />
           <p className="text-[10px] text-text-dim mt-1">Used as fallback when location or distances cannot be loaded.</p>
+        </div>
+
+        <div className="mt-5 p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 font-semibold leading-relaxed">
+          <span className="font-black uppercase tracking-wide text-[10px] text-amber-800 block mb-0.5">
+            Delivery Fee Platform Cut (5% Platform / 95% Driver or Restaurant)
+          </span>
+          Platform fleet drivers keep 95% of delivery fees (minus a <strong className="font-black">5% platform share</strong>) + 85% of customer tips. In-house drivers charging over R10 delivery fee also incur a <strong className="font-black">5% platform share</strong> collected automatically at checkout.
         </div>
       </div>
 
@@ -5869,30 +11147,182 @@ function BankDetailsEditor({
         </div>
       </div>
 
-      <div className="card">
-        <h3 className="font-bold mb-6 flex items-center gap-2 text-secondary">
-          <CreditCard size={20} />
-          Payment Gateway (Paystack)
-        </h3>
+      {/* 🌟 Live Payment Gateway for Real Restaurants */}
+      <div className="card border border-emerald-500/20 bg-emerald-950/5">
+        <div className="flex items-center justify-between mb-2">
+          <h3 className="font-bold flex items-center gap-2 text-emerald-500">
+            <CreditCard size={20} />
+            Payment Gateway (Paystack)
+          </h3>
+          <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-emerald-500/10 text-emerald-600 border border-emerald-500/20">
+            Live Gateway (Real Restaurants)
+          </span>
+        </div>
         <p className="text-sm text-text-dim mb-6">Integrate with Paystack to receive payments immediately via Card, EFT, or Mobile Money. Leave blank to disable online payment options.</p>
         <div className="grid grid-cols-1 gap-6">
           <div>
-            <label className="block text-[10px] font-bold text-text-dim uppercase mb-1 tracking-wider">Paystack Public Key</label>
+            <div className="flex items-center justify-between mb-1">
+              <label className="block text-[10px] font-bold text-text-dim uppercase tracking-wider">Paystack Public Key</label>
+              {formData.paystackLivePublicKey?.trim().startsWith('pk_live_') ? (
+                <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-emerald-500/20 text-emerald-500 border border-emerald-500/30 flex items-center gap-1">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                  LIVE MODE (Production)
+                </span>
+              ) : formData.paystackLivePublicKey?.trim().startsWith('pk_test_') ? (
+                <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-red-500/20 text-red-400 border border-red-500/30 flex items-center gap-1">
+                  ⚠️ TEST KEY (Please paste pk_live_...)
+                </span>
+              ) : formData.paystackLivePublicKey?.trim() ? (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-stone-100 text-stone-600">
+                  Custom Key Configured
+                </span>
+              ) : (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-stone-100 text-stone-400">
+                  Live Gateway Inactive
+                </span>
+              )}
+            </div>
             <input 
               type="text"
-              value={formData.paystackPublicKey || ''}
-              onChange={e => setFormData({ ...formData, paystackPublicKey: e.target.value })}
-              className="w-full px-4 py-2 rounded-xl border border-border-custom focus:ring-2 focus:ring-secondary/20 outline-none font-mono"
+              value={formData.paystackLivePublicKey || ''}
+              onChange={e => setFormData({ ...formData, paystackLivePublicKey: e.target.value })}
+              className="w-full px-4 py-2.5 rounded-xl border border-border-custom focus:ring-2 focus:ring-emerald-500/20 outline-none font-mono text-xs"
               placeholder="pk_live_..."
             />
+            {formData.paystackLivePublicKey?.trim().startsWith('pk_live_') && (
+              <p className="text-[11px] text-emerald-600 font-medium mt-1.5 bg-emerald-500/10 p-2 rounded-lg border border-emerald-500/20">
+                ✅ <strong>Live Gateway Active:</strong> Real restaurants process real bank card transactions with automatic split payments into each merchant's Paystack subaccount.
+              </p>
+            )}
+            {formData.paystackLivePublicKey?.trim().startsWith('pk_test_') && (
+              <p className="text-[11px] text-amber-600 font-medium mt-1.5 bg-amber-500/10 p-2 rounded-lg border border-amber-500/20">
+                ⚠️ Notice: You entered a <code>pk_test_...</code> sandbox key into the Live gateway. Paste your production <code>pk_live_...</code> key here for real restaurants.
+              </p>
+            )}
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between mb-1">
+              <label className="block text-[10px] font-bold text-text-dim uppercase tracking-wider">
+                Paystack Secret Key (Live / Production)
+              </label>
+              <span className="text-[10px] text-text-dim">
+                {formData.paystackLiveSecretKey ? 'Configured in Settings' : 'Or set PAYSTACK_LIVE_SECRET_KEY in .env'}
+              </span>
+            </div>
+            <div className="relative">
+              <input 
+                type={showLiveSecret ? "text" : "password"}
+                value={formData.paystackLiveSecretKey || ''}
+                onChange={e => setFormData({ ...formData, paystackLiveSecretKey: e.target.value })}
+                className="w-full px-4 py-2.5 pr-10 rounded-xl border border-border-custom focus:ring-2 focus:ring-emerald-500/20 outline-none font-mono text-xs"
+                placeholder="sk_live_..."
+              />
+              <button
+                type="button"
+                onClick={() => setShowLiveSecret(!showLiveSecret)}
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-text-dim hover:text-text-main p-1"
+                title={showLiveSecret ? "Hide Secret Key" : "Show Secret Key"}
+              >
+                {showLiveSecret ? <EyeOff size={16} /> : <Eye size={16} />}
+              </button>
+            </div>
+            <p className="text-[10px] text-text-dim mt-1">
+              Used server-side to initialize charges and verify card transactions for real restaurants.
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {/* 🧪 Test Payment Gateway for "THE CRAVE" Demo / Reviewer Restaurant */}
+      <div className="card border border-amber-500/20 bg-amber-950/5">
+        <h3 className="font-bold mb-2 flex items-center gap-2 text-amber-500">
+          <ShieldAlert size={20} />
+          Payment Gateway (Paystack) — Test Sandbox ("THE CRAVE" Only)
+        </h3>
+        <p className="text-sm text-text-dim mb-4">
+          Test sandbox gateway used exclusively for the demo restaurant <strong>"THE CRAVE"</strong>. Per your security rules, "THE CRAVE" and this test payment gate are <strong>strictly visible only to appreview@thecrave.co.za and 236lack@gmail.com</strong>.
+        </p>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+          <div>
+            <div className="flex items-center justify-between mb-1">
+              <label className="block text-[10px] font-bold text-text-dim uppercase tracking-wider">Paystack Public Key (Test Sandbox for "THE CRAVE")</label>
+              {formData.paystackTestPublicKey?.trim().startsWith('pk_test_') ? (
+                <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-amber-500/20 text-amber-500 border border-amber-500/30 flex items-center gap-1">
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
+                  TEST MODE (Sandbox)
+                </span>
+              ) : formData.paystackTestPublicKey?.trim().startsWith('pk_live_') ? (
+                <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-red-500/20 text-red-400 border border-red-500/30 flex items-center gap-1">
+                  ⚠️ LIVE KEY IN TEST GATEWAY (Use pk_test_)
+                </span>
+              ) : formData.paystackTestPublicKey?.trim() ? (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-stone-100 text-stone-600">
+                  Custom Key Configured
+                </span>
+              ) : (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-stone-100 text-stone-400">
+                  Test Gateway Inactive
+                </span>
+              )}
+            </div>
+            <input 
+              type="text"
+              value={formData.paystackTestPublicKey || ''}
+              onChange={e => setFormData({ ...formData, paystackTestPublicKey: e.target.value })}
+              className="w-full px-4 py-2.5 rounded-xl border border-border-custom focus:ring-2 focus:ring-amber-500/20 outline-none font-mono text-xs"
+              placeholder="pk_test_..."
+            />
+            {formData.paystackTestPublicKey?.trim().startsWith('pk_test_') && (
+              <p className="text-[11px] text-amber-600 font-medium mt-1.5 bg-amber-500/10 p-2 rounded-lg border border-amber-500/20">
+                🔒 <strong>Test Gate Active:</strong> App Store Reviewers (<code>appreview@thecrave.co.za</code>) and Admin (<code>236lack@gmail.com</code>) can order from "THE CRAVE" using Paystack sandbox test cards. No real money will be charged.
+              </p>
+            )}
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between mb-1">
+              <label className="block text-[10px] font-bold text-text-dim uppercase tracking-wider">
+                Paystack Secret Key (Test Sandbox)
+              </label>
+              <span className="text-[10px] text-text-dim">
+                {formData.paystackTestSecretKey ? 'Configured in Settings' : 'Or set PAYSTACK_TEST_SECRET_KEY in .env'}
+              </span>
+            </div>
+            <div className="relative">
+              <input 
+                type={showTestSecret ? "text" : "password"}
+                value={formData.paystackTestSecretKey || ''}
+                onChange={e => setFormData({ ...formData, paystackTestSecretKey: e.target.value })}
+                className="w-full px-4 py-2.5 pr-10 rounded-xl border border-border-custom focus:ring-2 focus:ring-amber-500/20 outline-none font-mono text-xs"
+                placeholder="sk_test_..."
+              />
+              <button
+                type="button"
+                onClick={() => setShowTestSecret(!showTestSecret)}
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-text-dim hover:text-text-main p-1"
+                title={showTestSecret ? "Hide Secret Key" : "Show Secret Key"}
+              >
+                {showTestSecret ? <EyeOff size={16} /> : <Eye size={16} />}
+              </button>
+            </div>
+            <p className="text-[10px] text-text-dim mt-1">
+              Used server-side to verify sandbox reviewer transactions for "THE CRAVE".
+            </p>
           </div>
         </div>
       </div>
 
       <div className="flex justify-end p-4">
         <button 
-          onClick={() => onSave(formData, whatsapp, deliveryFee, deliveryBaseFee, deliveryPerKmRate)}
-          className="btn-primary flex items-center gap-2 px-10 py-4 shadow-xl shadow-primary/20"
+          onClick={() => {
+            const mergedDetails: BankDetails = {
+              ...formData,
+              paystackPublicKey: formData.paystackLivePublicKey?.trim() || formData.paystackPublicKey?.trim() || formData.paystackTestPublicKey?.trim() || ''
+            };
+            onSave(mergedDetails, whatsapp, deliveryFee, deliveryBaseFee, deliveryPerKmRate);
+          }}
+          className="btn-primary flex items-center gap-2 px-10 py-4 shadow-xl shadow-primary/20 cursor-pointer"
         >
           <Save size={20} />
           Save Business Settings
@@ -5905,21 +11335,44 @@ function BankDetailsEditor({
 export function FranchiseOutletEditor({
   parentFranchise,
   initialData,
+  isOwner = false,
   onSave,
   onCancel,
-  authorizedUsers = []
+  authorizedUsers = [],
+  transportContractors = []
 }: {
   parentFranchise: Restaurant;
-  initialData?: Restaurant;
+  initialData?: Partial<Restaurant>;
+  isOwner?: boolean;
   onSave: (outlet: Partial<Restaurant>, assignedEmail: string, accessCode: string) => void;
   onCancel: () => void;
   authorizedUsers?: AuthorizedUser[];
+  transportContractors?: TransportRentalContractor[];
 }) {
+  const { isOwner: authIsOwner } = useAuth();
+  const effectiveIsOwner = isOwner || authIsOwner;
   const [deliveryTime, setDeliveryTime] = useState(initialData?.deliveryTime || '20-30 min');
   const [paystackSubaccount, setPaystackSubaccount] = useState(initialData?.paystackSubaccountCode || '');
-  const [commissionPercentage, setCommissionPercentage] = useState(initialData?.commissionPercentage ?? 13);
+  const [paystackSubaccountMeta, setPaystackSubaccountMeta] = useState<Omit<PaystackSubaccountMeta, 'paystackSubaccountCode'>>({
+    paystackSubaccountVerified: initialData?.paystackSubaccountVerified,
+    paystackSubaccountActive: initialData?.paystackSubaccountActive,
+    paystackSubaccountSettlementBank: initialData?.paystackSubaccountSettlementBank,
+    paystackSubaccountAccountNumberMask: initialData?.paystackSubaccountAccountNumberMask,
+    paystackSubaccountAccountName: initialData?.paystackSubaccountAccountName,
+    paystackSubaccountCheckedAt: initialData?.paystackSubaccountCheckedAt
+  });
+  const [commissionPercentage, setCommissionPercentage] = useState(
+    initialData ? getEffectiveCommissionPercentage(initialData as Restaurant) : 7
+  );
   const [visibilityPerimeter, setVisibilityPerimeter] = useState<number>(initialData?.visibilityPerimeter ?? 6);
   const [isBatchingDisabled, setIsBatchingDisabled] = useState<boolean>(initialData?.isBatchingDisabled ?? false);
+  const [address, setAddress] = useState(initialData?.address || '');
+  const [lat, setLat] = useState<number>(initialData?.lat || 0);
+  const [lng, setLng] = useState<number>(initialData?.lng || 0);
+  const [transportContractorId, setTransportContractorId] = useState<string>(initialData?.transportContractorId || '');
+  const [transportContractorName, setTransportContractorName] = useState<string>(initialData?.transportContractorName || '');
+  const [transportRentalVehicleType, setTransportRentalVehicleType] = useState<TransportRentalVehicleType>(initialData?.transportRentalVehicleType || 'bicycle');
+  const [transportRentalUnits, setTransportRentalUnits] = useState<number>(initialData?.transportRentalUnits ?? 1);
   
   // Find linked email
   const existingLink = initialData ? authorizedUsers.find(au => au.restaurantId === initialData.id) : null;
@@ -5933,17 +11386,39 @@ export function FranchiseOutletEditor({
       return;
     }
     const rate = Number(commissionPercentage);
-    if (isNaN(rate) || rate < 13 || rate > 18) {
-      setError('Commission percentage must be between 13% and 18%');
+    const preservedOwnerSpecialRate = Boolean(
+      initialData?.commissionPercentage !== undefined &&
+      initialData.commissionPercentage >= 5 &&
+      initialData.commissionPercentage < 7 &&
+      rate === initialData.commissionPercentage
+    );
+    if (isNaN(rate) || rate > 9) {
+      setError('Commission rate cannot exceed 9%. Standard range is 7% - 9%.');
+      return;
+    }
+    if (rate < 5) {
+      setError('Commission rate cannot be lower than 5%.');
+      return;
+    }
+    if (rate < 7 && !effectiveIsOwner && !preservedOwnerSpecialRate) {
+      setError('Only the Platform Owner can set a commission rate below 7% (down to 5%). Standard range is 7% - 9%.');
       return;
     }
     onSave({
       ...initialData,
       deliveryTime,
       paystackSubaccountCode: paystackSubaccount,
+      ...paystackSubaccountMeta,
       commissionPercentage: rate,
       visibilityPerimeter: Number(visibilityPerimeter),
-      isBatchingDisabled
+      isBatchingDisabled,
+      address,
+      lat: Number(lat) || 0,
+      lng: Number(lng) || 0,
+      transportContractorId: transportContractorId || '',
+      transportContractorName: transportContractorId ? transportContractorName : '',
+      transportRentalVehicleType,
+      transportRentalUnits: Math.max(1, Number(transportRentalUnits) || 1),
     }, assignedEmail.trim().toLowerCase(), accessCode);
   };
 
@@ -5982,12 +11457,14 @@ export function FranchiseOutletEditor({
             type="number"
             value={commissionPercentage}
             onChange={e => setCommissionPercentage(Number(e.target.value))}
-            min="13"
-            max="18"
+            min={effectiveIsOwner ? "5" : "7"}
+            max="9"
             step="0.1"
             className="w-full px-3 py-2 rounded-lg border border-border-custom focus:ring-2 focus:ring-primary/20 outline-none bg-white text-xs font-bold"
           />
-          <p className="text-[9px] text-text-dim mt-0.5 font-bold">Default/Min: 13%, Max: 18%</p>
+          <p className="text-[9px] text-text-dim mt-0.5 font-bold">
+            {effectiveIsOwner ? 'Owner Range: 7% - 9% standard, or 5% - 6.9% Owner Special' : 'Standard Range: Min 7%, Max 9%'}
+          </p>
         </div>
 
         <div>
@@ -5997,11 +11474,12 @@ export function FranchiseOutletEditor({
             onChange={e => setVisibilityPerimeter(Number(e.target.value))}
             className="w-full px-3 py-2 rounded-lg border border-border-custom focus:ring-2 focus:ring-primary/20 outline-none bg-white text-xs font-bold"
           >
+            <option value={999999}>Global (Worldwide)</option>
             <option value={6}>&lt; or = 6km visibility</option>
             <option value={4.5}>&lt; or = 4,5 km visibility</option>
             <option value={3}>&lt; or =3 km visibility</option>
           </select>
-          <p className="text-[9px] text-text-dim mt-0.5">Limits customer visibility distance.</p>
+          <p className="text-[9px] text-text-dim mt-0.5">Limits customer visibility distance, or Global for worldwide visibility and in-store pickup.</p>
         </div>
 
         <div>
@@ -6024,14 +11502,27 @@ export function FranchiseOutletEditor({
           <p className="text-[9px] text-text-dim mt-0.5">Turn OFF for slow-cook menus (e.g. steaks). Portal batching stays active.</p>
         </div>
 
-        <div>
-          <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Paystack Subaccount Code</label>
-          <input 
-            type="text"
+        <div className="md:col-span-2">
+          <PaystackSubaccountField
+            label="Paystack Subaccount Code"
             value={paystackSubaccount}
-            onChange={e => setPaystackSubaccount(e.target.value)}
-            placeholder="e.g. ACCT_xxxxxxxxx"
-            className="w-full px-3 py-2 rounded-lg border border-border-custom focus:ring-2 focus:ring-primary/20 outline-none bg-white text-xs font-bold"
+            meta={paystackSubaccountMeta}
+            defaultBusinessName={`${parentFranchise.name} Outlet`}
+            defaultEmail={assignedEmail}
+            defaultPercentageCharge={Number(commissionPercentage || 7)}
+            entityType="restaurant"
+            entityId={initialData?.id}
+            onChangeMeta={(meta) => {
+              setPaystackSubaccount(meta.paystackSubaccountCode);
+              setPaystackSubaccountMeta({
+                paystackSubaccountVerified: meta.paystackSubaccountVerified,
+                paystackSubaccountActive: meta.paystackSubaccountActive,
+                paystackSubaccountSettlementBank: meta.paystackSubaccountSettlementBank,
+                paystackSubaccountAccountNumberMask: meta.paystackSubaccountAccountNumberMask,
+                paystackSubaccountAccountName: meta.paystackSubaccountAccountName,
+                paystackSubaccountCheckedAt: meta.paystackSubaccountCheckedAt
+              });
+            }}
           />
         </div>
 
@@ -6067,6 +11558,127 @@ export function FranchiseOutletEditor({
             </button>
           </div>
           <p className="text-[9px] text-text-dim mt-0.5">Required for the user to log in and authorize access to this outlet portal.</p>
+        </div>
+
+        <div className="md:col-span-2 bg-stone-50/80 border border-stone-200/80 rounded-2xl p-3.5 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[10px] font-bold text-text-dim uppercase tracking-wider flex items-center gap-1.5">
+              <MapPin size={13} className="text-[#f58220]" /> Outlet Location & GPS Coordinates
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                if (navigator.geolocation) {
+                  navigator.geolocation.getCurrentPosition(
+                    (pos) => {
+                      setLat(Number(pos.coords.latitude.toFixed(6)));
+                      setLng(Number(pos.coords.longitude.toFixed(6)));
+                    },
+                    (err) => {
+                      console.warn("Could not get GPS position:", err);
+                    },
+                    { enableHighAccuracy: true, timeout: 10000 }
+                  );
+                }
+              }}
+              className="text-[10px] font-bold text-[#f58220] hover:underline flex items-center gap-1 cursor-pointer"
+            >
+              <LocateFixed size={12} /> Auto-detect GPS Pin
+            </button>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+            <div className="md:col-span-1">
+              <label className="block text-[9px] font-bold text-stone-500 uppercase mb-0.5">Physical Address</label>
+              <input 
+                type="text"
+                value={address}
+                onChange={e => setAddress(e.target.value)}
+                placeholder="Outlet Street, Suburb, City"
+                className="w-full px-2.5 py-1.5 rounded-lg border border-border-custom bg-white text-xs outline-none focus:ring-2 focus:ring-primary/20"
+              />
+            </div>
+            <div>
+              <label className="block text-[9px] font-bold text-stone-500 uppercase mb-0.5">Latitude</label>
+              <input 
+                type="number"
+                step="0.000001"
+                value={lat}
+                onChange={e => setLat(parseFloat(e.target.value) || 0)}
+                placeholder="-25.7479"
+                className="w-full px-2.5 py-1.5 rounded-lg border border-border-custom bg-white text-xs font-mono outline-none focus:ring-2 focus:ring-primary/20"
+              />
+            </div>
+            <div>
+              <label className="block text-[9px] font-bold text-stone-500 uppercase mb-0.5">Longitude</label>
+              <input 
+                type="number"
+                step="0.000001"
+                value={lng}
+                onChange={e => setLng(parseFloat(e.target.value) || 0)}
+                placeholder="28.2293"
+                className="w-full px-2.5 py-1.5 rounded-lg border border-border-custom bg-white text-xs font-mono outline-none focus:ring-2 focus:ring-primary/20"
+              />
+            </div>
+          </div>
+          <p className="text-[9px] text-stone-400">If left blank, outlet coordinates will automatically sync from the assigned user's profile upon first login.</p>
+        </div>
+
+        <div className="md:col-span-2 bg-cyan-50/70 border border-cyan-200 rounded-2xl p-3.5 space-y-2.5">
+          <div>
+            <span className="text-[10px] font-bold text-cyan-950 uppercase tracking-wider flex items-center gap-1.5">
+              <Bike size={13} className="text-cyan-700" /> Transport Rental Service — Outlet Payment Gateway
+            </span>
+            <p className="text-[9px] text-cyan-900/75 mt-0.5">Select the rental contractor this outlet rents transport from to show the monthly Paystack gateway in its portal.</p>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+            <div>
+              <label className="block text-[9px] font-bold text-cyan-900 uppercase mb-0.5">Rental Contractor</label>
+              <select
+                value={transportContractorId}
+                onChange={e => {
+                  const cId = e.target.value;
+                  const picked = transportContractors.find(c => c.id === cId);
+                  setTransportContractorId(cId);
+                  setTransportContractorName(picked?.name || '');
+                  setTransportRentalVehicleType(picked?.transportType === 'scooter' ? 'scooter' : 'bicycle');
+                }}
+                className="w-full px-2.5 py-1.5 rounded-lg border border-cyan-300 bg-white text-xs font-bold outline-none"
+              >
+                <option value="">None (No Transport Rental)</option>
+                {transportContractors.filter(c => c.isActive || c.id === transportContractorId).map(c => (
+                  <option key={c.id} value={c.id}>
+                    {c.name} ({c.transportType === 'scooter' ? `🛵 R${c.monthlyRateScooter ?? 200}` : `🚲 R${c.monthlyRateBicycle ?? 200}`}/mo)
+                  </option>
+                ))}
+              </select>
+            </div>
+            {transportContractorId && (
+              <>
+                <div>
+                  <label className="block text-[9px] font-bold text-cyan-900 uppercase mb-0.5">Transport Type</label>
+                  <select
+                    value={transportRentalVehicleType}
+                    onChange={e => setTransportRentalVehicleType(e.target.value as TransportRentalVehicleType)}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-cyan-300 bg-white text-xs font-bold outline-none"
+                  >
+                    <option value="bicycle">🚲 Bicycle</option>
+                    <option value="scooter">🛵 Scooter</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[9px] font-bold text-cyan-900 uppercase mb-0.5">Rented Units</label>
+                  <input
+                    type="number"
+                    min="1"
+                    step="1"
+                    value={transportRentalUnits}
+                    onChange={e => setTransportRentalUnits(Math.max(1, Number(e.target.value) || 1))}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-cyan-300 bg-white text-xs font-bold font-mono outline-none"
+                  />
+                </div>
+              </>
+            )}
+          </div>
         </div>
       </div>
 

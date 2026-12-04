@@ -1,50 +1,118 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { db, useAuth } from '../firebase';
-import { collection, query, where, onSnapshot, doc, setDoc, serverTimestamp } from 'firebase/firestore';
+import { collection, query, where, onSnapshot, doc, getDoc, setDoc, serverTimestamp, deleteField } from 'firebase/firestore';
 import { playOrderAlarm, stopOrderAlarm } from '../lib/sound';
 import { Order } from '../types';
+import { isNativeWebView, listenForNativeLocation } from '../utils/locationService';
+import { isOwnerAccount236, isTheCraveRestaurant } from '../utils/ownerScoping';
 
 export default function GlobalDriverListener() {
-  const { user, isDriver } = useAuth();
+  const { user, profile, isDriver } = useAuth();
   
+  // Online and tracking states persist until manually changed by the driver in the Driver Portal
   const [isOnline, setIsOnline] = useState<boolean>(() => {
-    return localStorage.getItem('driver_is_online') === 'true';
+    try {
+      const stored = localStorage.getItem('driver_is_online');
+      if (stored !== null) return stored === 'true';
+      return Boolean(window.__driverSessionState?.isOnline);
+    } catch {
+      return false;
+    }
   });
 
   const [trackingActive, setTrackingActive] = useState<boolean>(() => {
-    return localStorage.getItem('driver_tracking_active') === 'true';
+    try {
+      const onlineStored = localStorage.getItem('driver_is_online');
+      const isOnlineNow = onlineStored !== null ? onlineStored === 'true' : Boolean(window.__driverSessionState?.isOnline);
+      const trackStored = localStorage.getItem('driver_tracking_active');
+      if (trackStored !== null) return isOnlineNow && trackStored === 'true';
+      return Boolean(window.__driverSessionState?.isOnline && window.__driverSessionState?.trackingActive);
+    } catch {
+      return false;
+    }
   });
 
-  // Listen for online status toggles from DriverPortal or other components
+  // Keep window.__driverSessionState in sync with current state
+  useEffect(() => {
+    window.__driverSessionState = {
+      isOnline,
+      trackingActive
+    };
+  }, [isOnline, trackingActive]);
+
+  // Listen for manual toggles from DriverPortal
   useEffect(() => {
     const handleSync = () => {
-      const onlineSaved = localStorage.getItem('driver_is_online') === 'true';
-      const trackingSaved = localStorage.getItem('driver_tracking_active') === 'true';
-      setIsOnline(onlineSaved);
-      setTrackingActive(trackingSaved);
+      try {
+        const onlineStored = localStorage.getItem('driver_is_online');
+        const onlineNow = onlineStored !== null ? onlineStored === 'true' : Boolean(window.__driverSessionState?.isOnline);
+        const trackStored = localStorage.getItem('driver_tracking_active');
+        const trackingNow = onlineNow && (trackStored !== null ? trackStored === 'true' : Boolean(window.__driverSessionState?.trackingActive));
+        setIsOnline(onlineNow);
+        setTrackingActive(trackingNow);
+      } catch {}
     };
 
     window.addEventListener('driver_online_changed', handleSync);
-    window.addEventListener('storage', handleSync);
 
     return () => {
       window.removeEventListener('driver_online_changed', handleSync);
-      window.removeEventListener('storage', handleSync);
     };
   }, []);
 
-  // Sync driver status and heartbeat in Firestore when online
+  // Sync initial online status from Firestore if localStorage had no explicit value yet
+  const hasCheckedDbRef = useRef(false);
+  useEffect(() => {
+    if (!user || !isDriver || hasCheckedDbRef.current) return;
+    hasCheckedDbRef.current = true;
+
+    const checkDbStatus = async () => {
+      try {
+        const storedOnline = localStorage.getItem('driver_is_online');
+        if (storedOnline === null) {
+          const snap = await getDoc(doc(db, 'driver_locations', user.uid));
+          if (snap.exists()) {
+            const data = snap.data();
+            if (data.status === 'online') {
+              const active = Boolean(data.trackingActive ?? true);
+              localStorage.setItem('driver_is_online', 'true');
+              localStorage.setItem('driver_tracking_active', String(active));
+              window.__driverSessionState = { isOnline: true, trackingActive: active };
+              setIsOnline(true);
+              setTrackingActive(active);
+              window.dispatchEvent(new Event('driver_online_changed'));
+            }
+          }
+        }
+      } catch (err) {
+        console.warn('Initial driver status check notice:', err);
+      }
+    };
+    checkDbStatus();
+  }, [user, isDriver]);
+
+  // Sync driver status and heartbeat in Firestore ONLY when online/offline changes
   useEffect(() => {
     if (!user || !isDriver) return;
 
     const updateStatusInDb = async (status: 'online' | 'offline') => {
       try {
-        await setDoc(doc(db, 'driver_locations', user.uid), {
+        const payload: any = {
           driverId: user.uid,
-          driverName: user.displayName || 'Driver',
+          driverName: user.displayName || (profile?.firstName ? `${profile.firstName} ${profile.lastName || ''}`.trim() : 'Driver'),
+          ...(user.email ? { driverEmail: user.email.toLowerCase() } : {}),
           status: status,
+          trackingActive: status === 'online' && trackingActive,
           lastUpdated: serverTimestamp()
-        }, { merge: true });
+        };
+        if (status !== 'online' || !trackingActive) {
+          payload.lat = deleteField();
+          payload.lng = deleteField();
+          payload.heading = deleteField();
+          payload.speed = deleteField();
+          payload.locationUpdatedAt = deleteField();
+        }
+        await setDoc(doc(db, 'driver_locations', user.uid), payload, { merge: true });
       } catch (err) {
         console.error('Global driver status sync error:', err);
       }
@@ -52,7 +120,7 @@ export default function GlobalDriverListener() {
 
     if (isOnline) {
       updateStatusInDb('online');
-      // Heartbeat every 90 seconds to ensure the driver stays online continuously
+      // Heartbeat every 90 seconds to ensure the driver stays online continuously while toggled on
       const heartbeat = setInterval(() => {
         updateStatusInDb('online');
       }, 90000);
@@ -63,73 +131,174 @@ export default function GlobalDriverListener() {
     } else {
       updateStatusInDb('offline');
     }
-  }, [user, isDriver, isOnline]);
+  }, [user, isDriver, isOnline, trackingActive]);
 
-  // Background Geolocation Tracking when online
+  // Background Geolocation Tracking ONLY when both Online and Tracking are explicitly toggled ON
   useEffect(() => {
-    if (!user || !isDriver || !isOnline) return;
+    if (!user || !isDriver || !isOnline || !trackingActive) {
+      if (typeof window !== 'undefined' && window.ReactNativeWebView?.postMessage) {
+        try {
+          window.ReactNativeWebView.postMessage(JSON.stringify({
+            type: 'STOP_BACKGROUND_LOCATION',
+            driverId: user?.uid || null,
+            isOnline: Boolean(isOnline),
+            trackingActive: false
+          }));
+        } catch {}
+      }
+      return;
+    }
 
     let watchId: number | null = null;
     let lastUpdate = 0;
     const UPDATE_INTERVAL = 5000;
+    const resolvedDriverName =
+      user.displayName ||
+      (profile?.firstName ? `${profile.firstName} ${profile.lastName || ''}`.trim() : 'Driver');
 
-    if (navigator.geolocation) {
+    const broadcastLocation = async (latitude: number, longitude: number, heading = 0, speed = 0) => {
+      const now = Date.now();
+      if (now - lastUpdate < UPDATE_INTERVAL) return;
+      try {
+        await setDoc(doc(db, 'driver_locations', user.uid), {
+          driverId: user.uid,
+          driverName: resolvedDriverName,
+          ...(user.email ? { driverEmail: user.email.toLowerCase() } : {}),
+          lat: latitude,
+          lng: longitude,
+          heading: heading || 0,
+          speed: speed || 0,
+          status: 'online',
+          trackingActive: true,
+          locationUpdatedAt: serverTimestamp(),
+          lastUpdated: serverTimestamp()
+        }, { merge: true });
+        lastUpdate = now;
+      } catch (err) {
+        console.error('Error broadcasting background location:', err);
+      }
+    };
+
+    const publishForPortal = (latitude: number, longitude: number, heading = 0, speed = 0) => {
+      window.dispatchEvent(new CustomEvent('driver_location_update', {
+        detail: { lat: latitude, lng: longitude, heading, speed }
+      }));
+      void broadcastLocation(latitude, longitude, heading, speed);
+    };
+
+    // Wait for the foreground fix requested by DriverPortal. This avoids two
+    // simultaneous iOS permission requests and asks for background access only
+    // after the driver explicitly starts tracking.
+    const startNativeBackgroundTracking = () => {
+      if (!window.ReactNativeWebView?.postMessage) return;
+      try {
+        window.ReactNativeWebView.postMessage(JSON.stringify({
+          type: 'START_BACKGROUND_LOCATION',
+          driverId: user.uid,
+          driverName: resolvedDriverName,
+          isOnline: true,
+          trackingActive: true
+        }));
+      } catch {}
+    };
+    startNativeBackgroundTracking();
+    window.addEventListener('driver_foreground_location_ready', startNativeBackgroundTracking);
+
+    // Re-affirm native background tracking and refresh heartbeat on app resume / visibility return
+    const handleAppResumeOrVisible = () => {
+      if (isOnline && trackingActive) {
+        startNativeBackgroundTracking();
+        setDoc(doc(db, 'driver_locations', user.uid), {
+          driverId: user.uid,
+          driverName: resolvedDriverName,
+          ...(user.email ? { driverEmail: user.email.toLowerCase() } : {}),
+          status: 'online',
+          trackingActive: true,
+          locationUpdatedAt: serverTimestamp(),
+          lastUpdated: serverTimestamp()
+        }, { merge: true }).catch(() => {});
+      }
+    };
+
+    window.addEventListener('nativeAppResume', handleAppResumeOrVisible);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        handleAppResumeOrVisible();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', handleAppResumeOrVisible);
+
+    // Expo injects background updates through this callback. Native messages
+    // also support both latitude/longitude and lat/lng payloads.
+    const handleNativeLocationUpdate = (latitude: number, longitude: number, heading = 0, speed = 0) => {
+      if (Number.isFinite(latitude) && Number.isFinite(longitude)) {
+        publishForPortal(latitude, longitude, heading, speed);
+      }
+    };
+    window.handleNativeLocationUpdate = handleNativeLocationUpdate;
+    const removeNativeListener = listenForNativeLocation(location => {
+      publishForPortal(location.lat, location.lng, location.heading || 0, location.speed || 0);
+    });
+
+    // WKWebView geolocation is unreliable; the Expo wrapper owns native GPS.
+    if (!isNativeWebView() && navigator.geolocation) {
       watchId = navigator.geolocation.watchPosition(
-        async (pos) => {
+        (pos) => {
           const { latitude, longitude, heading, speed } = pos.coords;
-          const now = Date.now();
-          if (trackingActive && now - lastUpdate >= UPDATE_INTERVAL) {
-            try {
-              await setDoc(doc(db, 'driver_locations', user.uid), {
-                driverId: user.uid,
-                driverName: user.displayName || 'Driver',
-                lat: latitude,
-                lng: longitude,
-                heading: heading || 0,
-                speed: speed || 0,
-                status: 'online',
-                lastUpdated: serverTimestamp()
-              }, { merge: true });
-              lastUpdate = now;
-            } catch (err) {
-              console.error('Error broadcasting background location:', err);
-            }
-          }
+          publishForPortal(latitude, longitude, heading || 0, speed || 0);
         },
         (err) => {
           console.warn('Background geolocation watch error:', err);
         },
-        { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
+        { enableHighAccuracy: true, timeout: 15000, maximumAge: 10000 }
       );
     }
 
     return () => {
+      removeNativeListener();
+      window.removeEventListener('driver_foreground_location_ready', startNativeBackgroundTracking);
+      window.removeEventListener('nativeAppResume', handleAppResumeOrVisible);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', handleAppResumeOrVisible);
+      if (window.handleNativeLocationUpdate === handleNativeLocationUpdate) {
+        delete window.handleNativeLocationUpdate;
+      }
+      window.dispatchEvent(new Event('driver_location_tracking_stopped'));
       if (watchId !== null) {
         navigator.geolocation.clearWatch(watchId);
       }
     };
-  }, [user, isDriver, isOnline, trackingActive]);
+  }, [user, isDriver, isOnline, trackingActive, profile]);
 
   // Global background listener for incoming delivery offers with sound alarm
   useEffect(() => {
     if (!user || !isDriver || !isOnline) {
-      stopOrderAlarm();
+      stopOrderAlarm('global-driver');
       return;
     }
 
     const q = query(
       collection(db, 'orders'),
       where('assignmentCandidateId', '==', user.uid),
-      where('assignmentStatus', '==', 'offered'),
-      where('status', '==', 'ready_for_collection')
+      where('assignmentStatus', '==', 'offered')
     );
 
     const unsubscribe = onSnapshot(q, (snapshot) => {
-      const activeOffers = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Order));
+      const restrictToCrave = isOwnerAccount236(user.email);
+      const activeOffers = snapshot.docs
+        .map(doc => ({ id: doc.id, ...doc.data() } as Order))
+        .filter(
+          o =>
+            (o.status === 'preparing' || o.status === 'ready_for_collection') &&
+            !o.isCollection &&
+            o.orderType !== 'collection' &&
+            (!restrictToCrave || isTheCraveRestaurant(o))
+        );
       if (activeOffers.length > 0) {
-        playOrderAlarm('NEW DELIVERY OFFER AVAILABLE!');
+        playOrderAlarm('NEW DELIVERY OFFER AVAILABLE!', '/driver', 'global-driver');
       } else {
-        stopOrderAlarm();
+        stopOrderAlarm('global-driver');
       }
     }, (err) => {
       console.warn('Global offer listener snapshot error:', err);
@@ -137,7 +306,7 @@ export default function GlobalDriverListener() {
 
     return () => {
       unsubscribe();
-      stopOrderAlarm();
+      stopOrderAlarm('global-driver');
     };
   }, [user, isDriver, isOnline]);
 

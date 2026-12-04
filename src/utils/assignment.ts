@@ -8,6 +8,44 @@ import {
   getDoc
 } from 'firebase/firestore';
 import { Order, Restaurant } from '../types';
+import { dispatchDriverOfferPush } from '../services/pushNotificationService';
+import { isValidCoordinates } from './locationService';
+import {
+  normalizeVehicleType,
+  hasInHouseDriverProgram,
+  hasOnlyInHouseBicycleDrivers,
+  shouldDispatchToPlatformDrivers,
+  type NormalizedVehicleType
+} from './restaurantUtils';
+import { auth } from '../firebase';
+import { isOwnerAccount236, isTheCraveRestaurant } from './ownerScoping';
+
+export { normalizeVehicleType, type NormalizedVehicleType };
+
+async function notifyOfferedDriver(orderId: string, driverId: string) {
+  try {
+    const user = auth.currentUser;
+    const idToken = user ? await user.getIdToken() : '';
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (idToken) headers['X-Firebase-Auth'] = idToken;
+    const response = await fetch('/api/notify-driver-offer', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ orderId, driverId, ...(idToken ? { firebaseIdToken: idToken } : {}) }),
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok || !result.success) {
+      console.warn('[Driver Offer Push] Backend response notice:', response.status, result);
+      // Fallback to client-side dispatch if backend returned error
+      dispatchDriverOfferPush({ orderId, driverId });
+    } else {
+      console.log(`[Driver Offer Push] Offer push accepted for driver ${driverId}.`);
+    }
+  } catch (error) {
+    console.warn('[Driver Offer Push] Could not send remote offer push, trying fallback:', error);
+    dispatchDriverOfferPush({ orderId, driverId });
+  }
+}
 
 // Calculates distance between two coordinates in kilometers (Haversine formula)
 export function getHaversineDistance(
@@ -50,12 +88,452 @@ export function getBearingDifference(b1: number, b2: number): number {
   return diff > 180 ? 360 - diff : diff;
 }
 
+export function getEffectiveDeliveryDistanceKm(
+  order: Pick<Order, 'osmDistance' | 'location'>,
+  restaurantLoc: { lat: number; lng: number }
+): number {
+  if (typeof order.osmDistance === 'number' && Number.isFinite(order.osmDistance) && order.osmDistance > 0) {
+    return order.osmDistance;
+  }
+  if (order.location && isValidCoordinates(order.location.lat, order.location.lng) && isValidCoordinates(restaurantLoc.lat, restaurantLoc.lng)) {
+    return getHaversineDistance(restaurantLoc, order.location);
+  }
+  return 0;
+}
+
 interface DriverCandidate {
   driverId: string;
   driverName: string;
+  driverEmail?: string;
+  vehicleType: NormalizedVehicleType;
   lat: number;
   lng: number;
   distance: number;
+  inHouseDriverId?: string;
+  isInHouse?: boolean;
+}
+
+const escalatingOrderIds = new Set<string>();
+
+interface EligibleDriverScanResult {
+  eligibleCandidates: DriverCandidate[];
+  effectiveRestaurant: Restaurant | null;
+  targetOrderStatus: 'preparing' | 'ready_for_collection';
+  routeToPlatformDrivers: boolean;
+  hasInHouse: boolean;
+  onlyInHouseBicycles: boolean;
+  isShortDelivery: boolean;
+  isEmergencyCarsOnly: boolean;
+  onlineDriversCount: number;
+}
+
+async function resolveEligibleDriverQueue(
+  db: any,
+  order: Order,
+  restaurant: Restaurant | null,
+  declinedDriverIds: string[] = []
+): Promise<EligibleDriverScanResult | { invalidMessage: string }> {
+  if (order.isCollection || order.orderType === 'collection' || order.status === 'ready_for_pickup') {
+    return { invalidMessage: 'Pick Up / Collection order does not require driver assignment' };
+  }
+
+  let effectiveRestaurant = restaurant;
+  if (order.restaurantId) {
+    try {
+      const restSnap = await getDoc(doc(db, 'restaurants', order.restaurantId));
+      if (restSnap.exists()) {
+        effectiveRestaurant = { id: restSnap.id, ...restSnap.data() } as Restaurant;
+      }
+    } catch {
+      // Fallback to provided restaurant object
+    }
+  }
+  const isEmergencyCarsOnly = Boolean(effectiveRestaurant?.weatherEmergencyCarsOnly);
+  const isCraveTestOrder = isTheCraveRestaurant({
+    id: effectiveRestaurant?.id,
+    restaurantId: order.restaurantId,
+    name: effectiveRestaurant?.name,
+    restaurantName: order.restaurantName,
+  });
+
+  const restaurantLoc = order.pickupLocation || {
+    lat: effectiveRestaurant?.lat || order.location.lat,
+    lng: effectiveRestaurant?.lng || order.location.lng
+  };
+
+  if (!isValidCoordinates(restaurantLoc.lat, restaurantLoc.lng)) {
+    return { invalidMessage: 'Invalid restaurant location' };
+  }
+
+  let deliveryDistanceKm = getEffectiveDeliveryDistanceKm(order, restaurantLoc);
+  if (
+    !(typeof order.osmDistance === 'number' && Number.isFinite(order.osmDistance) && order.osmDistance > 0) &&
+    order.location &&
+    isValidCoordinates(order.location.lat, order.location.lng)
+  ) {
+    try {
+      const routeResp = await fetch(
+        `https://router.project-osrm.org/route/v1/driving/${restaurantLoc.lng},${restaurantLoc.lat};${order.location.lng},${order.location.lat}?overview=false`
+      );
+      if (routeResp.ok) {
+        const routeData = await routeResp.json();
+        if (routeData.code === 'Ok' && routeData.routes && routeData.routes.length > 0) {
+          deliveryDistanceKm = routeData.routes[0].distance / 1000;
+        }
+      }
+    } catch {
+      // Keep Haversine distance computed by getEffectiveDeliveryDistanceKm
+    }
+  }
+  const isShortDelivery = deliveryDistanceKm <= 3;
+
+  const driversSnapshot = await getDocs(
+    query(collection(db, 'driver_locations'), where('status', '==', 'online'))
+  );
+  const onlineDrivers = driversSnapshot.docs.map(d => ({
+    driverId: d.id,
+    ...d.data()
+  })) as any[];
+
+  const hasInHouse = hasInHouseDriverProgram(effectiveRestaurant);
+  const onlyInHouseBicycles = hasOnlyInHouseBicycleDrivers(effectiveRestaurant, onlineDrivers);
+  const routeToPlatformDrivers = shouldDispatchToPlatformDrivers(effectiveRestaurant, deliveryDistanceKm, onlineDrivers);
+  const targetOrderStatus: 'preparing' | 'ready_for_collection' =
+    order.status === 'preparing' ? 'preparing' : 'ready_for_collection';
+
+  if (onlineDrivers.length === 0) {
+    return {
+      eligibleCandidates: [],
+      effectiveRestaurant,
+      targetOrderStatus,
+      routeToPlatformDrivers,
+      hasInHouse,
+      onlyInHouseBicycles,
+      isShortDelivery,
+      isEmergencyCarsOnly,
+      onlineDriversCount: 0
+    };
+  }
+
+  const declinedSet = new Set(declinedDriverIds);
+  const inHouseRoster = Array.isArray(effectiveRestaurant?.inHouseDrivers) ? effectiveRestaurant.inHouseDrivers : [];
+  const restId = effectiveRestaurant?.id || order.restaurantId || '';
+
+  const isDocOtherRestaurantInHouse = (d: any): boolean => {
+    const dId = String(d.driverId || d.id || '');
+    if (d.inHouseRestaurantId && restId && d.inHouseRestaurantId !== restId) {
+      return true;
+    }
+    if (dId.startsWith('inhouse_') && restId && !dId.startsWith(`inhouse_${restId}_`)) {
+      return true;
+    }
+    return false;
+  };
+
+  const isDocMarkedInHouse = (d: any): boolean => {
+    const dId = String(d.driverId || d.id || '');
+    return Boolean(d.isInHouseDriver || d.inHouseRestaurantId || dId.startsWith('inhouse_'));
+  };
+
+  const resolveTimestampsMs = (d: any): number => {
+    const locationUpdatedAt = d.locationUpdatedAt;
+    const locationUpdatedAtMs = typeof locationUpdatedAt?.toMillis === 'function'
+      ? locationUpdatedAt.toMillis()
+      : typeof locationUpdatedAt === 'number'
+        ? locationUpdatedAt
+        : Date.parse(locationUpdatedAt || '');
+    const lastUpdatedMs = typeof d.lastUpdated?.toMillis === 'function'
+      ? d.lastUpdated.toMillis()
+      : typeof d.lastUpdated === 'number'
+        ? d.lastUpdated
+        : Date.parse(d.lastUpdated || '');
+
+    return Math.max(
+      Number.isFinite(locationUpdatedAtMs) ? locationUpdatedAtMs : 0,
+      Number.isFinite(lastUpdatedMs) ? lastUpdatedMs : 0
+    );
+  };
+
+  const candidatesWithinRange: DriverCandidate[] = [];
+  for (const d of onlineDrivers) {
+    const dId = String(d.driverId || d.id || '');
+    if (!dId || declinedSet.has(dId)) continue;
+    if (!isCraveTestOrder && isOwnerAccount236(d.driverEmail)) continue;
+    if (isDocOtherRestaurantInHouse(d)) continue;
+
+    const dIsInHouse = isDocMarkedInHouse(d);
+    if (routeToPlatformDrivers && dIsInHouse) continue;
+    if (!isValidCoordinates(d.lat, d.lng)) continue;
+
+    const effectiveTimestampMs = resolveTimestampsMs(d);
+    if (d.trackingActive === false) continue;
+    if (effectiveTimestampMs > 0 && Date.now() - effectiveTimestampMs > 1800000) continue;
+
+    const dist = getHaversineDistance(restaurantLoc, { lat: d.lat, lng: d.lng });
+    if (dist <= 5) {
+      candidatesWithinRange.push({
+        driverId: dId,
+        driverName: d.driverName || 'Courier',
+        driverEmail: typeof d.driverEmail === 'string' ? d.driverEmail.toLowerCase() : undefined,
+        vehicleType: normalizeVehicleType(d.vehicleType),
+        lat: d.lat,
+        lng: d.lng,
+        distance: dist,
+        inHouseDriverId: typeof d.inHouseDriverId === 'string' ? d.inHouseDriverId : undefined,
+        isInHouse: dIsInHouse,
+      });
+    }
+  }
+
+  const activeOrdersSnapshot = await getDocs(
+    query(collection(db, 'orders'), where('status', '==', 'out_for_delivery'))
+  );
+  const activeOrders = activeOrdersSnapshot.docs.map(docSnap => ({
+    id: docSnap.id,
+    ...docSnap.data()
+  })) as Order[];
+
+  let isThreeOrderBatch = false;
+  if (order.batchId) {
+    try {
+      const batchSnapshot = await getDocs(
+        query(collection(db, 'orders'), where('batchId', '==', order.batchId))
+      );
+      const batchOrdersCount = batchSnapshot.docs.filter(docSnap => {
+        const data = docSnap.data();
+        return data.status !== 'cancelled' && data.status !== 'delivered';
+      }).length;
+      if (batchOrdersCount === 3) {
+        isThreeOrderBatch = true;
+      }
+    } catch (err) {
+      console.error('Error checking batch size:', err);
+    }
+  }
+
+  const newOrderBearing = getBearing(restaurantLoc, order.location);
+  const driverProfiles: Record<string, any> = {};
+
+  const hydrateCandidateProfilesAndDistances = async (pool: DriverCandidate[], fetchOsm: boolean) => {
+    if (fetchOsm) {
+      for (const c of pool) {
+        if (!isValidCoordinates(c.lat, c.lng)) continue;
+        try {
+          const response = await fetch(
+            `https://router.project-osrm.org/route/v1/driving/${c.lng},${c.lat};${restaurantLoc.lng},${restaurantLoc.lat}?overview=false`
+          );
+          if (response.ok) {
+            const data = await response.json();
+            if (data.code === 'Ok' && data.routes && data.routes.length > 0) {
+              c.distance = data.routes[0].distance / 1000;
+            }
+          }
+        } catch (err) {
+          console.warn(`Failed to fetch OSM distance for driver ${c.driverId}:`, err);
+        }
+      }
+    }
+
+    pool.sort((a, b) => a.distance - b.distance);
+
+    for (const c of pool) {
+      if (!c.driverId.startsWith('inhouse_') && !driverProfiles[c.driverId]) {
+        try {
+          const uDoc = await getDoc(doc(db, 'users', c.driverId));
+          if (uDoc.exists()) {
+            driverProfiles[c.driverId] = uDoc.data();
+          }
+        } catch (err) {
+          console.error(`Error fetching driver profile for ${c.driverId}:`, err);
+        }
+      }
+
+      const prof = driverProfiles[c.driverId] || {};
+      const resolvedEmail = (c.driverEmail || prof.email || '').toLowerCase();
+      if (resolvedEmail && !c.driverEmail) {
+        c.driverEmail = resolvedEmail;
+      }
+
+      const matchedInHouse = inHouseRoster.find(ih =>
+        ih.id === c.driverId ||
+        (c.inHouseDriverId && ih.id === c.inHouseDriverId) ||
+        (resolvedEmail && ih.email?.toLowerCase() === resolvedEmail)
+      );
+
+      if (matchedInHouse || prof.role === 'in_house_driver') {
+        c.isInHouse = true;
+      }
+
+      if (matchedInHouse?.vehicleType) {
+        c.vehicleType = normalizeVehicleType(matchedInHouse.vehicleType);
+      } else if (prof.vehicleType) {
+        c.vehicleType = normalizeVehicleType(prof.vehicleType);
+      }
+    }
+  };
+
+  const filterEligibleFromPool = (pool: DriverCandidate[]): DriverCandidate[] => {
+    const results: DriverCandidate[] = [];
+
+    for (const d of pool) {
+      if (declinedSet.has(d.driverId)) continue;
+      if (!isCraveTestOrder && isOwnerAccount236(d.driverEmail || driverProfiles[d.driverId]?.email)) continue;
+      if (routeToPlatformDrivers && d.isInHouse) continue;
+
+      if (isEmergencyCarsOnly) {
+        if (d.vehicleType !== 'car') continue;
+      } else if (!isShortDelivery && d.vehicleType === 'bicycle') {
+        continue;
+      }
+
+      const activeDeliveries = activeOrders.filter(o =>
+        o.driverId === d.driverId ||
+        (d.driverEmail && o.driverEmail?.toLowerCase() === d.driverEmail)
+      );
+      const activeDeliveriesCount = activeDeliveries.length;
+      const dProfile = driverProfiles[d.driverId] || {};
+      const isCar = d.vehicleType === 'car';
+
+      if (activeDeliveriesCount > 0) {
+        if (d.distance > 1) continue;
+
+        let dropOffsAtMost25Apart = true;
+        for (const actOrder of activeDeliveries) {
+          const distBetweenDropoffs = getHaversineDistance(order.location, actOrder.location);
+          if (distBetweenDropoffs > 2.5) {
+            dropOffsAtMost25Apart = false;
+            break;
+          }
+        }
+        if (!dropOffsAtMost25Apart) continue;
+
+        let headingSameDirection = true;
+        for (const actOrder of activeDeliveries) {
+          const activeOrderBearing = getBearing(restaurantLoc, actOrder.location);
+          const diff = getBearingDifference(newOrderBearing, activeOrderBearing);
+          if (diff > 60) {
+            headingSameDirection = false;
+            break;
+          }
+        }
+        if (!headingSameDirection) continue;
+
+        results.push(d);
+      } else if (isCar) {
+        const op1 = !!dProfile.prefOption1;
+        const op2 = !!dProfile.prefOption2;
+        const op3 = !!dProfile.prefOption3;
+        const restaurantPrice = order.items.reduce((sum, item) => sum + (item.price * item.quantity), 0);
+
+        if (op1) {
+          results.push(d);
+        } else if (op2) {
+          if (restaurantPrice >= 150) {
+            results.push(d);
+          }
+        } else if (op3) {
+          // Option 3 only receives batch deliveries
+        } else {
+          results.push(d);
+        }
+      } else {
+        results.push(d);
+      }
+    }
+
+    return results;
+  };
+
+  await hydrateCandidateProfilesAndDistances(candidatesWithinRange, true);
+  let eligibleCandidates = filterEligibleFromPool(candidatesWithinRange);
+
+  if (routeToPlatformDrivers && eligibleCandidates.length === 0) {
+    const seenIds = new Set(candidatesWithinRange.map(c => c.driverId));
+    const extendedPlatformPool: DriverCandidate[] = [];
+
+    for (const d of onlineDrivers) {
+      const dId = String(d.driverId || d.id || '');
+      if (!dId || seenIds.has(dId) || declinedSet.has(dId)) continue;
+      if (isDocOtherRestaurantInHouse(d) || isDocMarkedInHouse(d)) continue;
+
+      const effectiveTimestampMs = resolveTimestampsMs(d);
+      if (effectiveTimestampMs > 0 && Date.now() - effectiveTimestampMs > 1800000) continue;
+
+      let prof = driverProfiles[dId];
+      if (!prof && !dId.startsWith('inhouse_')) {
+        try {
+          const uDoc = await getDoc(doc(db, 'users', dId));
+          if (uDoc.exists()) {
+            prof = uDoc.data();
+            driverProfiles[dId] = prof;
+          }
+        } catch {}
+      }
+
+      if (prof?.role && prof.role !== 'driver') continue;
+      if (!isCraveTestOrder && isOwnerAccount236(d.driverEmail || prof?.email)) continue;
+
+      const lat = isValidCoordinates(d.lat, d.lng)
+        ? Number(d.lat)
+        : isValidCoordinates(prof?.location?.lat, prof?.location?.lng)
+          ? Number(prof.location.lat)
+          : 0;
+      const lng = isValidCoordinates(d.lat, d.lng)
+        ? Number(d.lng)
+        : isValidCoordinates(prof?.location?.lat, prof?.location?.lng)
+          ? Number(prof.location.lng)
+          : 0;
+      const hasAnyCoords = isValidCoordinates(lat, lng);
+      const dist = hasAnyCoords ? getHaversineDistance(restaurantLoc, { lat, lng }) : 25;
+      if (hasAnyCoords && dist > 25) continue;
+
+      extendedPlatformPool.push({
+        driverId: dId,
+        driverName: d.driverName || (prof?.firstName ? `${prof.firstName} ${prof.lastName || ''}`.trim() : 'Platform Driver'),
+        driverEmail: typeof (d.driverEmail || prof?.email) === 'string' ? String(d.driverEmail || prof?.email).toLowerCase() : undefined,
+        vehicleType: normalizeVehicleType(prof?.vehicleType || d.vehicleType),
+        lat,
+        lng,
+        distance: dist,
+        isInHouse: false,
+      });
+    }
+
+    if (extendedPlatformPool.length > 0) {
+      await hydrateCandidateProfilesAndDistances(extendedPlatformPool, false);
+      eligibleCandidates = filterEligibleFromPool(extendedPlatformPool);
+    }
+  }
+
+  eligibleCandidates.sort((a, b) => {
+    if (isShortDelivery && !isEmergencyCarsOnly) {
+      const aIsBicycle = a.vehicleType === 'bicycle';
+      const bIsBicycle = b.vehicleType === 'bicycle';
+      if (aIsBicycle && !bIsBicycle) return -1;
+      if (!aIsBicycle && bIsBicycle) return 1;
+    }
+
+    if (isThreeOrderBatch) {
+      const aIsCar = a.vehicleType === 'car';
+      const bIsCar = b.vehicleType === 'car';
+      if (aIsCar && !bIsCar) return -1;
+      if (!aIsCar && bIsCar) return 1;
+    }
+
+    return a.distance - b.distance;
+  });
+
+  return {
+    eligibleCandidates,
+    effectiveRestaurant,
+    targetOrderStatus,
+    routeToPlatformDrivers,
+    hasInHouse,
+    onlyInHouseBicycles,
+    isShortDelivery,
+    isEmergencyCarsOnly,
+    onlineDriversCount: onlineDrivers.length
+  };
 }
 
 /**
@@ -67,269 +545,98 @@ export async function findAndQueueDrivers(
   restaurant: Restaurant | null
 ): Promise<{ success: boolean; queue: string[]; message: string }> {
   try {
-    // 1. Identify Restaurant/Pickup Coordinates
-    const restaurantLoc = order.pickupLocation || {
-      lat: restaurant?.lat || order.location.lat, // fallback to order dest
-      lng: restaurant?.lng || order.location.lng
-    };
-
-    if (typeof restaurantLoc.lat !== 'number' || isNaN(restaurantLoc.lat)) {
-      return { success: false, queue: [], message: 'Invalid restaurant location' };
+    const scan = await resolveEligibleDriverQueue(db, order, restaurant, []);
+    if ('invalidMessage' in scan) {
+      return { success: false, queue: [], message: scan.invalidMessage };
     }
 
-    // 2. Fetch all online drivers
-    const driversSnapshot = await getDocs(
-      query(collection(db, 'driver_locations'), where('status', '==', 'online'))
-    );
-    const onlineDrivers = driversSnapshot.docs.map(doc => ({
-      driverId: doc.id,
-      ...doc.data()
-    })) as any[];
+    const {
+      eligibleCandidates,
+      targetOrderStatus,
+      routeToPlatformDrivers,
+      hasInHouse,
+      onlyInHouseBicycles,
+      isShortDelivery,
+      isEmergencyCarsOnly,
+      onlineDriversCount
+    } = scan;
 
-    if (onlineDrivers.length === 0) {
+    if (onlineDriversCount === 0) {
       await updateDoc(doc(db, 'orders', order.id), {
-        status: 'ready_for_collection',
+        status: targetOrderStatus,
         assignmentCandidateId: null,
+        assignmentCandidateEmail: null,
         assignmentStatus: 'no_drivers_available',
         candidateDriversQueue: [],
-        candidateDriversIndex: 0
+        candidateDriversIndex: 0,
+        declinedDriverIds: [],
+        assignmentRetryCount: 0,
+        ...(routeToPlatformDrivers ? { dispatchedToPlatformDriver: true, driverType: 'platform_fleet' } : {})
       });
-      return { success: true, queue: [], message: 'No online drivers found in system' };
-    }
-
-    // 3. Filter drivers within 3-5km and tracking (valid coordinates)
-    const candidatesWithinRange: DriverCandidate[] = [];
-    for (const d of onlineDrivers) {
-      if (typeof d.lat !== 'number' || isNaN(d.lat) || typeof d.lng !== 'number' || isNaN(d.lng)) {
-        continue; // Driver is online but not actively tracking
-      }
-
-      const dist = getHaversineDistance(restaurantLoc, { lat: d.lat, lng: d.lng });
-      // "looks for drivers who are within 3-5km of the restaurant" -> we will search up to 5km
-      if (dist <= 5) {
-        candidatesWithinRange.push({
-          driverId: d.driverId || d.id,
-          driverName: d.driverName || 'Courier',
-          lat: d.lat,
-          lng: d.lng,
-          distance: dist
-        });
-      }
-    }
-
-    if (candidatesWithinRange.length === 0) {
-      await updateDoc(doc(db, 'orders', order.id), {
-        status: 'ready_for_collection',
-        assignmentCandidateId: null,
-        assignmentStatus: 'no_drivers_available',
-        candidateDriversQueue: [],
-        candidateDriversIndex: 0
-      });
-      return { success: true, queue: [], message: 'No drivers within 5km radius of restaurant' };
-    }
-
-    // Convert straight-line Haversine distance to actual OSM route distance for each driver in range
-    for (const c of candidatesWithinRange) {
-      try {
-        const response = await fetch(
-          `https://router.project-osrm.org/route/v1/driving/${c.lng},${c.lat};${restaurantLoc.lng},${restaurantLoc.lat}?overview=false`
-        );
-        if (response.ok) {
-          const data = await response.json();
-          if (data.code === 'Ok' && data.routes && data.routes.length > 0) {
-            c.distance = data.routes[0].distance / 1000;
-          }
-        }
-      } catch (err) {
-        console.warn(`Failed to fetch OSM distance for driver ${c.driverId}:`, err);
-      }
-    }
-
-    // Check if the order is part of a 3-order batch
-    let isThreeOrderBatch = false;
-    if (order.batchId) {
-      try {
-        const batchSnapshot = await getDocs(
-          query(collection(db, 'orders'), where('batchId', '==', order.batchId))
-        );
-        const batchOrdersCount = batchSnapshot.docs.filter(doc => {
-          const data = doc.data();
-          return data.status !== 'cancelled' && data.status !== 'delivered';
-        }).length;
-        if (batchOrdersCount === 3) {
-          isThreeOrderBatch = true;
-        }
-      } catch (err) {
-        console.error('Error checking batch size:', err);
-      }
-    }
-
-    // Sort by OSM distance (nearest first)
-    candidatesWithinRange.sort((a, b) => a.distance - b.distance);
-
-    // 4. Fetch active deliveries to evaluate direction headings
-    const activeOrdersSnapshot = await getDocs(
-      query(collection(db, 'orders'), where('status', '==', 'out_for_delivery'))
-    );
-    const activeOrders = activeOrdersSnapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    })) as Order[];
-
-    // Calculate heading direction of the new order
-    const newOrderBearing = getBearing(restaurantLoc, order.location);
-
-    // Fetch all user profiles for candidates in range to filter based on vehicle type and preferences
-    const driverProfiles: Record<string, any> = {};
-    for (const c of candidatesWithinRange) {
-      try {
-        const uDoc = await getDoc(doc(db, 'users', c.driverId));
-        if (uDoc.exists()) {
-          driverProfiles[c.driverId] = uDoc.data();
-        }
-      } catch (err) {
-        console.error(`Error fetching driver profile for ${c.driverId}:`, err);
-      }
-    }
-
-    // Filter eligible candidates
-    const eligibleCandidates: DriverCandidate[] = [];
-
-    for (const d of candidatesWithinRange) {
-      const activeDeliveries = activeOrders.filter(o => o.driverId === d.driverId);
-      const activeDeliveriesCount = activeDeliveries.length;
-      const dProfile = driverProfiles[d.driverId] || {};
-
-      const isCar = dProfile.vehicleType === 'car';
-
-      if (activeDeliveriesCount > 0) {
-        // Batch order assignment (already has active deliveries)
-
-        // Perimeter Constraint: The driver must still be within a 1 km radius/perimeter of the restaurant for another order to pop up and be added to their batch
-        if (d.distance > 1) {
-          continue;
-        }
-
-        // Drop-off Separateness: The drop-off (customer destination) locations of the orders within the batch must be at least a OSM 2.5 km or less away from each other to prevent overlapping drops.
-        let dropOffsAtMost25Apart = true;
-        for (const actOrder of activeDeliveries) {
-          const distBetweenDropoffs = getHaversineDistance(order.location, actOrder.location);
-          if (distBetweenDropoffs > 2.5) {
-            dropOffsAtMost25Apart = false;
-            break;
-          }
-        }
-        if (!dropOffsAtMost25Apart) {
-          continue;
-        }
-
-        // 3. Heading check: must be heading in the same direction (bearing diff <= 60 degrees)
-        let headingSameDirection = true;
-        for (const actOrder of activeDeliveries) {
-          const activeOrderBearing = getBearing(restaurantLoc, actOrder.location);
-          const diff = getBearingDifference(newOrderBearing, activeOrderBearing);
-          if (diff > 60) {
-            headingSameDirection = false;
-            break;
-          }
-        }
-        if (!headingSameDirection) {
-          continue;
-        }
-
-        // All general batch constraints passed. Now check vehicle-specific preferences.
-        if (isCar) {
-          const op1 = !!dProfile.prefOption1;
-          const op2 = !!dProfile.prefOption2;
-          const op3 = !!dProfile.prefOption3;
-
-          // If car is configured with options, any option is eligible since dropOffsAtLeast27Apart check is satisfied
-          if (op1 || op2 || op3) {
-            eligibleCandidates.push(d);
-          } else {
-            // Default fallback
-            eligibleCandidates.push(d);
-          }
-        } else {
-          // Motorcycle driver eligible for batches that pass general checks
-          eligibleCandidates.push(d);
-        }
-
-      } else {
-        // Single order assignment (driver is currently idle)
-        if (isCar) {
-          const op1 = !!dProfile.prefOption1;
-          const op2 = !!dProfile.prefOption2;
-          const op3 = !!dProfile.prefOption3;
-
-          const restaurantPrice = order.items.reduce((sum, item) => sum + (item.price * item.quantity), 0);
-
-          if (op1) {
-            // Option 1 can receive all types of orders
-            eligibleCandidates.push(d);
-          } else if (op2) {
-            // Option 2: Only eligible for single orders with subtotal 150+ or batched orders where the orders R150.
-            if (restaurantPrice >= 150) {
-              eligibleCandidates.push(d);
-            }
-          } else if (op3) {
-            // Option 3 only receives batch deliveries (cannot receive a single order when idle)
-          } else {
-            // Default fallback if no preference is configured
-            eligibleCandidates.push(d);
-          }
-        } else {
-          // Motorcycle driver: normal flow
-          eligibleCandidates.push(d);
-        }
-      }
-    }
-
-    // Sort default by OSM distance first
-    eligibleCandidates.sort((a, b) => a.distance - b.distance);
-
-    // If it is a 3-order batch, prioritize car drivers first (closest first), then bike/motorcycle drivers (closest first)
-    if (isThreeOrderBatch) {
-      eligibleCandidates.sort((a, b) => {
-        const aProfile = driverProfiles[a.driverId] || {};
-        const bProfile = driverProfiles[b.driverId] || {};
-        const aIsCar = aProfile.vehicleType === 'car';
-        const bIsCar = bProfile.vehicleType === 'car';
-
-        if (aIsCar && !bIsCar) return -1;
-        if (!aIsCar && bIsCar) return 1;
-        return a.distance - b.distance;
-      });
+      return {
+        success: true,
+        queue: [],
+        message: routeToPlatformDrivers
+          ? (!isShortDelivery
+              ? 'No online platform drivers available for >3km delivery'
+              : 'No online platform drivers found in system')
+          : 'No online drivers found in system'
+      };
     }
 
     if (eligibleCandidates.length === 0) {
       await updateDoc(doc(db, 'orders', order.id), {
-        status: 'ready_for_collection',
+        status: targetOrderStatus,
         assignmentCandidateId: null,
+        assignmentCandidateEmail: null,
         assignmentStatus: 'no_drivers_available',
         candidateDriversQueue: [],
-        candidateDriversIndex: 0
+        candidateDriversIndex: 0,
+        declinedDriverIds: [],
+        assignmentRetryCount: 0,
+        ...(routeToPlatformDrivers ? { dispatchedToPlatformDriver: true, driverType: 'platform_fleet' } : {})
       });
-      return { success: true, queue: [], message: 'Drivers are busy and heading in other directions' };
+      return {
+        success: true,
+        queue: [],
+        message: isEmergencyCarsOnly
+          ? 'Emergency Weather Mode: Only car deliveries are enabled, and no car drivers are currently within 5km'
+          : !hasInHouse
+            ? (!isShortDelivery
+                ? 'No motorized platform drivers (scooters, motorcycles, or cars) available for >3km delivery'
+                : 'No online platform drivers currently available nearby')
+            : (!isShortDelivery && onlyInHouseBicycles)
+              ? 'No online platform drivers (scooters, motorcycles, or cars) available for >3km delivery'
+              : !isShortDelivery
+                ? 'No scooters, motorcycles, or cars available within 5km for >3km delivery'
+                : 'Drivers are busy and heading in other directions'
+      };
     }
 
-    // 5. Establish queue and offer to the closest candidate first
+    // 5. Establish queue and offer to the highest-priority candidate first
     const queue = eligibleCandidates.map(c => c.driverId);
-    const primaryCandidate = queue[0];
+    const primaryCandidate = eligibleCandidates[0];
 
     await updateDoc(doc(db, 'orders', order.id), {
-      status: 'ready_for_collection',
-      assignmentCandidateId: primaryCandidate,
+      status: targetOrderStatus,
+      assignmentCandidateId: primaryCandidate.driverId,
+      assignmentCandidateEmail: primaryCandidate.driverEmail || null,
       assignmentStatus: 'offered',
       assignmentOfferTime: new Date().toISOString(),
       candidateDriversQueue: queue,
-      candidateDriversIndex: 0
+      candidateDriversIndex: 0,
+      declinedDriverIds: [],
+      assignmentRetryCount: 0,
+      ...(routeToPlatformDrivers ? { dispatchedToPlatformDriver: true, driverType: 'platform_fleet' } : {})
     });
+
+    // Send high-priority Expo push notification to the candidate driver's lock screen
+    await notifyOfferedDriver(order.id, primaryCandidate.driverId);
 
     return { 
       success: true, 
       queue, 
-      message: `Successfully offered to nearest eligible driver: ${eligibleCandidates[0].driverName} (${eligibleCandidates[0].distance.toFixed(2)}km)` 
+      message: `Successfully offered to ${primaryCandidate.driverName} (${primaryCandidate.vehicleType}, ${primaryCandidate.distance.toFixed(2)}km)` 
     };
   } catch (error) {
     console.error('Error in driver assignment flow:', error);
@@ -338,30 +645,126 @@ export async function findAndQueueDrivers(
 }
 
 /**
- * Escolates the order offer to the next driver in the queue.
+ * Escalates the order offer to the next eligible driver in the queue, or retries
+ * the sole available driver on 60s timeout until they accept, decline, or another driver becomes available.
  */
-export async function moveToNextDriver(db: any, order: Order): Promise<void> {
-  try {
-    const queue = order.candidateDriversQueue || [];
-    const nextIndex = (order.candidateDriversIndex ?? 0) + 1;
+export async function moveToNextDriver(
+  db: any,
+  order: Order,
+  options?: { reason?: 'timeout' | 'declined'; driverId?: string }
+): Promise<void> {
+  if (!order?.id || escalatingOrderIds.has(order.id)) return;
+  escalatingOrderIds.add(order.id);
 
-    if (nextIndex < queue.length) {
-      const nextDriverId = queue[nextIndex];
-      await updateDoc(doc(db, 'orders', order.id), {
-        assignmentCandidateId: nextDriverId,
+  try {
+    const orderSnap = await getDoc(doc(db, 'orders', order.id));
+    if (!orderSnap.exists()) return;
+
+    const freshOrder = { id: orderSnap.id, ...orderSnap.data() } as Order;
+    if (
+      freshOrder.driverId ||
+      (freshOrder.status !== 'preparing' && freshOrder.status !== 'ready_for_collection') ||
+      freshOrder.assignmentStatus !== 'offered'
+    ) {
+      return;
+    }
+
+    // Abort if another client already transitioned or retried this offer cycle
+    if (
+      order.assignmentOfferTime &&
+      freshOrder.assignmentOfferTime &&
+      freshOrder.assignmentOfferTime !== order.assignmentOfferTime
+    ) {
+      return;
+    }
+
+    const reason = options?.reason || 'timeout';
+    const currentCandidateId = options?.driverId || freshOrder.assignmentCandidateId || '';
+    const declinedSet = new Set<string>(
+      Array.isArray(freshOrder.declinedDriverIds) ? freshOrder.declinedDriverIds : []
+    );
+    if (reason === 'declined' && currentCandidateId) {
+      declinedSet.add(currentCandidateId);
+    }
+    const declinedDriverIds = Array.from(declinedSet);
+
+    const scan = await resolveEligibleDriverQueue(db, freshOrder, null, declinedDriverIds);
+    if ('invalidMessage' in scan) return;
+
+    const { eligibleCandidates, routeToPlatformDrivers } = scan;
+    const otherCandidates = eligibleCandidates.filter(c => c.driverId !== currentCandidateId);
+
+    if (otherCandidates.length > 0) {
+      // If multiple drivers are available, rotate past drivers earlier in the queue so everyone gets a fair turn
+      const prevQueue = Array.isArray(freshOrder.candidateDriversQueue) ? freshOrder.candidateDriversQueue : [];
+      const prevIdx = freshOrder.candidateDriversIndex ?? 0;
+      const laterQueuedIds = new Set(prevQueue.slice(prevIdx + 1));
+
+      const prioritizedOthers = [
+        ...otherCandidates.filter(c => laterQueuedIds.has(c.driverId)),
+        ...otherCandidates.filter(c => !laterQueuedIds.has(c.driverId)),
+      ];
+
+      const currentStillEligible = reason === 'timeout'
+        ? eligibleCandidates.find(c => c.driverId === currentCandidateId)
+        : undefined;
+      const reorderedCandidates = currentStillEligible
+        ? [...prioritizedOthers, currentStillEligible]
+        : prioritizedOthers;
+
+      const nextCandidate = reorderedCandidates[0];
+      await updateDoc(doc(db, 'orders', freshOrder.id), {
+        assignmentCandidateId: nextCandidate.driverId,
+        assignmentCandidateEmail: nextCandidate.driverEmail || null,
         assignmentStatus: 'offered',
         assignmentOfferTime: new Date().toISOString(),
-        candidateDriversIndex: nextIndex
+        candidateDriversQueue: reorderedCandidates.map(c => c.driverId),
+        candidateDriversIndex: 0,
+        declinedDriverIds,
+        assignmentRetryCount: 0,
+        ...(routeToPlatformDrivers ? { dispatchedToPlatformDriver: true, driverType: 'platform_fleet' } : {})
       });
-    } else {
-      // Out of drivers in the queue
-      await updateDoc(doc(db, 'orders', order.id), {
-        assignmentCandidateId: null,
-        assignmentStatus: 'no_drivers_available',
-        candidateDriversIndex: nextIndex
-      });
+
+      await notifyOfferedDriver(freshOrder.id, nextCandidate.driverId);
+      return;
     }
+
+    // Only one available driver (or no other eligible driver)
+    const soleCandidate = reason === 'timeout'
+      ? eligibleCandidates.find(c => c.driverId === currentCandidateId)
+      : undefined;
+
+    if (soleCandidate) {
+      // Retry the sole available driver until they accept, decline, or another driver becomes available
+      await updateDoc(doc(db, 'orders', freshOrder.id), {
+        assignmentCandidateId: soleCandidate.driverId,
+        assignmentCandidateEmail: soleCandidate.driverEmail || null,
+        assignmentStatus: 'offered',
+        assignmentOfferTime: new Date().toISOString(),
+        candidateDriversQueue: [soleCandidate.driverId],
+        candidateDriversIndex: 0,
+        declinedDriverIds,
+        assignmentRetryCount: (freshOrder.assignmentRetryCount || 0) + 1,
+        ...(routeToPlatformDrivers ? { dispatchedToPlatformDriver: true, driverType: 'platform_fleet' } : {})
+      });
+
+      await notifyOfferedDriver(freshOrder.id, soleCandidate.driverId);
+      return;
+    }
+
+    // Driver explicitly declined and no other eligible driver exists, or all drivers went offline
+    await updateDoc(doc(db, 'orders', freshOrder.id), {
+      assignmentCandidateId: null,
+      assignmentCandidateEmail: null,
+      assignmentStatus: 'no_drivers_available',
+      candidateDriversQueue: [],
+      candidateDriversIndex: 0,
+      declinedDriverIds,
+      assignmentRetryCount: 0
+    });
   } catch (error) {
     console.error('Error shifting driver queue:', error);
+  } finally {
+    escalatingOrderIds.delete(order.id);
   }
 }

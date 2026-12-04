@@ -22,40 +22,187 @@ export function toISODate(val: any): string | null {
   return d ? d.toISOString().split('T')[0] : null;
 }
 
-export function isRestaurantOpen(restaurant: any): boolean {
-  // Manual override takes precedence
-  if (restaurant.manualStatus === 'offline') return false;
-  if (restaurant.manualStatus === 'online') return true;
+import type { OperatingHours, OperatingSchedule, Restaurant, RestaurantMenu } from '../types';
 
-  // If no schedule, fallback to legacy isOpen or assume true
-  if (!restaurant.operatingSchedule) return restaurant.isOpen !== false;
+export const DEFAULT_OPERATING_SCHEDULE: OperatingSchedule = {
+  monday: { open: '08:00', close: '22:00', isClosed: false },
+  tuesday: { open: '08:00', close: '22:00', isClosed: false },
+  wednesday: { open: '08:00', close: '22:00', isClosed: false },
+  thursday: { open: '08:00', close: '22:00', isClosed: false },
+  friday: { open: '08:00', close: '23:00', isClosed: false },
+  saturday: { open: '08:00', close: '23:00', isClosed: false },
+  sunday: { open: '09:00', close: '21:00', isClosed: false },
+};
 
-  const now = new Date();
-  const dayName = now.toLocaleDateString('en-US', { weekday: 'long' }).toLowerCase();
-  const schedule = (restaurant.operatingSchedule as any)[dayName];
+const DAY_KEYS: (keyof OperatingSchedule)[] = [
+  'sunday',
+  'monday',
+  'tuesday',
+  'wednesday',
+  'thursday',
+  'friday',
+  'saturday',
+];
 
-  if (!schedule || schedule.isClosed || !schedule.open || !schedule.close) return false;
+const SHORT_DAY_LABELS: Record<keyof OperatingSchedule, string> = {
+  sunday: 'Sun',
+  monday: 'Mon',
+  tuesday: 'Tue',
+  wednesday: 'Wed',
+  thursday: 'Thu',
+  friday: 'Fri',
+  saturday: 'Sat',
+};
 
-  try {
-    const [openHour, openMin] = schedule.open.split(':').map(Number);
-    const [closeHour, closeMin] = schedule.close.split(':').map(Number);
+function parseTimeToMinutes(timeStr?: string): number | null {
+  if (!timeStr || typeof timeStr !== 'string' || !timeStr.includes(':')) return null;
+  const [hStr, mStr] = timeStr.split(':');
+  const h = Number(hStr);
+  const m = Number(mStr);
+  if (!Number.isFinite(h) || !Number.isFinite(m) || h < 0 || h > 23 || m < 0 || m > 59) {
+    return null;
+  }
+  return h * 60 + m;
+}
 
-    const currentTime = now.getHours() * 60 + now.getMinutes();
-    const openTime = openHour * 60 + openMin;
-    const closeTime = closeHour * 60 + closeMin;
+export function hasConfiguredOperatingSchedule(schedule: any): schedule is Partial<OperatingSchedule> {
+  if (!schedule || typeof schedule !== 'object') return false;
+  return DAY_KEYS.some((day) => {
+    const entry = schedule[day];
+    return Boolean(entry && typeof entry === 'object' && (typeof entry.isClosed === 'boolean' || (entry.open && entry.close)));
+  });
+}
 
-    if (isNaN(openTime) || isNaN(closeTime)) return true; // Fallback if data is bad but exists
+export function isRestaurantOpen(restaurant: any, nowDate: Date = new Date()): boolean {
+  if (!restaurant) return false;
 
-    // Handle shifts crossing midnight (e.g. 18:00 to 02:00)
-    if (closeTime < openTime) {
-      return currentTime >= openTime || currentTime <= closeTime;
+  // When Operating Hours are configured, strictly open/close based on schedule (no Go Online/Offline manual override)
+  if (!hasConfiguredOperatingSchedule(restaurant.operatingSchedule)) {
+    return restaurant.isOpen !== false;
+  }
+
+  const scheduleMap = restaurant.operatingSchedule as Partial<OperatingSchedule>;
+  const dayIndex = nowDate.getDay();
+  const currentTime = nowDate.getHours() * 60 + nowDate.getMinutes();
+
+  // Check if yesterday's overnight shift (e.g., 18:00 - 02:00) is still active right now
+  const yesterdayKey = DAY_KEYS[(dayIndex + 6) % 7];
+  const yesterdaySched = scheduleMap[yesterdayKey];
+  if (yesterdaySched && !yesterdaySched.isClosed) {
+    const prevOpen = parseTimeToMinutes(yesterdaySched.open);
+    const prevClose = parseTimeToMinutes(yesterdaySched.close);
+    if (prevOpen !== null && prevClose !== null && prevClose < prevOpen && currentTime < prevClose) {
+      return true;
+    }
+  }
+
+  // Check today's scheduled operating hours
+  const todayKey = DAY_KEYS[dayIndex];
+  const todaySched = scheduleMap[todayKey];
+  if (!todaySched || todaySched.isClosed) return false;
+
+  const openTime = parseTimeToMinutes(todaySched.open);
+  const closeTime = parseTimeToMinutes(todaySched.close);
+  if (openTime === null || closeTime === null) return false;
+  if (openTime === closeTime) return false;
+
+  // Overnight shift starting today (e.g., 18:00 - 02:00)
+  if (closeTime < openTime) {
+    return currentTime >= openTime;
+  }
+
+  // Standard same-day shift: opens at openTime, closes right at closeTime
+  return currentTime >= openTime && currentTime < closeTime;
+}
+
+export interface RestaurantOperatingStatus {
+  isOpen: boolean;
+  usesSchedule: boolean;
+  todayHoursText: string;
+  nextChangeText: string;
+}
+
+export function getRestaurantOperatingStatus(restaurant: any, nowDate: Date = new Date()): RestaurantOperatingStatus {
+  const open = isRestaurantOpen(restaurant, nowDate);
+
+  if (!restaurant || !hasConfiguredOperatingSchedule(restaurant.operatingSchedule)) {
+    return {
+      isOpen: open,
+      usesSchedule: false,
+      todayHoursText: 'No schedule saved yet',
+      nextChangeText: open ? 'Open (Save Operating Hours to automate)' : 'Closed (Save Operating Hours to automate)',
+    };
+  }
+
+  const scheduleMap = restaurant.operatingSchedule as Partial<OperatingSchedule>;
+  const dayIndex = nowDate.getDay();
+  const currentTime = nowDate.getHours() * 60 + nowDate.getMinutes();
+  const yesterdayKey = DAY_KEYS[(dayIndex + 6) % 7];
+  const yesterdaySched = scheduleMap[yesterdayKey] as OperatingHours | undefined;
+  const todayKey = DAY_KEYS[dayIndex];
+  const todaySched = scheduleMap[todayKey] as OperatingHours | undefined;
+
+  const todayHoursText = (!todaySched || todaySched.isClosed)
+    ? 'Closed today'
+    : `${todaySched.open} – ${todaySched.close}`;
+
+  if (open) {
+    // Check if open due to yesterday's overnight shift
+    if (yesterdaySched && !yesterdaySched.isClosed) {
+      const prevOpen = parseTimeToMinutes(yesterdaySched.open);
+      const prevClose = parseTimeToMinutes(yesterdaySched.close);
+      if (prevOpen !== null && prevClose !== null && prevClose < prevOpen && currentTime < prevClose) {
+        return {
+          isOpen: true,
+          usesSchedule: true,
+          todayHoursText,
+          nextChangeText: `Closes at ${yesterdaySched.close}`,
+        };
+      }
     }
 
-    return currentTime >= openTime && currentTime <= closeTime;
-  } catch (e) {
-    console.error("Error parsing restaurant schedule:", e);
-    return true; // Fallback to open if schedule is malformed
+    return {
+      isOpen: true,
+      usesSchedule: true,
+      todayHoursText,
+      nextChangeText: todaySched?.close ? `Closes at ${todaySched.close}` : 'Open now',
+    };
   }
+
+  // Currently closed: check if opening later today
+  if (todaySched && !todaySched.isClosed) {
+    const openTime = parseTimeToMinutes(todaySched.open);
+    if (openTime !== null && currentTime < openTime) {
+      return {
+        isOpen: false,
+        usesSchedule: true,
+        todayHoursText,
+        nextChangeText: `Opens today at ${todaySched.open}`,
+      };
+    }
+  }
+
+  // Find next open day
+  for (let offset = 1; offset <= 7; offset++) {
+    const nextDayKey = DAY_KEYS[(dayIndex + offset) % 7];
+    const nextSched = scheduleMap[nextDayKey];
+    if (nextSched && !nextSched.isClosed && nextSched.open) {
+      const openLabel = offset === 1 ? 'tomorrow' : SHORT_DAY_LABELS[nextDayKey];
+      return {
+        isOpen: false,
+        usesSchedule: true,
+        todayHoursText,
+        nextChangeText: `Opens ${openLabel} at ${nextSched.open}`,
+      };
+    }
+  }
+
+  return {
+    isOpen: false,
+    usesSchedule: true,
+    todayHoursText,
+    nextChangeText: 'Closed all week',
+  };
 }
 
 export function cn(...inputs: ClassValue[]) {
@@ -145,3 +292,171 @@ export function getSaleInfo(product: { price: number; salePrice?: number; saleEn
     savings: 0
   };
 }
+
+export function formatRestaurantRating(restaurant?: { rating?: number; ratingCount?: number } | null): string {
+  const count = Number(restaurant?.ratingCount || 0);
+  if (count <= 0 || typeof restaurant?.rating !== 'number' || isNaN(restaurant.rating) || restaurant.rating <= 0) {
+    return '0.0';
+  }
+  return restaurant.rating.toFixed(1);
+}
+
+export function normalizeRestaurantCommissionRate(rawRate?: number | null): number {
+  const num = Number(rawRate);
+  if (!Number.isFinite(num) || num <= 0) return 7;
+  if (num >= 5 && num <= 9) {
+    return Math.round(num * 10) / 10;
+  }
+  if (num < 5) return 5;
+  // Map legacy >9% tiers into the unified 7% - 9% commission structure
+  if (num >= 18) return 9;
+  if (num >= 16) return 8;
+  return 7;
+}
+
+export function getEffectiveCommissionPercentage(restaurant?: Partial<Restaurant> | null): number {
+  if (!restaurant) return 7;
+  const raw =
+    typeof restaurant.commissionPercentage === 'number' && Number.isFinite(restaurant.commissionPercentage)
+      ? restaurant.commissionPercentage
+      : typeof restaurant.commissionRate === 'number' && Number.isFinite(restaurant.commissionRate)
+      ? restaurant.commissionRate
+      : 7;
+  return normalizeRestaurantCommissionRate(raw);
+}
+
+export function calculateCommissionFeeAmount(originalPrice: number, commissionPercentage: number): number {
+  const safeOrig = Number.isFinite(originalPrice) && originalPrice > 0 ? originalPrice : 0;
+  const safePct = Number.isFinite(commissionPercentage) && commissionPercentage >= 0 ? commissionPercentage : 0;
+  return Math.round(safeOrig * (safePct / 100) * 100) / 100;
+}
+
+export function calculatePriceWithCommission(originalPrice: number, commissionPercentage: number): number {
+  const safeOrig = Number.isFinite(originalPrice) && originalPrice > 0 ? originalPrice : 0;
+  const fee = calculateCommissionFeeAmount(safeOrig, commissionPercentage);
+  return Math.round((safeOrig + fee) * 100) / 100;
+}
+
+export function getNormalizedProductPricing(
+  product: { price: number; originalPrice?: number; appliedCommissionPercentage?: number },
+  restaurant?: Partial<Restaurant> | null
+): {
+  originalPrice: number;
+  commissionPercentage: number;
+  commissionFeeAmount: number;
+  customerPrice: number;
+} {
+  const commPct = getEffectiveCommissionPercentage(restaurant);
+  let baseOriginal = 0;
+  if (typeof product.originalPrice === 'number' && Number.isFinite(product.originalPrice) && product.originalPrice > 0) {
+    baseOriginal = Math.round(product.originalPrice * 100) / 100;
+  } else if (
+    typeof product.appliedCommissionPercentage === 'number' &&
+    Number.isFinite(product.appliedCommissionPercentage) &&
+    product.appliedCommissionPercentage > 0 &&
+    Number.isFinite(product.price) &&
+    product.price > 0
+  ) {
+    baseOriginal = Math.round((product.price / (1 + product.appliedCommissionPercentage / 100)) * 100) / 100;
+  } else {
+    baseOriginal = Math.max(0, Math.round((Number(product.price) || 0) * 100) / 100);
+  }
+  const commissionFeeAmount = calculateCommissionFeeAmount(baseOriginal, commPct);
+  const customerPrice = calculatePriceWithCommission(baseOriginal, commPct);
+  return {
+    originalPrice: baseOriginal,
+    commissionPercentage: commPct,
+    commissionFeeAmount,
+    customerPrice,
+  };
+}
+
+export const EXTRAS_COMMISSION_PERCENTAGE = 10;
+
+export function getExtraPricingWithTenPercentFee(extra?: { price?: number; originalPrice?: number } | null): {
+  originalPrice: number;
+  feeAmount: number;
+  customerPrice: number;
+  commissionPercentage: number;
+} {
+  const rawOriginal =
+    typeof extra?.originalPrice === 'number' && extra.originalPrice > 0
+      ? extra.originalPrice
+      : Number(extra?.price || 0);
+  const originalPrice = Number.isFinite(rawOriginal) && rawOriginal > 0
+    ? Math.round(rawOriginal * 100) / 100
+    : 0;
+  const feeAmount = calculateCommissionFeeAmount(originalPrice, EXTRAS_COMMISSION_PERCENTAGE);
+  const customerPrice = calculatePriceWithCommission(originalPrice, EXTRAS_COMMISSION_PERCENTAGE);
+  return {
+    originalPrice,
+    feeAmount,
+    customerPrice,
+    commissionPercentage: EXTRAS_COMMISSION_PERCENTAGE,
+  };
+}
+
+export interface MenuPageAvailability {
+  isAvailable: boolean;
+  hasSchedule: boolean;
+  startTime?: string;
+  endTime?: string;
+  statusLabel: string;
+  windowLabel?: string;
+}
+
+export function getMenuPageAvailability(
+  menu?: Pick<RestaurantMenu, 'availabilityEnabled' | 'availableFrom' | 'availableUntil'> | null,
+  nowDate: Date = new Date()
+): MenuPageAvailability {
+  if (!menu || !menu.availabilityEnabled) {
+    return {
+      isAvailable: true,
+      hasSchedule: false,
+      statusLabel: 'Always available',
+    };
+  }
+
+  const startMin = parseTimeToMinutes(menu.availableFrom);
+  const endMin = parseTimeToMinutes(menu.availableUntil);
+  if (startMin === null || endMin === null) {
+    return {
+      isAvailable: true,
+      hasSchedule: false,
+      statusLabel: 'Always available',
+    };
+  }
+
+  const windowLabel = `${menu.availableFrom} – ${menu.availableUntil}`;
+  const currentTime = nowDate.getHours() * 60 + nowDate.getMinutes();
+
+  let isAvailable = true;
+  if (startMin !== endMin) {
+    if (endMin < startMin) {
+      // Overnight availability window (e.g. 22:00 – 04:00)
+      isAvailable = currentTime >= startMin || currentTime < endMin;
+    } else {
+      // Standard same-day window (e.g. 06:00 – 11:00)
+      isAvailable = currentTime >= startMin && currentTime < endMin;
+    }
+  }
+
+  return {
+    isAvailable,
+    hasSchedule: true,
+    startTime: menu.availableFrom,
+    endTime: menu.availableUntil,
+    windowLabel,
+    statusLabel: isAvailable
+      ? `Active now • Until ${menu.availableUntil}`
+      : `Locked • Available ${windowLabel}`,
+  };
+}
+
+export function isMenuPageAvailable(
+  menu?: Pick<RestaurantMenu, 'availabilityEnabled' | 'availableFrom' | 'availableUntil'> | null,
+  nowDate: Date = new Date()
+): boolean {
+  return getMenuPageAvailability(menu, nowDate).isAvailable;
+}
+
