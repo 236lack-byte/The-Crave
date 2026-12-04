@@ -950,30 +950,28 @@ export async function getCurrentDeviceLocation(options?: {
     return result;
   };
 
-  // In the Expo WebView, request location through the native permission/API bridge.
-  // Browser geolocation inside WKWebView is inconsistent and was bypassing the
-  // permission flow that the app wrapper already owns.
+  // Prefer the Expo native location bridge inside the app. If the bridge does
+  // not answer (for example, after a WebView resume), fall through to browser
+  // geolocation instead of immediately returning a timeout/default location.
+  let nativeBridgeError: any = null;
   if (isNativeWebView()) {
     try {
-      // Expo wrapper allows 15s for a fresh GPS fix before falling back to a recent
-      // cached fix, so 22s leaves plenty of headroom without hanging for 35s.
-      const location = await requestNativePosition(Math.min(Math.max(timeoutMs, 18000), 22000));
+      // The wrapper can take up to 15s to obtain a fresh fix and may return a
+      // recent cached fix if one is available.
+      const location = await requestNativePosition(Math.min(Math.max(timeoutMs, 15000), 18000));
       return await makeResult(location.lat, location.lng, location.accuracy ?? 0, 'native');
     } catch (err: any) {
-      const failureReason: GeolocationFailureReason = err?.code === 1
-        ? 'permission_denied'
-        : err?.code === 3
-          ? 'timeout'
-          : 'position_unavailable';
-      return {
-        ...DEFAULT_PRETORIA_LOCATION,
-        accuracy: 9999,
-        source: 'default',
-        failureReason,
-        errorMessage: failureReason === 'permission_denied'
-          ? 'Location permission was denied. Allow location access in Settings or search your address below.'
-          : (err?.message || 'Unable to get a fresh GPS fix. Check that Location Services are enabled, then try again or search your address.'),
-      };
+      nativeBridgeError = err;
+      if (err?.code === 1) {
+        return {
+          ...DEFAULT_PRETORIA_LOCATION,
+          accuracy: 9999,
+          source: 'default',
+          failureReason: 'permission_denied',
+          errorMessage: 'Location permission was denied. Allow location access in Settings or search your address below.',
+        };
+      }
+      console.warn('[Location] Native location bridge failed; trying browser geolocation:', err);
     }
   }
 
@@ -983,7 +981,7 @@ export async function getCurrentDeviceLocation(options?: {
       accuracy: 9999,
       source: 'default',
       failureReason: 'unsupported',
-      errorMessage: 'Geolocation is not supported by this browser.',
+      errorMessage: nativeBridgeError?.message || 'Geolocation is not supported by this browser.',
     };
   }
 
