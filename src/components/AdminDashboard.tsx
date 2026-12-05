@@ -2315,7 +2315,8 @@ export default function AdminDashboard() {
         accessCode: member.accessCode.trim(),
         ...(member.restaurantId ? { restaurantId: member.restaurantId } : {}),
         ...(member.contractorId ? { contractorId: member.contractorId } : {}),
-        ...(isDriverRole ? { driverPayoutMode } : {})
+        ...(isDriverRole ? { driverPayoutMode } : {}),
+        ...(isDriverRole && member.hqDriverPortalEnabled ? { hqDriverPortalEnabled: true, hqCompanyName: (member.hqCompanyName || cleanEmail).trim(), hqCompanyId: cleanEmail } : { hqDriverPortalEnabled: false })
       };
 
       await setDoc(doc(db, 'authorized_users', cleanEmail), payload);
@@ -2334,6 +2335,9 @@ export default function AdminDashboard() {
           restaurantId: payload.restaurantId || null,
           contractorId: payload.contractorId || null,
           driverPayoutMode: isDriverRole ? driverPayoutMode : null,
+          hqDriverPortalEnabled: isDriverRole ? Boolean(payload.hqDriverPortalEnabled) : false,
+          hqCompanyName: payload.hqCompanyName || null,
+          hqCompanyId: payload.hqCompanyId || null,
           paystackSubaccountCode: null,
           paystackSubaccountVerified: null,
           paystackSubaccountActive: null,
@@ -9870,7 +9874,10 @@ function TeamMemberEditor({
         accessCode: initialMember.accessCode || Math.floor(100000 + Math.random() * 900000).toString(),
         restaurantId: initialMember.restaurantId || '',
         contractorId: initialMember.contractorId || '',
-        driverPayoutMode: initialMember.role === 'driver' ? 'thursday_erp_csv' : undefined
+        driverPayoutMode: initialMember.role === 'driver' ? 'thursday_erp_csv' : undefined,
+        hqDriverPortalEnabled: Boolean(initialMember.hqDriverPortalEnabled),
+        hqCompanyName: initialMember.hqCompanyName || '',
+        hqCompanyId: initialMember.hqCompanyId || ''
       };
     }
     const prefilledContractor = initialContractorId ? transportContractors.find(c => c.id === initialContractorId) : undefined;
@@ -9880,7 +9887,10 @@ function TeamMemberEditor({
       accessCode: Math.floor(100000 + Math.random() * 900000).toString(),
       restaurantId: '',
       contractorId: initialContractorId || '',
-      driverPayoutMode: initialContractorId ? undefined : 'thursday_erp_csv'
+      driverPayoutMode: initialContractorId ? undefined : 'thursday_erp_csv',
+      hqDriverPortalEnabled: false,
+      hqCompanyName: '',
+      hqCompanyId: ''
     };
   };
 
@@ -10014,6 +10024,17 @@ function TeamMemberEditor({
           </div>
         </div>
       </div>
+
+      {formData.role === 'driver' && (
+        <div className="rounded-xl border border-orange-200 bg-orange-50 p-4 space-y-3">
+          <label className="flex items-center gap-3 text-sm font-black text-orange-900">
+            <input type="checkbox" checked={Boolean(formData.hqDriverPortalEnabled)} onChange={e=>setFormData({...formData,hqDriverPortalEnabled:e.target.checked,hqCompanyId:e.target.checked?(formData.email||'').trim().toLowerCase():''})}/>
+            Enable HQ Fleet Portal for this driver account
+          </label>
+          {formData.hqDriverPortalEnabled && <div><label className="block text-[10px] font-bold uppercase text-orange-800 mb-1">Transport company / fleet name</label><input value={formData.hqCompanyName||''} onChange={e=>setFormData({...formData,hqCompanyName:e.target.value,hqCompanyId:(formData.email||'').trim().toLowerCase()})} placeholder="e.g. ABC Logistics" className="w-full rounded-lg border border-orange-200 bg-white p-2.5"/></div>}
+          <p className="text-xs text-orange-800">Use this only for the single company HQ login. Register individual fleet drivers from the HQ portal.</p>
+        </div>
+      )}
 
       {formData.role === 'driver' && (
         <div className="bg-amber-50/80 border border-amber-200 rounded-xl px-4 py-3 text-xs font-semibold text-amber-900 flex items-center gap-2.5">
