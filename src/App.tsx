@@ -111,6 +111,7 @@ function ActiveRouteTracker() {
 import Order from './components/Order';
 import AdminDashboard from './components/AdminDashboard';
 import DriverPortal from './components/DriverPortal';
+import HQDriverPortal from './components/HQDriverPortal';
 import RestaurantPortal from './components/RestaurantPortal';
 import FranchisePortal from './components/FranchisePortal';
 import TransportRentalPortal from './components/TransportRentalPortal';
@@ -530,6 +531,7 @@ const AppShell = () => {
             <Route path="/admin" element={<ProtectedRoute role="admin"><AdminDashboard /></ProtectedRoute>} />
             <Route path="/calculator" element={<ProtectedRoute role="admin"><FormulaCalculator /></ProtectedRoute>} />
             <Route path="/driver" element={<ProtectedRoute role="driver"><DriverPortal /></ProtectedRoute>} />
+            <Route path="/driver/hq" element={<ProtectedRoute role="driver"><HQDriverPortal /></ProtectedRoute>} />
             <Route path="/restaurant" element={<ProtectedRoute role="restaurant"><RestaurantPortal /></ProtectedRoute>} />
             <Route path="/franchise" element={<ProtectedRoute role="franchise"><FranchisePortal /></ProtectedRoute>} />
             <Route path="/rental-portal" element={<ProtectedRoute role="rental_contractor"><TransportRentalPortal /></ProtectedRoute>} />
