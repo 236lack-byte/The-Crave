@@ -23,3 +23,32 @@ This feature is being developed on `feature/hq-driver-portal` and is intentional
 
 ## Pilot status
 The type and payout aggregation foundation is present. The HQ registration UI, Team Management activation toggle, live fleet map, server-side dispatch state machine, Expo escalation notification, Owner Portal company grouping, and ERP export mapping are not yet wired. Do not enable this feature on production orders until those pieces and Firestore security rules are completed and tested.
+
+
+## Current branch implementation status (2026-12-05)
+
+The pilot branch now also contains:
+- Team Management activation for a driver-role HQ account, with a company name and an email-derived company ID.
+- AuthProvider synchronisation of the HQ flag/company membership for both existing and newly created driver profiles.
+- A protected `/driver/hq` route and a shortcut from the normal Driver Portal for enabled HQ accounts.
+- An HQ dashboard with a live Firestore driver-location map, driver registration through `authorized_users`, date-filtered completed-delivery reporting, and an aggregate unpaid balance using the existing per-driver payout calculator.
+
+## Explicitly not complete / do not use for live payouts yet
+
+The following are still not implemented on this branch:
+- A server-authoritative dispatch state machine, durable 60/120-second offer timers, atomic accept/reject transactions, HQ + driver push fan-out, and the stationary-driver escalation.
+- The shared dispatch ranking change (10-minute available-driver preference) and regression tests proving restaurant in-house / 3 km restrictions remain intact.
+- HQ company bank-detail capture and validation.
+- Owner Portal > Drivers consolidated HQ rows and the corresponding Thursday ERP company-level invoice/bank transfer integration.
+- Automated end-to-end tests, a local TypeScript/build run, and a deployment verification.
+
+The existing dispatch flow has deliberately not been changed in this pilot. The HQ dashboard is suitable for an initial UI/data smoke test only; it is not a complete end-to-end fleet payout or dispatch release. Do not deploy or use it to execute payments until the outstanding items above are completed and tested.
+
+## Initial smoke test
+
+1. In Admin > Team Management, edit the intended driver-role HQ account, enable **HQ Fleet Portal**, enter the fleet name, and save.
+2. Sign in with that account and open Driver Portal > **Open Fleet HQ** (or visit `/driver/hq`).
+3. Register a test driver using an email and access code. Have that account sign in; it should be linked to the HQ company after authentication.
+4. Toggle the test driver online and enable location tracking in the normal Driver Portal. Confirm the driver appears on the HQ map.
+5. Create/complete test deliveries assigned to that driver and confirm the HQ dashboard reports them and shows the aggregate due amount.
+6. Check that independent drivers still use the existing Driver Portal and are not linked to the HQ company.
