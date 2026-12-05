@@ -767,6 +767,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                       contractorId = authData.contractorId || null;
                       if (authData.role === 'driver') {
                         driverAuthExtras.driverPayoutMode = 'thursday_erp_csv';
+                        driverAuthExtras.hqDriverPortalEnabled = Boolean(authData.hqDriverPortalEnabled);
+                        if (authData.hqCompanyId) driverAuthExtras.hqCompanyId = authData.hqCompanyId;
+                        if (authData.hqCompanyName) driverAuthExtras.hqCompanyName = authData.hqCompanyName;
                       }
                     }
                   } catch (authErr) {
