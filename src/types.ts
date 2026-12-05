@@ -24,6 +24,11 @@ export interface UserProfile {
   accessCodeVerified?: boolean;
   driverAgreementAccepted?: boolean;
   driverPayoutMode?: DriverPayoutMode;
+  /** HQ fleet membership; normal drivers remain independent when unset. */
+  hqCompanyId?: string;
+  hqCompanyName?: string;
+  hqDriverPortalEnabled?: boolean;
+  hqBankDetails?: BankDetails;
   paystackSubaccountCode?: string;
   paystackSubaccountVerified?: boolean;
   paystackSubaccountActive?: boolean;
@@ -57,6 +62,12 @@ export interface AuthorizedUser {
   restaurantId?: string;
   contractorId?: string;
   driverPayoutMode?: DriverPayoutMode;
+  /** Set only for the single Team Management account enabled as a fleet HQ. */
+  hqDriverPortalEnabled?: boolean;
+  hqCompanyName?: string;
+  hqBankDetails?: BankDetails;
+  /** Links a normal driver profile to the company that registered them. */
+  hqCompanyId?: string;
   paystackSubaccountCode?: string;
   paystackSubaccountVerified?: boolean;
   paystackSubaccountActive?: boolean;
@@ -363,6 +374,9 @@ export interface Order {
   driverName?: string;
   driverPhone?: string;
   driverEmail?: string;
+  /** Company attribution for Thursday ERP aggregation; dispatch eligibility is not restricted by this field. */
+  hqCompanyId?: string;
+  hqCompanyName?: string;
   driverArrivedAt?: string;
   driverArrivedNotified?: boolean;
   driverArrivedCount?: number;
@@ -610,4 +624,15 @@ declare global {
     expoPushToken?: string;
     refreshStoresNearMe?: (lat: number, lng: number) => void;
   }
+}
+
+/** HQ fleet company record. Company bank details are used for consolidated Thursday payouts. */
+export interface HQDriverCompany {
+  id: string;
+  email: string;
+  name: string;
+  enabled: boolean;
+  bankDetails?: BankDetails;
+  createdAt: string;
+  updatedAt?: string;
 }
