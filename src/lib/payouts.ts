@@ -1,4 +1,4 @@
-import { Order } from '../types';
+import { Order, UserProfile } from '../types';
 
 export interface DeliveryPricingConfig {
   deliveryBaseFee?: number;
@@ -537,5 +537,45 @@ export function calculateDriverDue(
     allRuns: runs,
     unpaidRuns,
     paidRuns: runs.filter((r) => r.isPaid),
+  };
+}
+
+
+/**
+ * Calculates the consolidated unpaid Thursday-ERP balance for one HQ fleet.
+ * Individual driver calculations remain the source of truth, so an HQ cannot
+ * accidentally count the same order twice. Drivers without hqCompanyId are
+ * unaffected and continue to be paid as independent drivers.
+ */
+export function calculateHQCompanyDue(
+  orders: Order[],
+  drivers: UserProfile[],
+  hqCompanyId: string,
+  pricing?: number | DeliveryPricingConfig
+) {
+  const companyDrivers = drivers.filter(
+    (driver) => driver.hqCompanyId === hqCompanyId && driver.role === 'driver'
+  );
+  const driverBalances = companyDrivers.map((driver) => {
+    const driverId = driver.uid || driver.id || driver.email;
+    const dueInfo = calculateDriverDue(orders, driverId, pricing);
+    return { driver, driverId, dueInfo };
+  });
+  const totalDue = Math.round(
+    driverBalances.reduce((sum, item) => sum + item.dueInfo.totalDue, 0) * 100
+  ) / 100;
+  const unpaidOrdersCount = driverBalances.reduce(
+    (sum, item) => sum + item.dueInfo.unpaidOrdersCount, 0
+  );
+  const unpaidRunsCount = driverBalances.reduce(
+    (sum, item) => sum + item.dueInfo.unpaidRunsCount, 0
+  );
+  return {
+    companyId: hqCompanyId,
+    driverCount: companyDrivers.length,
+    totalDue,
+    unpaidOrdersCount,
+    unpaidRunsCount,
+    driverBalances
   };
 }
