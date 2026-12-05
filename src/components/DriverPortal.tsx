@@ -2408,6 +2408,11 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
             </div>
           </div>
           
+          {profile?.hqDriverPortalEnabled && (
+            <button type="button" onClick={() => window.location.assign('/driver/hq')} className="px-4 py-3 rounded-xl bg-orange-500 text-white text-xs font-black uppercase tracking-wider shadow-lg hover:bg-orange-600">
+              Open Fleet HQ
+            </button>
+          )}
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 w-full lg:w-auto">
             <div className="flex bg-white/5 border border-white/10 p-1 rounded-xl shadow-sm justify-around sm:justify-start">
               <button 
