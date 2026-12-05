@@ -664,10 +664,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                       const matchesContractor = (profileData.contractorId || null) === (authData.contractorId || null);
                       const expectedDriverPayoutMode = authData.role === 'driver' ? 'thursday_erp_csv' : null;
                       const matchesDriverPayoutMode = (profileData.driverPayoutMode || null) === expectedDriverPayoutMode;
+                      const matchesHqMembership = (profileData.hqCompanyId || null) === (authData.hqCompanyId || null);
+                      const matchesHqPortalFlag = Boolean(profileData.hqDriverPortalEnabled) === Boolean(authData.hqDriverPortalEnabled);
                       const hasLegacyDriverSubaccount =
                         authData.role === 'driver' && Boolean(profileData.paystackSubaccountCode);
 
-                      if (!matchesRole || !matchesRest || !matchesContractor || !matchesDriverPayoutMode || hasLegacyDriverSubaccount) {
+                      if (!matchesRole || !matchesRest || !matchesContractor || !matchesDriverPayoutMode || !matchesHqMembership || !matchesHqPortalFlag || hasLegacyDriverSubaccount) {
                         const updates: any = {};
                         if (!matchesRole) {
                           updates.role = authData.role;
@@ -681,6 +683,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                         }
                         if (!matchesDriverPayoutMode) {
                           updates.driverPayoutMode = expectedDriverPayoutMode;
+                        }
+                        if (!matchesHqMembership) {
+                          updates.hqCompanyId = authData.hqCompanyId || null;
+                          updates.hqCompanyName = authData.hqCompanyName || null;
+                        }
+                        if (!matchesHqPortalFlag) {
+                          updates.hqDriverPortalEnabled = Boolean(authData.hqDriverPortalEnabled);
                         }
                         if (hasLegacyDriverSubaccount || !matchesDriverPayoutMode) {
                           updates.paystackSubaccountCode = null;
