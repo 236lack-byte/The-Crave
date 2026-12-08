@@ -36,8 +36,8 @@ export default function FormulaCalculator() {
   // 1. UNIFIED ONE-SOURCE ORDERS STATE
   // ==========================================
   const [orders, setOrders] = useState<OrderInput[]>([
-    { id: 1, subtotal: 160, deliveryFee: 15, serviceFee: 10, paymentMethod: 'online' },
-    { id: 2, subtotal: 280, deliveryFee: 15, serviceFee: 10, paymentMethod: 'online' },
+    { id: 1, subtotal: 160, deliveryFee: 25, serviceFee: 3, paymentMethod: 'online' },
+    { id: 2, subtotal: 280, deliveryFee: 25, serviceFee: 3, paymentMethod: 'online' },
   ]);
 
   const [distance, setDistance] = useState<number>(5.5);
@@ -47,9 +47,7 @@ export default function FormulaCalculator() {
   // ==========================================
   // 2. RESTAURANT CONFIGURATION VARIABLES
   // ==========================================
-  const [restCommissionRate, setRestCommissionRate] = useState<number>(18);
-  const [restBatchDiscount, setRestBatchDiscount] = useState<number>(3);
-  const [applyBatchDiscount, setApplyBatchDiscount] = useState<boolean>(true);
+  const [restCommissionRate, setRestCommissionRate] = useState<number>(9);
   const [restCardFeeMode, setRestCardFeeMode] = useState<'percentage' | 'paystack' | 'none'>('paystack');
   const [restMerchantCardRate, setRestMerchantCardRate] = useState<number>(2.5); // Optional flat merchant fee mode
   
@@ -66,12 +64,11 @@ export default function FormulaCalculator() {
   // 3. COURIER (DRIVER) CONFIGURATION VARIABLES
   // ==========================================
   const [driverSingleSmallBase, setDriverSingleSmallBase] = useState<number>(25);
-  const [driverSingleLargeBase, setDriverSingleLargeBase] = useState<number>(30);
-  const [driverBatchBase, setDriverBatchBase] = useState<number>(30);
-  const [driverBatchIncrement, setDriverBatchIncrement] = useState<number>(15);
-  const [driverSmallOrderBonus, setDriverSmallOrderBonus] = useState<number>(5);
+  const [driverSingleLargeBase, setDriverSingleLargeBase] = useState<number>(25);
+  const [driverBatchBase, setDriverBatchBase] = useState<number>(20);
+  const [driverSmallOrderBonus, setDriverSmallOrderBonus] = useState<number>(0);
   const [driverSmallOrderThreshold, setDriverSmallOrderThreshold] = useState<number>(150);
-  const [driverPremiumBonus, setDriverPremiumBonus] = useState<number>(5);
+  const [driverPremiumBonus, setDriverPremiumBonus] = useState<number>(0);
   const [driverPremiumThreshold, setDriverPremiumThreshold] = useState<number>(242);
 
   // Accordion Toggles
@@ -88,7 +85,7 @@ export default function FormulaCalculator() {
     const nextId = orders.length > 0 ? Math.max(...orders.map(o => o.id)) + 1 : 1;
     setOrders([
       ...orders,
-      { id: nextId, subtotal: 150, deliveryFee: 15, serviceFee: 10, paymentMethod: 'online' }
+      { id: nextId, subtotal: 150, deliveryFee: 25, serviceFee: 3, paymentMethod: 'online' }
     ]);
   };
 
@@ -122,11 +119,9 @@ export default function FormulaCalculator() {
   const extraDistancePayout = extraKm * driverKmRate;
   const orderExtraDistance = orders.length > 0 ? (extraDistancePayout / orders.length) : 0;
 
-  // RESTAURANT CALCULATIONS
+  // RESTAURANT CALCULATIONS (No discounts)
   const calculateRestaurantPayouts = () => {
-    const activeCommissionRate = (applyBatchDiscount && orders.length > 1)
-      ? Math.max(0, restCommissionRate - restBatchDiscount)
-      : restCommissionRate;
+    const activeCommissionRate = restCommissionRate;
 
     const orderPayouts = orders.map(order => {
       const commissionAmount = order.subtotal * (activeCommissionRate / 100);
@@ -176,13 +171,19 @@ export default function FormulaCalculator() {
     let basePayout = 0;
     let smallOrderBonus = 0;
     let premiumBonus = 0;
+    let batchBasePlatformShare = 0;
     
     const n = orders.length;
     if (n === 1) {
       const sub = orders[0]?.subtotal || 0;
       basePayout = sub < driverSmallOrderThreshold ? driverSingleSmallBase : driverSingleLargeBase;
     } else if (n > 1) {
-      basePayout = driverBatchBase + driverBatchIncrement * (n - 1);
+      // Batched orders pay driver capped R20.00/order base; R5.00/order base difference flows to Platform
+      basePayout = driverBatchBase * n;
+      batchBasePlatformShare = orders.reduce(
+        (sum, o) => sum + Math.max(0, o.deliveryFee - driverBatchBase),
+        0
+      );
       
       const hasSmallOrder = orders.some(o => o.subtotal < driverSmallOrderThreshold);
       const hasPremiumOrder = orders.some(o => o.subtotal >= driverPremiumThreshold);
@@ -191,14 +192,19 @@ export default function FormulaCalculator() {
       if (hasPremiumOrder) premiumBonus = driverPremiumBonus;
     }
 
-    const totalDriverPayout = basePayout + smallOrderBonus + premiumBonus + extraDistancePayout;
+    const grossDriverFeePool = basePayout + smallOrderBonus + premiumBonus + extraDistancePayout;
+    const platformDeliveryCut5Pct = Math.round(grossDriverFeePool * 0.05 * 100) / 100;
+    const totalDriverPayout = Math.round((grossDriverFeePool - platformDeliveryCut5Pct) * 100) / 100;
 
     return {
       basePayout,
+      batchBasePlatformShare,
       smallOrderBonus,
       premiumBonus,
       extraKm,
       extraDistancePayout,
+      grossDriverFeePool,
+      platformDeliveryCut5Pct,
       totalDriverPayout
     };
   };
@@ -218,7 +224,7 @@ export default function FormulaCalculator() {
     }, 0);
 
     // Platform Net Leftover formula:
-    // Total Customer Paid - Restaurant Payout - Driver Payout - Paystack Gateway Cost
+    // Total Customer Paid - Restaurant Pass-Through Payout - Contractor Driver Payout (95% net) - Paystack Gateway Cost
     const platformLeftover = totalCustomerPaid - restResult.totalRestaurantPayout - driverResult.totalDriverPayout - totalPaystackGatewayCost;
 
     return {
@@ -259,16 +265,9 @@ export default function FormulaCalculator() {
                 <h2 className="font-bold text-sm text-stone-800 uppercase tracking-wider">Restaurant Orders Setup (Source of Truth)</h2>
               </div>
               <div className="flex items-center justify-between sm:justify-end gap-4 w-full sm:w-auto">
-                {/* Batch Toggle */}
-                <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-stone-600 select-none bg-stone-100 px-3 py-1.5 rounded-xl border border-stone-200/60 hover:bg-stone-200/50 transition-colors">
-                  <input
-                    type="checkbox"
-                    checked={applyBatchDiscount}
-                    onChange={e => setApplyBatchDiscount(e.target.checked)}
-                    className="w-4 h-4 rounded text-[#f58220] accent-[#f58220] cursor-pointer"
-                  />
-                  <span>Batch Orders {applyBatchDiscount && orders.length > 1 ? `(Active: -${restBatchDiscount}%)` : ''}</span>
-                </label>
+                <span className="text-xs font-bold text-stone-600 bg-stone-100 px-3 py-1.5 rounded-xl border border-stone-200/60">
+                  {orders.length > 1 ? `Batched Run (${orders.length} orders • R${driverBatchBase} Driver Base)` : 'Single Order Run'}
+                </span>
                 <button 
                   onClick={addOrder}
                   className="flex items-center gap-1.5 px-3 py-1.5 bg-[#f58220] text-white text-xs font-bold rounded-xl hover:opacity-90 transition-opacity shadow-sm shrink-0"
@@ -436,67 +435,43 @@ export default function FormulaCalculator() {
                             className="w-16 text-center border border-stone-200 rounded-lg text-xs font-bold py-1 outline-none focus:border-[#f58220]"
                           />
                         </div>
-                        <div className="flex gap-1.5 mt-2">
+                        <div className="flex flex-wrap gap-1.5 mt-2">
                           <button
                             type="button"
-                            onClick={() => setRestCommissionRate(18)}
-                            className={`px-2 py-1 text-[10px] font-bold rounded-lg transition-all ${restCommissionRate === 18 ? 'bg-stone-900 text-white' : 'bg-stone-100 text-stone-600 hover:bg-stone-200'}`}
+                            onClick={() => setRestCommissionRate(9)}
+                            className={`px-2 py-1 text-[10px] font-bold rounded-lg transition-all ${restCommissionRate === 9 ? 'bg-stone-900 text-white' : 'bg-stone-100 text-stone-600 hover:bg-stone-200'}`}
                           >
-                            18% Basic
+                            9% Gold
                           </button>
                           <button
                             type="button"
-                            onClick={() => setRestCommissionRate(16)}
-                            className={`px-2 py-1 text-[10px] font-bold rounded-lg transition-all ${restCommissionRate === 16 ? 'bg-[#f58220] text-white' : 'bg-stone-100 text-stone-600 hover:bg-stone-200'}`}
+                            onClick={() => setRestCommissionRate(8)}
+                            className={`px-2 py-1 text-[10px] font-bold rounded-lg transition-all ${restCommissionRate === 8 ? 'bg-[#f58220] text-white' : 'bg-stone-100 text-stone-600 hover:bg-stone-200'}`}
                           >
-                            16% Silver (R160+)
+                            8% Silver
                           </button>
                           <button
                             type="button"
-                            onClick={() => setRestCommissionRate(13)}
-                            className={`px-2 py-1 text-[10px] font-bold rounded-lg transition-all ${restCommissionRate === 13 ? 'bg-amber-600 text-white' : 'bg-stone-100 text-stone-600 hover:bg-stone-200'}`}
+                            onClick={() => setRestCommissionRate(7)}
+                            className={`px-2 py-1 text-[10px] font-bold rounded-lg transition-all ${restCommissionRate === 7 ? 'bg-amber-600 text-white' : 'bg-stone-100 text-stone-600 hover:bg-stone-200'}`}
                           >
-                            13% Basic (R220+)
+                            7% Basic
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setRestCommissionRate(6)}
+                            className={`px-2 py-1 text-[10px] font-bold rounded-lg transition-all ${restCommissionRate === 6 ? 'bg-emerald-600 text-white' : 'bg-stone-100 text-stone-600 hover:bg-stone-200'}`}
+                          >
+                            6% Owner Special
                           </button>
                         </div>
                       </div>
 
-                      <div>
-                        <div className="flex items-center justify-between mb-1">
-                          <span className="text-[11px] font-bold text-stone-500 uppercase">Apply Batch Discount Commission</span>
-                          <input
-                            type="checkbox"
-                            id="applyBatchDiscount"
-                            checked={applyBatchDiscount}
-                            onChange={e => setApplyBatchDiscount(e.target.checked)}
-                            className="w-4 h-4 rounded text-[#f58220] accent-[#f58220] cursor-pointer"
-                          />
-                        </div>
-                        <div className="flex gap-2 items-center">
-                          <div className="flex-1">
-                            <div className="flex justify-between text-[10px] text-stone-400 mb-1">
-                              <span>Batch Commission Discount</span>
-                              <span className="text-emerald-600 font-bold">-{restBatchDiscount}%</span>
-                            </div>
-                            <input 
-                              type="range" 
-                              min="0" 
-                              max="10" 
-                              step="0.5"
-                              disabled={!applyBatchDiscount}
-                              value={restBatchDiscount} 
-                              onChange={e => setRestBatchDiscount(Number(e.target.value))}
-                              className="w-full h-1.5 bg-stone-100 rounded-lg appearance-none cursor-pointer accent-[#f58220] disabled:opacity-40"
-                            />
-                          </div>
-                          <input
-                            type="number"
-                            disabled={!applyBatchDiscount}
-                            value={restBatchDiscount}
-                            onChange={e => setRestBatchDiscount(Number(e.target.value))}
-                            className="w-16 text-center border border-stone-200 rounded-lg text-xs font-bold py-1 outline-none focus:border-[#f58220] disabled:opacity-40"
-                          />
-                        </div>
+                      <div className="bg-stone-50 border border-stone-200 rounded-xl p-3.5 flex flex-col justify-center">
+                        <span className="text-[11px] font-bold text-stone-700 uppercase mb-1">Zero-Discount &amp; Batch Policy</span>
+                        <p className="text-[11px] text-stone-500 leading-relaxed font-medium">
+                          Customer delivery discounts and merchant batch commission discounts are permanently <strong>0% (disabled)</strong>. On batched runs (2+ orders), drivers receive a <strong>R{driverBatchBase}/order</strong> base fee and the <strong>R5.00/order</strong> base difference flows to the platform.
+                        </p>
                       </div>
                     </div>
 
@@ -745,20 +720,11 @@ export default function FormulaCalculator() {
                       />
                     </div>
                     <div>
-                      <label className="block text-[10px] font-bold text-stone-500 uppercase mb-1">Batch Starting Base Pay (ZAR)</label>
+                      <label className="block text-[10px] font-bold text-stone-500 uppercase mb-1">Batched Base Pay per Order (ZAR)</label>
                       <input
                         type="number"
                         value={driverBatchBase}
                         onChange={e => setDriverBatchBase(Number(e.target.value))}
-                        className="w-full px-3 py-2 border border-stone-200 rounded-xl text-xs font-semibold focus:border-[#f58220] outline-none"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] font-bold text-stone-500 uppercase mb-1">Batch Increment per Extra Order (ZAR)</label>
-                      <input
-                        type="number"
-                        value={driverBatchIncrement}
-                        onChange={e => setDriverBatchIncrement(Number(e.target.value))}
                         className="w-full px-3 py-2 border border-stone-200 rounded-xl text-xs font-semibold focus:border-[#f58220] outline-none"
                       />
                     </div>
@@ -931,9 +897,19 @@ export default function FormulaCalculator() {
                     <span className="font-bold text-emerald-400">+{formatZAR(restResult.totalCommissionsEarned)}</span>
                   </div>
                   <div className="flex justify-between text-stone-400">
-                    <span>Customer Service Fees collected</span>
+                    <span>Customer Service Fees collected (Live: R2.70 &lt; R50 / R3.00 &gt;= R50)</span>
                     <span className="font-bold text-emerald-400">+{formatZAR(orders.reduce((sum, o) => sum + o.serviceFee, 0))}</span>
                   </div>
+                  <div className="flex justify-between text-stone-400">
+                    <span>Platform 5% Delivery Logistics Cut (Driver keeps 95%)</span>
+                    <span className="font-bold text-emerald-400">+{formatZAR(driverResult.platformDeliveryCut5Pct)}</span>
+                  </div>
+                  {driverResult.batchBasePlatformShare > 0 && (
+                    <div className="flex justify-between text-stone-400">
+                      <span>Platform Batched Base Retention (R5/order from Base Fee)</span>
+                      <span className="font-bold text-emerald-400">+{formatZAR(driverResult.batchBasePlatformShare)}</span>
+                    </div>
+                  )}
                   <div className="flex justify-between text-stone-400 border-t border-stone-800/60 pt-2 mt-1">
                     <span>Commissions Paid by Merchant</span>
                     <span className="font-bold text-white">{formatZAR(restResult.totalCommissionsEarned)}</span>
@@ -967,7 +943,7 @@ export default function FormulaCalculator() {
                     {formatZAR(restResult.totalRestaurantPayout)}
                   </div>
                   <p className="text-[11px] text-stone-400 mt-1">
-                    Combined net pay transferred to the merchant for all orders after platform commissions ({restResult.activeCommissionRate}%) and gateway deductions.
+                    Combined net pay transferred to the merchant subaccount for all orders after platform commissions ({restResult.activeCommissionRate}%) and 35% gateway deductions.
                   </p>
                 </div>
 
@@ -1014,24 +990,29 @@ export default function FormulaCalculator() {
             {activeReportTab === 'driver' && (
               <div className="space-y-4">
                 <div>
-                  <span className="text-[10px] text-stone-400 font-bold uppercase tracking-wider block">Estimated Courier Earnings</span>
+                  <span className="text-[10px] text-stone-400 font-bold uppercase tracking-wider block">Estimated Net Contractor Earnings (95%)</span>
                   <div className="text-3xl font-black text-stone-100 mt-0.5">
                     {formatZAR(driverResult.totalDriverPayout)}
                   </div>
                   <p className="text-[11px] text-stone-400 mt-1">
-                    Total payout remitted to the driver for completing this run of {orders.length} order{orders.length > 1 ? 's' : ''}.
+                    Net payout remitted to the independent contractor driver for completing this run of {orders.length} order{orders.length > 1 ? 's' : ''} (after 5% platform logistics fee; 0% Paystack fee).
                   </p>
                 </div>
 
                 <div className="space-y-3 pt-3.5 border-t border-stone-800">
                   <div className="flex justify-between items-center text-xs">
-                    <span className="text-stone-400">Base Rate Pay</span>
-                    <span className="font-bold text-white">{formatZAR(driverResult.basePayout)}</span>
+                    <span className="text-stone-400">Gross Delivery Fee Pool</span>
+                    <span className="font-bold text-white">{formatZAR(driverResult.grossDriverFeePool)}</span>
                   </div>
 
                   <div className="flex justify-between items-center text-xs">
-                    <span className="text-stone-400">Extra Distance ({driverResult.extraKm.toFixed(1)} km)</span>
-                    <span className="font-bold text-white">+{formatZAR(driverResult.extraDistancePayout)}</span>
+                    <span className="text-stone-400">Base Rate Pay + Distance ({driverResult.extraKm.toFixed(1)} km)</span>
+                    <span className="font-bold text-white">{formatZAR(driverResult.basePayout + driverResult.extraDistancePayout)}</span>
+                  </div>
+
+                  <div className="flex justify-between items-center text-xs">
+                    <span className="text-stone-400">Platform Logistics Cut (5%)</span>
+                    <span className="font-bold text-rose-400">-{formatZAR(driverResult.platformDeliveryCut5Pct)}</span>
                   </div>
 
                   {driverResult.smallOrderBonus > 0 && (
@@ -1050,19 +1031,13 @@ export default function FormulaCalculator() {
 
                   <div className="bg-stone-900/80 p-3.5 rounded-xl border border-stone-800/60 mt-3 text-[11px] text-stone-400 leading-relaxed">
                     <div className="font-bold text-[#f58220] uppercase text-[9px] tracking-wider mb-1.5">
-                      How Courier Pay is Derived
+                      How Independent Contractor Pay Works (#2010 / SARS 3616)
                     </div>
-                    {orders.length === 1 ? (
-                      <p>
-                        Single order base rate is <strong>{formatZAR(driverSingleSmallBase)}</strong> (small order) or <strong>{formatZAR(driverSingleLargeBase)}</strong> (large order) depending on whether the food subtotal is under {formatZAR(driverSmallOrderThreshold)}.
-                      </p>
-                    ) : (
-                      <p>
-                        Batch delivery run base rate is <strong>{formatZAR(driverBatchBase)}</strong> base + <strong>{formatZAR(driverBatchIncrement)}</strong> per extra order.
-                      </p>
-                    )}
+                    <p>
+                      Drivers retain <strong>95%</strong> of single-order delivery fees (5% platform cut), or <strong>95% of R{driverBatchBase.toFixed(2)}/order base + extra km on batched runs</strong> (with the R5.00 base fee difference retained by the platform), and <strong>85%</strong> of tips (15% platform cut) with <strong>0% Paystack fees</strong>, paid weekly every Friday via Capitec EFT (Thursday 23:59 CAT cutoff).
+                    </p>
                     <p className="mt-1.5">
-                      Drivers are compensated <strong>{formatZAR(driverKmRate)}/km</strong> for travel exceeding the <strong>{driverKmAllowance} km</strong> free allowance.
+                      Distance surcharge compensates <strong>{formatZAR(driverKmRate)}/km</strong> beyond the <strong>{driverKmAllowance} km</strong> allowance.
                     </p>
                   </div>
                 </div>

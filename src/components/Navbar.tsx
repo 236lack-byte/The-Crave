@@ -13,7 +13,7 @@ import { cn } from '../lib/utils';
 import logo from '../assets/images/the_crave_logo_1779111721398.png';
 
 export default function Navbar() {
-  const { user, profile, isAdmin, isAccountant, isDriver, isRestaurant, isRentalContractor, isOwner, logout } = useAuth();
+  const { user, profile, isAdmin, isAccountant, isDriver, isDriverHq, isRestaurant, isRentalContractor, isOwner, logout } = useAuth();
   const { cart } = useCart();
   const {
     isAdultLocked,
@@ -210,6 +210,7 @@ export default function Navbar() {
                 )}
               </Link>
               {isDriver && <Link to="/driver" className="text-white hover:text-white/80 font-semibold text-sm">Driver Portal</Link>}
+              {isDriverHq && <Link to="/driver-hq" className="text-amber-300 hover:text-amber-200 font-semibold text-sm">HQ Driver Portal</Link>}
               {isRestaurant && <Link to="/restaurant" className="text-white hover:text-white/80 font-semibold text-sm">Restaurant Portal</Link>}
               {isRentalContractor && <Link to="/rental-portal" className="text-white hover:text-white/80 font-semibold text-sm">Rental Portal</Link>}
               {showFranchisePortal && (
@@ -367,6 +368,7 @@ export default function Navbar() {
               
               <Show when="signed-in">
                 {isDriver && <Link to="/driver" onClick={() => setIsOpen(false)} className="block text-lg font-medium text-white hover:text-white/80">Driver Portal</Link>}
+                {isDriverHq && <Link to="/driver-hq" onClick={() => setIsOpen(false)} className="block text-lg font-medium text-amber-300 hover:text-amber-200">HQ Driver Portal</Link>}
                 {isRestaurant && <Link to="/restaurant" onClick={() => setIsOpen(false)} className="block text-lg font-medium text-white hover:text-white/80">Restaurant Portal</Link>}
                 {isRentalContractor && <Link to="/rental-portal" onClick={() => setIsOpen(false)} className="block text-lg font-medium text-white hover:text-white/80">Rental Portal</Link>}
                 {showFranchisePortal && (

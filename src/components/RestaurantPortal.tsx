@@ -19,7 +19,7 @@ import {
   serverTimestamp 
 } from 'firebase/firestore';
 import { OperatingSchedule, OperatingHours, Order, OrderMessage, Restaurant, RestaurantMenu, FoodProduct, AuthorizedUser, MenuAddOnGroup, MenuExtraGroup, MenuExtraItem, MenuPopUpExtra, InHouseDriver, VehicleType, TransportRentalContractor, TransportRentalPayment } from '../types';
-import { findAndQueueDrivers, moveToNextDriver, normalizeVehicleType, getEffectiveDeliveryDistanceKm, getHaversineDistance, NormalizedVehicleType } from '../utils/assignment';
+import { findAndQueueDrivers, moveToNextDriver, escalateHqOfferAtOneMinute, normalizeVehicleType, getEffectiveDeliveryDistanceKm, getHaversineDistance, NormalizedVehicleType } from '../utils/assignment';
 import { isRestaurantOpen, getRestaurantOperatingStatus, DEFAULT_OPERATING_SCHEDULE, hasConfiguredOperatingSchedule, formatCurrency, cn, toISODate, getSaleInfo, calculateCommissionFeeAmount, calculatePriceWithCommission, getEffectiveCommissionPercentage, getMenuPageAvailability, EXTRAS_COMMISSION_PERCENTAGE, getExtraPricingWithTenPercentFee } from '../lib/utils';
 import { calculatePaystackFee, calculatePlatformPaystackFeeShare, calculateRestaurantPaystackFeeShare, calculateDriverTipShare, calculateInHousePlatformDeliveryFee, calculateNetInHouseDeliveryPayout } from '../lib/payouts';
 import { calculateOrderServiceFee, getEffectiveVisibilityCommission } from '../utils/restaurantUtils';
@@ -84,7 +84,8 @@ import {
   Wallet,
   CloudRain,
   Car,
-  Lock
+  Lock,
+  Phone
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import imageCompression from 'browser-image-compression';
@@ -243,9 +244,18 @@ export default function RestaurantPortal() {
   const [otherAssignedCurrentRestaurant, setOtherAssignedCurrentRestaurant] = useState<boolean>(false);
   const [checkingRestaurantAssignment, setCheckingRestaurantAssignment] = useState<boolean>(false);
   const lastEscalatedOfferRef = useRef<Record<string, string>>({});
+  const lastHqReminderCheckRef = useRef<Record<string, string>>({});
   const lastRetrySwitchCheckRef = useRef<Record<string, string>>({});
   const [manualAssigningOrderId, setManualAssigningOrderId] = useState<string | null>(null);
   const [manualAssignFeedback, setManualAssignFeedback] = useState<Record<string, { type: 'success' | 'error'; text: string }>>({});
+  const [driverOfferTick, setDriverOfferTick] = useState(0);
+  const [driverPickupEtaMap, setDriverPickupEtaMap] = useState<Record<string, {
+    durationMins: number;
+    distanceKm: number;
+    isLiveRoad: boolean;
+    updatedAt: number;
+  }>>({});
+  const fetchedEtaKeysRef = useRef<Record<string, number>>({});
   const [activeTab, setActiveTab] = useState<'orders' | 'menu' | 'drivers' | 'customers' | 'promo' | 'settings'>('orders');
   const [selectedCustomerForOrders, setSelectedCustomerForOrders] = useState<any | null>(null);
   const [customerSearchInput, setCustomerSearchInput] = useState('');
@@ -611,13 +621,49 @@ export default function RestaurantPortal() {
 
   const handleRevokeInHouseDriver = async (driverEmail: string) => {
     if (!restaurant) return;
+    const cleanEmail = driverEmail.trim().toLowerCase();
     const existingDrivers = restaurant.inHouseDrivers || [];
-    const updatedDrivers = existingDrivers.filter(d => d.email !== driverEmail);
+    const updatedDrivers = existingDrivers.filter(d => d.email?.toLowerCase() !== cleanEmail);
 
     try {
       await updateDoc(doc(db, 'restaurants', restaurant.id), {
         inHouseDrivers: updatedDrivers
       });
+      await deleteDoc(doc(db, 'in_house_drivers', `${restaurant.id}_${cleanEmail}`)).catch(() => {});
+
+      const uSnap = await getDocs(query(collection(db, 'users'), where('email', '==', cleanEmail)));
+      await Promise.all(
+        uSnap.docs.map((ds) => {
+          const data = ds.data() as any;
+          if (data.inHouseRestaurantId === restaurant.id || data.isInHouseDriver) {
+            return updateDoc(ds.ref, {
+              isInHouseDriver: false,
+              inHouseRestaurantId: null,
+              inHouseRestaurantName: null,
+              inHouseDriverEmail: null
+            });
+          }
+          return Promise.resolve();
+        })
+      );
+
+      const locSnap = await getDocs(query(collection(db, 'driver_locations'), where('driverEmail', '==', cleanEmail)));
+      await Promise.all(
+        locSnap.docs.map((ds) => {
+          const data = ds.data() as any;
+          if (data.inHouseRestaurantId === restaurant.id || data.isInHouseDriver) {
+            return updateDoc(ds.ref, {
+              status: 'offline',
+              trackingActive: false,
+              isInHouseDriver: deleteField(),
+              inHouseRestaurantId: deleteField(),
+              inHouseDriverId: deleteField()
+            });
+          }
+          return Promise.resolve();
+        })
+      );
+
       setRestaurant({ ...restaurant, inHouseDrivers: updatedDrivers });
     } catch (err: any) {
       setAssignDriverMessage({ type: 'error', text: 'Failed to revoke driver: ' + (err?.message || 'Unknown error') });
@@ -1329,56 +1375,30 @@ export default function RestaurantPortal() {
       const newBatchId = 'batch_' + Math.random().toString(36).substring(2, 9);
       const batchCreatedAt = new Date().toISOString();
       const basePercentage = getEffectiveCommissionPercentage(restaurant);
-      const outstandingPenalty = restaurant.penaltyDebt ?? 0;
-      const hasOutstandingPenalty = outstandingPenalty > 0;
 
-      // Batch and update in Firestore
+      // Batch and update in Firestore (no commission or customer discounts)
       for (let idx = 0; idx < ordersToBatch.length; idx++) {
         const o = ordersToBatch[idx];
         const isFirst = idx === 0;
 
-        // Subtotal threshold check for added orders (R250)
-        const orderSubtotal = o.subtotal || o.totalAmount || 0;
-        const isHighSubtotal = orderSubtotal >= 250;
-
-        let discountToApply = 1;
-        if (basePercentage >= 9) {
-          discountToApply = isHighSubtotal ? 2 : 1;
-        } else if (basePercentage >= 8) {
-          discountToApply = isHighSubtotal ? 1.5 : 1;
-        } else {
-          discountToApply = isHighSubtotal ? 1 : 0.5;
-        }
-
-        const batchedRate = Math.max(5, Math.round((basePercentage - discountToApply) * 10) / 10);
-
-        // Structured Commission: First order stays at base rate. Additional orders receive subtotal-tiered batch discount.
-        // Ledger Priority Hierarchy: Outstanding penalties lock batch discounts, keeping them at base rate.
-        const appliedPercentage = isFirst
-          ? basePercentage
-          : (hasOutstandingPenalty ? basePercentage : batchedRate);
-
         await updateDoc(doc(db, 'orders', o.id), {
           batchId: newBatchId,
+          is_batched: true,
           batchStatus: 'pending',
           batchCreatedAt,
           isFirstInBatch: isFirst,
           batchAddedOrder: !isFirst,
-          appliedCommissionPercentage: appliedPercentage,
+          appliedCommissionPercentage: basePercentage,
           smallOrderFee: 0,
           splitFromThreeOrderBatchDueToNoCar: false
         });
       }
 
       setSelectedOrderIds([]);
-      
-      let message = `Batch created successfully! ${ordersToBatch.length} orders batched.`;
-      if (hasOutstandingPenalty) {
-        message += ` Note: Batch discounts (10%) remain LOCKED due to R${outstandingPenalty.toFixed(2)} outstanding penalty debt.`;
-        setBatchMessage({ type: 'warning', text: message });
-      } else {
-        setBatchMessage({ type: 'success', text: message });
-      }
+      setBatchMessage({
+        type: 'success',
+        text: `Batch created successfully! ${ordersToBatch.length} orders batched.`
+      });
     } catch (err: any) {
       console.error('Error creating batch:', err);
       setBatchMessage({ type: 'error', text: err.message || 'Failed to create batch.' });
@@ -1434,6 +1454,7 @@ export default function RestaurantPortal() {
 
         await updateDoc(doc(db, 'orders', o.id), {
           batchId: null,
+          is_batched: false,
           batchStatus: null,
           batchCreatedAt: null,
           isFirstInBatch: null,
@@ -1450,6 +1471,7 @@ export default function RestaurantPortal() {
           const updatedOrderForQueue = {
             ...o,
             batchId: undefined,
+            is_batched: false,
             batchStatus: undefined,
             isFirstInBatch: undefined,
             batchAddedOrder: undefined,
@@ -1961,7 +1983,21 @@ export default function RestaurantPortal() {
           const offerTime = new Date(order.assignmentOfferTime).getTime();
           const elapsed = Math.floor((Date.now() - offerTime) / 1000);
           const offerKey = `${order.id}:${order.assignmentOfferTime}`;
-          if (elapsed >= 60 && lastEscalatedOfferRef.current[order.id] !== offerKey) {
+          const totalAllowedSeconds = order.assignmentOfferDurationSeconds || (order.assignmentCandidateHqId ? 120 : 60);
+
+          if (
+            order.assignmentCandidateHqId &&
+            !order.driverId &&
+            elapsed >= 60 &&
+            !order.assignmentHqReminderSent &&
+            !order.assignmentHqReminderCheckedNoPeer &&
+            lastHqReminderCheckRef.current[order.id] !== offerKey
+          ) {
+            lastHqReminderCheckRef.current[order.id] = offerKey;
+            void escalateHqOfferAtOneMinute(db, order);
+          }
+
+          if (elapsed >= totalAllowedSeconds && lastEscalatedOfferRef.current[order.id] !== offerKey) {
             lastEscalatedOfferRef.current[order.id] = offerKey;
             void moveToNextDriver(db, order, { reason: 'timeout' });
           }
@@ -2025,6 +2061,150 @@ export default function RestaurantPortal() {
       void moveToNextDriver(db, order, { reason: 'timeout' });
     });
   }, [orders, driverLocations, driverProfileMap, ownerTestUserIds, restaurant]);
+
+  // Live 1-second tick only while any active delivery order has a pending driver offer countdown
+  const hasActiveDriverOffer = useMemo(
+    () =>
+      orders.some(
+        o =>
+          (o.status === 'preparing' || o.status === 'ready_for_collection') &&
+          o.assignmentStatus === 'offered' &&
+          !o.driverId
+      ),
+    [orders]
+  );
+
+  useEffect(() => {
+    if (!hasActiveDriverOffer) return;
+    const timer = setInterval(() => {
+      setDriverOfferTick(t => t + 1);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [hasActiveDriverOffer]);
+
+  // Fetch live OSRM road ETA to restaurant pickup for assigned or offered platform drivers
+  useEffect(() => {
+    let cancelled = false;
+    const activeDeliveryOrders = orders.filter(
+      o =>
+        !isPickupOrderRecord(o) &&
+        (o.status === 'preparing' || o.status === 'ready_for_collection' || o.status === 'paid' || o.status === 'pending') &&
+        (o.driverId || (o.assignmentStatus === 'offered' && o.assignmentCandidateId))
+    );
+
+    if (activeDeliveryOrders.length === 0) return;
+
+    const run = async () => {
+      for (const ord of activeDeliveryOrders) {
+        const targetDriverId = ord.driverId || ord.assignmentCandidateId;
+        if (!targetDriverId) continue;
+
+        const restLat = Number(ord.pickupLocation?.lat || restaurant?.lat || 0);
+        const restLng = Number(ord.pickupLocation?.lng || restaurant?.lng || 0);
+        if (!restLat || !restLng || isNaN(restLat) || isNaN(restLng)) continue;
+
+        const drvLoc = driverLocations.find(d => d.id === targetDriverId || d.driverId === targetDriverId);
+        const drvProf = driverProfileMap[targetDriverId];
+        const drvLat = Number(drvLoc?.lat || drvProf?.location?.lat || 0);
+        const drvLng = Number(drvLoc?.lng || drvProf?.location?.lng || 0);
+        if (!drvLat || !drvLng || isNaN(drvLat) || isNaN(drvLng)) continue;
+
+        const cacheKey = `${targetDriverId}:${restLat.toFixed(4)},${restLng.toFixed(4)}:${drvLat.toFixed(3)},${drvLng.toFixed(3)}`;
+        const lastFetched = fetchedEtaKeysRef.current[cacheKey] || 0;
+        if (Date.now() - lastFetched < 30000) continue;
+        fetchedEtaKeysRef.current[cacheKey] = Date.now();
+
+        try {
+          const resp = await fetch(
+            `https://router.project-osrm.org/route/v1/driving/${drvLng},${drvLat};${restLng},${restLat}?overview=false`
+          );
+          if (!resp.ok) continue;
+          const data = await resp.json();
+          if (cancelled) return;
+          if (data?.code === 'Ok' && Array.isArray(data.routes) && data.routes.length > 0) {
+            const route = data.routes[0];
+            const distKm = Math.max(0, Number(route.distance || 0) / 1000);
+            const durMins = Math.max(1, Math.round(Number(route.duration || 0) / 60));
+            setDriverPickupEtaMap(prev => ({
+              ...prev,
+              [cacheKey]: {
+                durationMins: durMins,
+                distanceKm: distKm,
+                isLiveRoad: true,
+                updatedAt: Date.now()
+              }
+            }));
+          }
+        } catch {
+          // Fallback Haversine ETA handles display seamlessly
+        }
+      }
+    };
+
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [orders, driverLocations, driverProfileMap, restaurant?.lat, restaurant?.lng]);
+
+  const getDriverPickupEtaInfo = (
+    targetDriverId: string | undefined,
+    restLoc: { lat: number; lng: number },
+    fallbackVehicle?: string | null
+  ) => {
+    const drvLoc = targetDriverId
+      ? driverLocations.find(d => d.id === targetDriverId || d.driverId === targetDriverId)
+      : null;
+    const drvProf = targetDriverId ? driverProfileMap[targetDriverId] : undefined;
+    const vType = normalizeVehicleType(fallbackVehicle || drvLoc?.vehicleType || drvProf?.vehicleType);
+    const driverName = drvLoc?.driverName || (drvProf?.firstName ? `${drvProf.firstName} ${drvProf.lastName || ''}`.trim() : undefined);
+    const driverPhone = drvProf?.phone || drvLoc?.driverPhone;
+
+    const restLat = Number(restLoc?.lat || 0);
+    const restLng = Number(restLoc?.lng || 0);
+    const drvLat = Number(drvLoc?.lat || drvProf?.location?.lat || 0);
+    const drvLng = Number(drvLoc?.lng || drvProf?.location?.lng || 0);
+    const hasGps = Boolean(restLat && restLng && drvLat && drvLng && !isNaN(restLat) && !isNaN(restLng) && !isNaN(drvLat) && !isNaN(drvLng));
+
+    if (!hasGps) {
+      return {
+        hasGps: false,
+        distanceKm: 0,
+        durationMins: 0,
+        arrivalTimeLabel: '',
+        isArrived: false,
+        isLiveRoad: false,
+        driverName,
+        driverPhone,
+        vehicleType: vType
+      };
+    }
+
+    const cacheKey = `${targetDriverId}:${restLat.toFixed(4)},${restLng.toFixed(4)}:${drvLat.toFixed(3)},${drvLng.toFixed(3)}`;
+    const cached = driverPickupEtaMap[cacheKey];
+    const haversineKm = getHaversineDistance({ lat: drvLat, lng: drvLng }, { lat: restLat, lng: restLng });
+    const distanceKm = cached ? cached.distanceKm : haversineKm;
+    const avgSpeedKmh = vType === 'bicycle' ? 15 : vType === 'car' ? 35 : 30;
+    const durationMins = cached
+      ? cached.durationMins
+      : Math.max(1, Math.round(((haversineKm * 1.3) / avgSpeedKmh) * 60));
+    const arrivalTimeLabel = new Date(Date.now() + durationMins * 60000).toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit'
+    });
+
+    return {
+      hasGps: true,
+      distanceKm,
+      durationMins,
+      arrivalTimeLabel,
+      isArrived: distanceKm <= 0.15,
+      isLiveRoad: Boolean(cached?.isLiveRoad),
+      driverName,
+      driverPhone,
+      vehicleType: vType
+    };
+  };
 
   const selectRestaurant = (selectedRest: Restaurant) => {
     setRestaurant(selectedRest);
@@ -2552,6 +2732,7 @@ export default function RestaurantPortal() {
         assignmentCandidateId: candidate.driverId,
         assignmentCandidateEmail: candidate.driverEmail || null,
         assignmentStatus: 'accepted',
+        assignmentAcceptedAt: new Date().toISOString(),
         status: targetStatus,
       });
 
@@ -3741,14 +3922,25 @@ export default function RestaurantPortal() {
                     </div>
                   </div>
                   <div className="bg-white/5 border border-white/10 p-6 rounded-[2rem] shadow-sm border-emerald-500/20">
-                    <div className="text-[10px] font-black uppercase text-emerald-400 tracking-widest mb-1">Today's Net Payout (87%)</div>
+                    <div className="text-[10px] font-black uppercase text-emerald-400 tracking-widest mb-1">Today's Net Payout (Est.)</div>
                     <div className="text-3xl font-black text-emerald-400">
                       {formatCurrency(orders.filter(o => {
                         const date = parseOrderDate(o.createdAt);
                         return date.getTime() !== 0 && date.toDateString() === new Date().toDateString() && o.status !== 'cancelled';
                       }).reduce((sum, o) => {
                         const sub = o.items.reduce((s, item) => s + (item.price * item.quantity), 0);
-                        return sum + (sub * 0.87);
+                        const hasOrig = o.items.length > 0 && o.items.every(item => typeof item.originalPrice === 'number' && item.originalPrice > 0);
+                        const origSub = hasOrig ? o.items.reduce((s, item) => s + ((item.originalPrice || 0) * item.quantity), 0) : 0;
+                        const baseRate = getEffectiveCommissionPercentage(restaurant);
+                        const commRate = o.appliedCommissionPercentage !== undefined ? o.appliedCommissionPercentage : baseRate;
+                        const commFraction = commRate / 100;
+                        const paystackShare = o.paymentMethod === 'online' ? calculateRestaurantPaystackFeeShare(o.totalAmount) : 0;
+                        const hasBatchDiscount = o.appliedCommissionPercentage !== undefined && o.appliedCommissionPercentage < baseRate;
+                        const restShare = hasOrig
+                          ? (hasBatchDiscount ? ((sub - (origSub * commFraction)) - paystackShare) : (origSub - paystackShare))
+                          : (sub / (1 + commFraction)) - paystackShare;
+                        const inHouseNet = (o.deliveryFee > 0 && o.driverType === 'in_house') ? calculateNetInHouseDeliveryPayout(Number(o.deliveryFee)) : 0;
+                        return sum + Math.max(0, Math.round((restShare + inHouseNet) * 100) / 100);
                       }, 0))}
                     </div>
                   </div>
@@ -3870,7 +4062,7 @@ export default function RestaurantPortal() {
                     </div>
                     <div>
                       <div className="text-xs font-black uppercase tracking-wider text-white">Batch Orders Panel</div>
-                      <p className="text-[10px] text-white/40 font-bold uppercase tracking-widest mt-0.5">Select multiple orders to combine with a commission discount</p>
+                      <p className="text-[10px] text-white/40 font-bold uppercase tracking-widest mt-0.5">Select multiple orders to combine into a batched delivery run</p>
                     </div>
                   </div>
                   <div className="flex items-center gap-3">
@@ -4087,6 +4279,171 @@ export default function RestaurantPortal() {
                             )}
                           </div>
 
+                          {/* Platform Driver Acceptance & Pickup ETA Banner */}
+                          {!isPickupOrderCard && (order.status === 'preparing' || order.status === 'ready_for_collection' || order.dispatchedToPlatformDriver || order.driverId || order.assignmentStatus === 'offered' || order.assignmentStatus === 'no_drivers_available') && (() => {
+                            const restLocForEta = order.pickupLocation || {
+                              lat: restaurant?.lat || order.location?.lat || 0,
+                              lng: restaurant?.lng || order.location?.lng || 0
+                            };
+                            const distKmForDispatch = getEffectiveDeliveryDistanceKm(order, restLocForEta);
+                            const isPlatformModel =
+                              order.driverType === 'platform_fleet' ||
+                              Boolean(order.dispatchedToPlatformDriver) ||
+                              shouldDispatchToPlatformDrivers(restaurant, distKmForDispatch, driverLocations);
+
+                            if (!isPlatformModel && !order.driverId && order.assignmentStatus !== 'offered' && order.assignmentStatus !== 'no_drivers_available') {
+                              return null;
+                            }
+
+                            const vehicleEmoji = (v: NormalizedVehicleType) =>
+                              v === 'bicycle' ? '🚲 Bicycle' : v === 'scooter' ? '🛵 Scooter' : v === 'car' ? '🚗 Car' : '🏍️ Motorbike';
+
+                            if (order.driverId) {
+                              const isPlatformDriver = order.driverType !== 'in_house';
+                              if (!isPlatformDriver && order.status === 'out_for_delivery') return null;
+                              const eta = getDriverPickupEtaInfo(order.driverId, restLocForEta, order.driverVehicleType);
+                              const acceptedPhone = order.driverPhone || eta.driverPhone;
+                              const acceptedTimeLabel = order.assignmentAcceptedAt
+                                ? parseOrderDate(order.assignmentAcceptedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                                : null;
+
+                              if (order.status === 'out_for_delivery') return null;
+
+                              return (
+                                <div className="mb-4 p-3.5 rounded-2xl border bg-emerald-500/12 border-emerald-500/35 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                  <div className="flex items-start gap-3">
+                                    <div className="w-9 h-9 rounded-xl bg-emerald-500/25 text-emerald-300 flex items-center justify-center shrink-0 mt-0.5">
+                                      <CheckCircle size={18} />
+                                    </div>
+                                    <div className="space-y-0.5">
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <span className="text-[11px] font-black uppercase tracking-wider text-emerald-300">
+                                          {isPlatformDriver
+                                            ? '✅ Platform Driver Accepted — Start Preparing Food'
+                                            : '✅ In-House Driver Assigned'}
+                                        </span>
+                                        <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-200 text-[9px] font-black uppercase">
+                                          {vehicleEmoji(eta.vehicleType)}
+                                        </span>
+                                      </div>
+                                      <p className="text-xs text-white/90 font-bold">
+                                        Driver: {order.driverName || eta.driverName || 'Assigned Courier'}
+                                        {acceptedTimeLabel ? <span className="text-white/50 font-medium"> • Accepted at {acceptedTimeLabel}</span> : null}
+                                      </p>
+                                      {acceptedPhone && (
+                                        <p className="text-[11px] text-white/70">
+                                          📞 <a href={`tel:${acceptedPhone}`} className="text-emerald-300 hover:underline font-semibold">{acceptedPhone}</a>
+                                        </p>
+                                      )}
+                                    </div>
+                                  </div>
+                                  <div className="bg-black/35 border border-emerald-500/30 rounded-xl px-3.5 py-2 text-left sm:text-right shrink-0">
+                                    <span className="text-[9px] font-black uppercase tracking-widest text-emerald-300/80 block">
+                                      Est. Pickup Arrival
+                                    </span>
+                                    {eta.hasGps ? (
+                                      eta.isArrived ? (
+                                        <span className="text-xs font-black text-emerald-300">At Restaurant Now (~1 min)</span>
+                                      ) : (
+                                        <>
+                                          <span className="text-sm font-black text-white block">
+                                            ~{eta.durationMins} min{eta.durationMins === 1 ? '' : 's'}{' '}
+                                            <span className="text-emerald-300 text-xs">({eta.arrivalTimeLabel})</span>
+                                          </span>
+                                          <span className="text-[10px] text-white/60 font-semibold">
+                                            {eta.distanceKm.toFixed(1)} km away • {eta.isLiveRoad ? 'Live Road ETA' : 'Est. ETA'}
+                                          </span>
+                                        </>
+                                      )
+                                    ) : (
+                                      <span className="text-[11px] font-bold text-white/70">Locating driver GPS...</span>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            }
+
+                            if (!isPlatformModel) return null;
+
+                            if (order.assignmentStatus === 'offered') {
+                              void driverOfferTick;
+                              const offerAllowedSecs = order.assignmentOfferDurationSeconds || (order.assignmentCandidateHqId ? 120 : 60);
+                              const offerSecsLeft = order.assignmentOfferTime
+                                ? Math.max(0, offerAllowedSecs - Math.floor((Date.now() - new Date(order.assignmentOfferTime).getTime()) / 1000))
+                                : null;
+                              const candEta = getDriverPickupEtaInfo(order.assignmentCandidateId, restLocForEta);
+                              return (
+                                <div className="mb-4 p-3.5 rounded-2xl border bg-amber-500/12 border-amber-500/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                  <div className="flex items-start gap-3">
+                                    <div className="w-9 h-9 rounded-xl bg-amber-500/25 text-amber-300 flex items-center justify-center shrink-0 mt-0.5">
+                                      <Clock size={18} className="animate-spin" />
+                                    </div>
+                                    <div className="space-y-0.5">
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <span className="text-[11px] font-black uppercase tracking-wider text-amber-300">
+                                          ⏳ Platform Driver Not Accepted Yet — Waiting Response
+                                        </span>
+                                        {offerSecsLeft !== null && (
+                                          <span className="px-2 py-0.5 rounded-full bg-amber-500/25 border border-amber-400/40 text-amber-200 text-[10px] font-mono font-black">
+                                            {offerSecsLeft}s left
+                                          </span>
+                                        )}
+                                      </div>
+                                      <p className="text-xs text-white/90 font-semibold">
+                                        Offering to: <strong>{candEta.driverName || order.assignmentCandidateEmail || 'Nearest Platform Driver'}</strong>
+                                      </p>
+                                      <p className="text-[11px] text-amber-200/80">
+                                        Pickup arrival ETA will lock in once the driver accepts this delivery request.
+                                      </p>
+                                    </div>
+                                  </div>
+                                  {candEta.hasGps && (
+                                    <div className="bg-black/35 border border-amber-500/30 rounded-xl px-3.5 py-2 text-left sm:text-right shrink-0">
+                                      <span className="text-[9px] font-black uppercase tracking-widest text-amber-300/80 block">
+                                        Est. ETA If Accepted
+                                      </span>
+                                      <span className="text-sm font-black text-white block">
+                                        ~{candEta.durationMins} min{candEta.durationMins === 1 ? '' : 's'}
+                                      </span>
+                                      <span className="text-[10px] text-white/60 font-semibold">
+                                        {candEta.distanceKm.toFixed(1)} km away • {vehicleEmoji(candEta.vehicleType)}
+                                      </span>
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            }
+
+                            if (order.assignmentStatus === 'no_drivers_available') {
+                              return (
+                                <div className="mb-4 p-3.5 rounded-2xl border bg-rose-500/12 border-rose-500/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                  <div className="flex items-start gap-3">
+                                    <div className="w-9 h-9 rounded-xl bg-rose-500/25 text-rose-300 flex items-center justify-center shrink-0 mt-0.5">
+                                      <AlertCircle size={18} />
+                                    </div>
+                                    <div className="space-y-0.5">
+                                      <span className="text-[11px] font-black uppercase tracking-wider text-rose-300 block">
+                                        ⚠️ No Platform Driver Has Accepted Yet
+                                      </span>
+                                      <p className="text-xs text-white/80 font-medium">
+                                        No nearby platform driver accepted the request yet. Hold or tap Retry to request drivers again.
+                                      </p>
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => findAndQueueDrivers(db, order, restaurant)}
+                                    className="px-3.5 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-[10px] font-black uppercase tracking-wider shrink-0 cursor-pointer"
+                                  >
+                                    Retry Driver Request
+                                  </button>
+                                </div>
+                              );
+                            }
+
+                            return null;
+                          })()}
+
                           {/* Latest Client / Restaurant Order Message Preview */}
                           {order.lastOrderMessageText && (
                             <button
@@ -4140,13 +4497,53 @@ export default function RestaurantPortal() {
                             </div>
                           )}
 
-                          <div className="space-y-2 mb-6">
+                          <div className="space-y-2.5 mb-6">
                             {order.items.map((item, idx) => (
-                              <div key={idx} className="flex justify-between items-center text-sm">
-                                <span className="font-bold text-white/90">
-                                  {item.quantity}x {item.name}
-                                </span>
-                                <span className="text-white/60">{formatCurrency(item.price * item.quantity)}</span>
+                              <div key={idx} className="bg-white/[0.03] border border-white/10 rounded-xl p-3 space-y-1.5">
+                                <div className="flex justify-between items-start gap-3 text-sm">
+                                  <span className="font-bold text-white/95">
+                                    {item.quantity}x {item.name}
+                                  </span>
+                                  <span className="text-white/70 font-mono font-semibold shrink-0">{formatCurrency(item.price * item.quantity)}</span>
+                                </div>
+                                {item.optionsText && (
+                                  <div className="pl-2.5 border-l-2 border-blue-400/50 text-xs text-blue-200 font-medium">
+                                    <span className="text-[10px] font-black uppercase tracking-wider text-blue-300 mr-1.5">Options:</span>
+                                    {item.optionsText}
+                                  </div>
+                                )}
+                                {Array.isArray(item.selectedAddOns) && item.selectedAddOns.length > 0 && (
+                                  <div className="pl-2.5 border-l-2 border-amber-400/60 flex flex-wrap items-center gap-1.5 pt-0.5">
+                                    <span className="text-[10px] font-black uppercase tracking-wider text-amber-300">Add-ons:</span>
+                                    {item.selectedAddOns.map((addOn, aIdx) => (
+                                      <span
+                                        key={aIdx}
+                                        className="px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/30 text-[11px] font-bold text-amber-200"
+                                      >
+                                        {addOn}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                                {Array.isArray(item.selectedExtras) && item.selectedExtras.length > 0 && (
+                                  <div className="pl-2.5 border-l-2 border-emerald-400/60 flex flex-wrap items-center gap-1.5 pt-0.5">
+                                    <span className="text-[10px] font-black uppercase tracking-wider text-emerald-300">Extras:</span>
+                                    {item.selectedExtras.map((extra, eIdx) => {
+                                      const qty = extra.quantity && extra.quantity > 1 ? `${extra.quantity}x ` : '';
+                                      const lineExtraPrice = typeof extra.price === 'number' && extra.price > 0
+                                        ? ` (+${formatCurrency(extra.price * (extra.quantity || 1))})`
+                                        : '';
+                                      return (
+                                        <span
+                                          key={eIdx}
+                                          className="px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-[11px] font-bold text-emerald-200"
+                                        >
+                                          {qty}{extra.name}{lineExtraPrice}
+                                        </span>
+                                      );
+                                    })}
+                                  </div>
+                                )}
                               </div>
                             ))}
                             {order.deliveryFee > 0 && (
@@ -4267,7 +4664,7 @@ export default function RestaurantPortal() {
                                   <div className="text-[9px] font-black uppercase text-white/40 tracking-widest border-b border-white/5 pb-2 flex justify-between">
                                     <span>Revenue Allocation Breakdown</span>
                                     {order.batchId && (
-                                      <span className="text-primary text-[8px] font-black">BATCH DISCOUNT</span>
+                                      <span className="text-primary text-[8px] font-black">BATCHED RUN</span>
                                     )}
                                   </div>
                                   <div className="flex justify-between items-center text-xs">
@@ -4493,10 +4890,13 @@ export default function RestaurantPortal() {
 
                                   if (order.driverId) {
                                     const assignedVehicle = order.driverVehicleType ? normalizeVehicleType(order.driverVehicleType) : null;
+                                    const isPlatformCourier = order.driverType !== 'in_house';
+                                    const pickupEta = getDriverPickupEtaInfo(order.driverId, restLoc, order.driverVehicleType);
+                                    const courierPhone = order.driverPhone || pickupEta.driverPhone;
                                     return (
-                                      <div className="p-4 bg-emerald-500/10 border border-emerald-500/20 rounded-2xl text-center space-y-1">
+                                      <div className="p-4 bg-emerald-500/10 border border-emerald-500/25 rounded-2xl text-center space-y-2">
                                         <p className="text-[10px] font-black text-emerald-400 uppercase tracking-widest flex items-center justify-center gap-1">
-                                          <CheckCircle size={12} /> Assigned to Courier
+                                          <CheckCircle size={12} /> {isPlatformCourier ? 'Platform Driver Accepted' : 'Assigned to Courier'}
                                         </p>
                                         <p className="text-xs font-bold text-white uppercase italic">
                                           {order.driverName || assignedDriver?.driverName || 'Courier Assigned'}
@@ -4506,9 +4906,41 @@ export default function RestaurantPortal() {
                                             {vehicleLabel(assignedVehicle)}
                                           </span>
                                         )}
+                                        <div className="mt-1.5 pt-2 border-t border-emerald-500/20 space-y-0.5">
+                                          <span className="text-[9px] font-black uppercase tracking-widest text-emerald-300/80 block">
+                                            Est. Pickup Arrival
+                                          </span>
+                                          {pickupEta.hasGps ? (
+                                            pickupEta.isArrived ? (
+                                              <p className="text-xs font-black text-emerald-300">At Restaurant (~1 min)</p>
+                                            ) : (
+                                              <>
+                                                <p className="text-xs font-black text-white">
+                                                  ~{pickupEta.durationMins} min{pickupEta.durationMins === 1 ? '' : 's'} ({pickupEta.arrivalTimeLabel})
+                                                </p>
+                                                <p className="text-[10px] text-white/60 font-semibold">
+                                                  {pickupEta.distanceKm.toFixed(1)} km away • {pickupEta.isLiveRoad ? 'Live Road ETA' : 'Est. ETA'}
+                                                </p>
+                                              </>
+                                            )
+                                          ) : (
+                                            <p className="text-[10px] text-white/60">Waiting for live driver GPS...</p>
+                                          )}
+                                          {courierPhone && (
+                                            <a href={`tel:${courierPhone}`} className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-300 hover:underline pt-1">
+                                              <Phone size={10} /> {courierPhone}
+                                            </a>
+                                          )}
+                                        </div>
                                       </div>
                                     );
                                   }
+
+                                  const candidateEta = getDriverPickupEtaInfo(order.assignmentCandidateId, restLoc);
+                                  const candidateAllowedSecs = order.assignmentOfferDurationSeconds || (order.assignmentCandidateHqId ? 120 : 60);
+                                  const candidateSecondsLeft = order.assignmentOfferTime
+                                    ? Math.max(0, candidateAllowedSecs - Math.floor((Date.now() - new Date(order.assignmentOfferTime).getTime()) / 1000))
+                                    : null;
 
                                   return (
                                     <div className="p-3.5 bg-white/[0.03] border border-white/15 rounded-2xl space-y-2.5 text-left w-full md:max-w-xs">
@@ -4516,18 +4948,30 @@ export default function RestaurantPortal() {
                                       {(order.status === 'preparing' || order.status === 'ready_for_collection') && order.assignmentStatus === 'offered' && (
                                         <div className="p-2.5 bg-amber-500/15 border border-amber-500/30 rounded-xl text-center space-y-1">
                                           <p className="text-[10px] font-black text-amber-300 uppercase tracking-widest animate-pulse flex items-center justify-center gap-1">
-                                            <Clock size={11} className="animate-spin" /> {routeToPlatformDrivers ? 'Requesting Platform Driver' : 'Offering to Driver'}
+                                            <Clock size={11} className="animate-spin" /> {routeToPlatformDrivers ? 'Not Accepted Yet • Waiting Driver' : 'Offering to Driver'}
                                           </p>
                                           <p className="text-[11px] font-bold text-white">
                                             Candidate: {candidateDriver?.driverName || (order.assignmentCandidateId ? driverProfileMap[order.assignmentCandidateId]?.firstName : '') || order.assignmentCandidateEmail || 'Scanning...'}
                                           </p>
+                                          <div className="flex flex-wrap items-center justify-center gap-1.5 text-[10px] text-amber-200/90 font-semibold">
+                                            {candidateSecondsLeft !== null && (
+                                              <span className="px-1.5 py-0.5 rounded bg-amber-500/20 font-mono font-black">
+                                                {candidateSecondsLeft}s
+                                              </span>
+                                            )}
+                                            {candidateEta.hasGps && (
+                                              <span>
+                                                Est. ETA if accepted: ~{candidateEta.durationMins} min{candidateEta.durationMins === 1 ? '' : 's'} ({candidateEta.distanceKm.toFixed(1)} km)
+                                              </span>
+                                            )}
+                                          </div>
                                         </div>
                                       )}
 
                                       {(order.status === 'preparing' || order.status === 'ready_for_collection') && order.assignmentStatus === 'no_drivers_available' && (
                                         <div className="p-2.5 bg-rose-500/15 border border-rose-500/30 rounded-xl text-center space-y-2">
                                           <p className="text-[10px] font-black text-rose-300 uppercase tracking-widest">
-                                            No Auto-Match Found
+                                            No Platform Driver Accepted Yet
                                           </p>
                                           <p className="text-[10px] text-white/60 leading-tight">
                                             {isEmergencyCarsOnly
@@ -6190,11 +6634,24 @@ export default function RestaurantPortal() {
                                         {ord.status.replace(/_/g, ' ')}
                                       </span>
                                     </div>
-                                    <div className="text-xs text-white/80 bg-white/5 p-2.5 rounded-xl space-y-1">
+                                    <div className="text-xs text-white/80 bg-white/5 p-2.5 rounded-xl space-y-1.5">
                                       {ord.items.map((it, idx) => (
-                                        <div key={idx} className="flex justify-between">
-                                          <span>{it.name} (x{it.quantity})</span>
-                                          <span className="font-mono text-white/60">{formatCurrency(it.price * it.quantity)}</span>
+                                        <div key={idx} className="space-y-0.5">
+                                          <div className="flex justify-between">
+                                            <span className="font-semibold">{it.name} (x{it.quantity})</span>
+                                            <span className="font-mono text-white/60">{formatCurrency(it.price * it.quantity)}</span>
+                                          </div>
+                                          {it.optionsText && (
+                                            <div className="text-[11px] text-blue-300 pl-2">Options: {it.optionsText}</div>
+                                          )}
+                                          {Array.isArray(it.selectedAddOns) && it.selectedAddOns.length > 0 && (
+                                            <div className="text-[11px] text-amber-300 pl-2">Add-ons: {it.selectedAddOns.join(', ')}</div>
+                                          )}
+                                          {Array.isArray(it.selectedExtras) && it.selectedExtras.length > 0 && (
+                                            <div className="text-[11px] text-emerald-300 pl-2">
+                                              Extras: {it.selectedExtras.map(ex => `${ex.quantity && ex.quantity > 1 ? `${ex.quantity}x ` : ''}${ex.name}`).join(', ')}
+                                            </div>
+                                          )}
                                         </div>
                                       ))}
                                     </div>
@@ -6233,11 +6690,24 @@ export default function RestaurantPortal() {
                                         {ord.status}
                                       </span>
                                     </div>
-                                    <div className="text-xs text-white/80 bg-white/5 p-2.5 rounded-xl space-y-1">
+                                    <div className="text-xs text-white/80 bg-white/5 p-2.5 rounded-xl space-y-1.5">
                                       {ord.items.map((it, idx) => (
-                                        <div key={idx} className="flex justify-between">
-                                          <span>{it.name} (x{it.quantity})</span>
-                                          <span className="font-mono text-white/60">{formatCurrency(it.price * it.quantity)}</span>
+                                        <div key={idx} className="space-y-0.5">
+                                          <div className="flex justify-between">
+                                            <span className="font-semibold">{it.name} (x{it.quantity})</span>
+                                            <span className="font-mono text-white/60">{formatCurrency(it.price * it.quantity)}</span>
+                                          </div>
+                                          {it.optionsText && (
+                                            <div className="text-[11px] text-blue-300 pl-2">Options: {it.optionsText}</div>
+                                          )}
+                                          {Array.isArray(it.selectedAddOns) && it.selectedAddOns.length > 0 && (
+                                            <div className="text-[11px] text-amber-300 pl-2">Add-ons: {it.selectedAddOns.join(', ')}</div>
+                                          )}
+                                          {Array.isArray(it.selectedExtras) && it.selectedExtras.length > 0 && (
+                                            <div className="text-[11px] text-emerald-300 pl-2">
+                                              Extras: {it.selectedExtras.map(ex => `${ex.quantity && ex.quantity > 1 ? `${ex.quantity}x ` : ''}${ex.name}`).join(', ')}
+                                            </div>
+                                          )}
                                         </div>
                                       ))}
                                     </div>
@@ -7087,9 +7557,9 @@ export default function RestaurantPortal() {
                         )}
                         {restaurant?.penaltyDebt !== undefined && restaurant.penaltyDebt > 0 && (
                           <div className="text-right bg-red-500/10 p-3.5 rounded-xl border border-red-500/20 max-w-[200px] flex flex-col items-end">
-                            <div className="text-[10px] font-black text-red-400 uppercase tracking-wider">Outstanding Penalty & 3% Debt</div>
+                            <div className="text-[10px] font-black text-red-400 uppercase tracking-wider">Outstanding Penalty Debt</div>
                             <div className="text-sm font-black text-red-300 font-mono mt-0.5">R {(restaurant.penaltyDebt ?? 0).toFixed(2)}</div>
-                            <div className="text-[8px] text-white/40 mt-0.5 mb-2 leading-tight">Locks future 10% batch discounts.</div>
+                            <div className="text-[8px] text-white/40 mt-0.5 mb-2 leading-tight">Outstanding platform settlement adjustment balance.</div>
                             <button
                               onClick={handleSettlePenalty}
                               className="px-3 py-1 bg-red-600 hover:bg-red-700 text-white text-[9px] font-black uppercase rounded-lg transition-all cursor-pointer shadow-sm"
@@ -7108,14 +7578,14 @@ export default function RestaurantPortal() {
                       </div>
                     </div>
 
-                    {/* Customer Batch Window Toggle Section */}
+                    {/* Background 5-Minute Batching Window Toggle Section */}
                     <div className="pt-6 border-t border-white/10 space-y-3">
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4 bg-white/5 border border-white/10 rounded-2xl">
                         <div className="space-y-1">
                           <div className="flex items-center gap-2">
                             <Layers size={18} className="text-primary" />
                             <h4 className="text-sm font-black text-white uppercase tracking-wider">
-                              Customer Batch Countdown Window
+                              Background 5-Minute Batching Window
                             </h4>
                             <span className={cn(
                               "px-2 py-0.5 rounded-md text-[9px] font-black uppercase tracking-wider border",
@@ -7128,8 +7598,8 @@ export default function RestaurantPortal() {
                           </div>
                           <p className="text-xs text-white/60 font-medium">
                             {restaurant?.isBatchingDisabled
-                              ? "The 5-minute customer checkout batch countdown window is turned OFF. Ideal for slow-cooking items like steaks. Active orders in your portal remain batchable if prepared simultaneously to receive batch commission discounts."
-                              : "Customers are automatically presented with a 5-minute active batch countdown window at checkout to combine delivery runs."}
+                              ? "Automatic 5-minute background batching is turned OFF (ideal for slow-cooking items like steaks). Manual portal batching remains available."
+                              : "Orders within a 5-minute window automatically batch silently in the background (hidden from customers, zero customer discounts) to optimize driver dispatch."}
                           </p>
                         </div>
                         <button
@@ -7141,7 +7611,7 @@ export default function RestaurantPortal() {
                               await updateDoc(doc(db, 'restaurants', restaurant.id), { isBatchingDisabled: nextState });
                               setRestaurant({ ...restaurant, isBatchingDisabled: nextState });
                             } catch (err: any) {
-                              alert('Failed to update batch countdown setting: ' + err.message);
+                              alert('Failed to update background batching setting: ' + err.message);
                             }
                           }}
                           className={cn(
@@ -7151,7 +7621,7 @@ export default function RestaurantPortal() {
                               : "bg-red-500/20 hover:bg-red-500/30 text-red-300 border-red-500/30"
                           )}
                         >
-                          {restaurant?.isBatchingDisabled ? "Enable Batch Window" : "Turn OFF Batch Window"}
+                          {restaurant?.isBatchingDisabled ? "Enable Background Batching" : "Turn OFF Background Batching"}
                         </button>
                       </div>
                     </div>

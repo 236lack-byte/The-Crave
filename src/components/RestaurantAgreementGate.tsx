@@ -111,23 +111,25 @@ The Platform and the Merchant may collectively be referred to as the "Parties" a
 ------------------------------------------------------------------------
 3. LOW-MARGIN FINANCIAL TERMS AND PLATFORM COMMISSIONS
 ------------------------------------------------------------------------
-3.1 Tiered Commission Structure & Operational Models: To support restaurant, franchise, and informal food artisan profitability, the Platform operates on a transparent tiered model:
-    a) Franchise Outlets: 10% - 16% corporate commission with customer delivery discounts (R15 off R280+ or R5 off R120+). Platform customer service fee: R10.00.
-    b) Standard Independent Outlets (Platform Couriers): Basic Tier at 13% commission (2 free ad banners/mo, R15 off R220+ or R5 off R100+ delivery discounts); Silver Tier at 16% commission (4 free ad banners/mo); Gold Tier at 18% commission (10 free ad banners/mo). Platform customer service fee: R10.00.
-    c) Independent Outlets with In-House Drivers: Qualified independent merchants operating their own delivery personnel set custom delivery charges and operate at low-margin commissions: 5% (equivalent to 13% Basic Tier visibility & 2 banners), 7% (equivalent to 16% Silver Tier visibility & 4 banners), and 9% (equivalent to 18% Gold Tier visibility & 10 banners). Platform customer service fee: R5.00.
-    d) Informal Kota Spots: 8% - 12% commission tier, operating with dedicated in-house township couriers and a reduced R2.00 customer service fee.
-    e) 5-Minute Batching Discounts: Additional customer orders batched within our 5-minute checkout window receive subtotal-tiered commission discounts (Gold: 5% off under R250 / 9% off R250+; Silver: 3% off under R250 / 6% off R250+; Basic & Franchise: 2% off under R250 / 3% off R250+, down to a 10% minimum floor). Qualifying batched customers receive a R5.00 delivery fee discount.
-3.2 Payment Processing: Transactions are collected by the Platform’s integrated secure payment gateway. The Platform will deduct its low-margin commission fee, payment gateway card processing fees shared 50/50 between the Merchant and the Platform (~0.7% + R0.50 merchant share), and any applicable statutory taxes before remitting the remaining balance to the Merchant.
-3.3 Payout Cycles: The Platform will credit the Merchant’s verified business bank account on a Weekly on Fridays frequency. The Platform will explicitly reject any payouts requested to personal, non-business bank accounts.
+3.1 Tiered Commission Structure & Operational Models: To support restaurant, franchise, and informal food artisan profitability, the Platform operates on a unified commission structure added on top of the Merchant's original menu prices across Franchises, Independent Outlets (with or without In-House Drivers), and Informal Kota Spots:
+    a) Basic Tier: 7% commission (includes 2 free ad banners/month).
+    b) Silver Tier: 8% commission (includes 4 free ad banners/month).
+    c) Gold Tier: 9% commission (includes 10 free ad banners/month).
+    d) Owner Special Tier: 5% - 6.9% Owner-approved commission rate (includes 2 free ad banners/month).
+    e) Extras / Add-ons Fee: 10% applied to optional menu add-ons and extras.
+    f) Unified Customer Service Fee & Full Delivery Pricing: Customer service fees are R2.70 on food subtotals under R50.00 and R3.00 on subtotals R50.00 and above. Customers pay full delivery fees with zero promotional or batch delivery fee discounts.
+3.2 Payment Processing, Subaccount Splits & Gateway Fees: Transactions are collected via Paystack. Paystack card processing fees (2.0% + 15% VAT on fee) are split 65% Platform and 35% Merchant. The Merchant's original food payout (less its 35% Paystack fee share and any active ledger debt recoveries, such as duplicate multi-charge refund reversals under pendingRefundDebt) settles directly into the Merchant's linked Paystack Subaccount, while Platform fees and driver funds settle separately.
+3.3 Payout Cycles: Subaccount settlements run via Paystack's payout rail, with fallback EFT settlements processed weekly on Fridays to the Merchant’s verified business bank account. The Platform will explicitly reject payouts to unverified personal bank accounts.
+3.4 Independent Tax Liability: The Platform only declares its earned service fees, commissions, 5% delivery fees (plus R5.00/order batched base retention), and 15% tip fees to SARS. The Merchant bears 100% sole statutory responsibility for declaring and paying SARS taxes on its subaccount food sales.
 
 ------------------------------------------------------------------------
 4. TRANSPARENT DRIVER LOGISTICS AND COMPENSATION
 ------------------------------------------------------------------------
-4.1 Zero Driver Delivery Commissions: The Platform operates a pro-driver logistics network. The Platform does not charge a commission on Couriers' delivery fees. Couriers keep 100% of their delivery fees and 85% of customer tips (subject to a 15% platform tip fee).
-4.2 Base Delivery Fee: To sustainably fund this high-incentive driver ecosystem, the Platform charges customers a higher, transparent "Base Delivery Fee" per order. 
+4.1 Independent Contractor Logistics Model: Platform couriers operate as independent contractors (SARS #2010 / 3616) and NOT Platform employees. Couriers retain 95% of single-order delivery fees (5% platform logistics fee), or 95% of a R20.00 base fee per order + extra distance pay on batched runs (with the R5.00/order base difference going to the Platform), and 85% of customer tips (15% platform tip fee), with 0% Paystack fee deducted from drivers.
+4.2 Dynamic Delivery Fee & Background Batching: Customer delivery fees are calculated dynamically using Owner-configured Base Fee (up to 3 km) + Per-KM Rate beyond 3 km. Five-minute order batching runs silently in the background (hidden from customers) to optimize driver dispatch.
 4.3 Delivery Fulfillment Models:
-    a) Platform Couriers: The Merchant is entirely exempt from paying courier logistics fees, courier commissions, or delivery subsidies for orders fulfilled by platform drivers.
-    b) In-House Delivery Operations: Merchants operating under the In-House Driver Model (including qualified Independent Outlets and Informal Kota Spots) retain 100% of custom delivery fees charged to customers, deploy their own courier staff, and assume full operational and statutory responsibility (including COIDA and RAF indemnification) for their in-house drivers.
+    a) Platform Couriers: The Merchant is exempt from paying courier subsidies for orders fulfilled by platform drivers.
+    b) In-House Delivery Operations: Merchants operating under the In-House Driver Model retain custom delivery fees less a 5% platform logistics fee on delivery fees exceeding R10.00 (0% if R10.00 or less). If an in-house outlet utilizes bicycle-only riders and an order exceeds 3 km, the order auto-dispatches to Platform Fleet drivers. Merchants assume full operational and statutory responsibility (including COIDA and RAF indemnification) for their in-house drivers.
 
 ------------------------------------------------------------------------
 5. FOOD DISPUTE TIMELINES AND PERFORMANCE PENALTIES
@@ -245,9 +247,9 @@ NOW THEREFORE, the Parties agree as follows under South African law:
 ------------------------------------------------------------------------
 5. LOW COMMISSION RATES AND FINANCIAL TERMS
 ------------------------------------------------------------------------
-5.1 Informal Outlet Commission Tier: Informal Kota Spots operate on a discounted 8% - 12% commission tier with a reduced customer service fee of R2.00 (R5.00 for orders over 3km, compared to the standard R10.00 service fee).
-5.2 Shared Gateway Fees: Paystack payment gateway card processing fees are split 65% Platform and 35% Merchant.
-5.3 Weekly Payouts: Net payouts are remitted directly to the Merchant's nominated bank account on a Weekly on Fridays schedule.
+5.1 Informal Outlet Commission Tier: Informal Kota Spots operate on the unified 7% Basic / 8% Silver / 9% Gold (or 5% - 6.9% Owner Special) commission tier + 10% Extras fee, with a unified customer service fee of R2.70 (subtotals under R50.00) or R3.00 (R50.00+). For in-house deliveries, a 5% platform logistics fee applies only if the delivery fee exceeds R10.00.
+5.2 Shared Gateway Fees & Duplicate Refund Ledger: Paystack payment gateway card processing fees are split 65% Platform and 35% Merchant. If an accidental multi-charge duplicate payment is refunded to a customer after Paystack subaccount splitting, the Merchant's subaccount portion is reconciled via the pendingRefundDebt ledger.
+5.3 Subaccount & Weekly Payouts: Merchant food shares settle via Paystack subaccount splits or weekly Friday EFT payouts to the Merchant's nominated bank account.
 
 ------------------------------------------------------------------------
 6. TAMPER-EVIDENT PACKAGING & 48-HOUR DISPUTE WINDOW
@@ -298,10 +300,8 @@ DIGITAL LOGGING AND AUDIT TRAIL DATA
         contractFileName: fileName,
         contractArchiveStatus: 'pending_owner_drive_archive',
         contractOwnerArchiveTargetEmail: OWNER_ARCHIVE_EMAIL,
-        // Default commission: Informal Spot (8%-12%, default 8%; owner can set 5%-12% with in-house drivers), Standard (13%)
-        commissionPercentage: isInformalSpot
-          ? (restaurant.commissionPercentage ?? 8)
-          : (restaurant.commissionPercentage ?? 13)
+        // Unified baseline commission: Basic Tier 7% (Owner can adjust 5%-9%)
+        commissionPercentage: restaurant.commissionPercentage ?? 7
       };
 
       await updateDoc(doc(db, 'restaurants', restaurant.id), updateData);
@@ -385,12 +385,12 @@ DIGITAL LOGGING AND AUDIT TRAIL DATA
                 <Check className="text-[#0a9396] shrink-0 mt-0.5" size={16} />
                 <div>
                   <h4 className="text-xs font-bold text-white">
-                    {isInformalSpot ? 'Discounted Informal Tier (8% - 12%)' : 'Fair Commission Tiers & 65/35 Gateway Split'}
+                    {isInformalSpot ? 'Unified Low Tiers (7%–9% / 5%–6.9%)' : 'Fair Tiers (7%–9%) & 65/35 Gateway Split'}
                   </h4>
                   <p className="text-[10px] text-stone-400">
                     {isInformalSpot 
-                      ? 'Informal Kota Spots enjoy a low 8%-12% commission rate and R2.00 customer service fee (R5.00 over 3km) with 65% platform / 35% merchant card gateway fee sharing.' 
-                      : 'Franchises (10%-16%), Independent Outlets (13%-18%), and Informal Spots (8%-12%). Payment gateway fees are split 65% platform and 35% merchant.'}
+                      ? '7% Basic / 8% Silver / 9% Gold (5%–6.9% Owner Special) + 10% Extras, R2.70/R3.00 service fee, and 65% platform / 35% merchant Paystack fee split.' 
+                      : 'Unified 7% Basic, 8% Silver, 9% Gold (or 5%–6.9% Owner Special) + 10% Extras, added on top of your menu price with a 65/35 Paystack fee split.'}
                   </p>
                 </div>
               </div>
@@ -399,12 +399,12 @@ DIGITAL LOGGING AND AUDIT TRAIL DATA
                 <Check className="text-[#0a9396] shrink-0 mt-0.5" size={16} />
                 <div>
                   <h4 className="text-xs font-bold text-white">
-                    {isInformalSpot ? 'In-House Driver Risk Waiver' : 'No Driver Commissions'}
+                    {isInformalSpot ? 'In-House Driver Risk Waiver' : 'Independent Contractor Fleet'}
                   </h4>
                   <p className="text-[10px] text-stone-400">
                     {isInformalSpot 
-                      ? 'Merchant manages its own drivers/runners. Crave bears zero liability or vicarious responsibility for driver traffic accidents or actions.' 
-                      : 'Drivers keep 100% of delivery fees and 85% of customer tips (15% platform fee). Merchants pay nothing towards driver logistics.'}
+                      ? 'Merchant manages its own drivers/runners (5% platform fee only on delivery > R10). Crave bears zero liability for in-house driver operations.' 
+                      : 'Platform drivers keep 95% of delivery fees (5% platform fee) and 85% of customer tips (15% tip fee). Merchants pay zero toward platform fleet logistics.'}
                   </p>
                 </div>
               </div>
@@ -553,11 +553,11 @@ DIGITAL LOGGING AND AUDIT TRAIL DATA
                   4.5 <strong className="text-white">COIDA & RAF Disclaimers:</strong> The Merchant indemnifies and holds harmless the Platform against any claims under the Compensation for Occupational Injuries and Diseases Act 130 of 1993 (COIDA), Road Accident Fund (RAF) disputes, or labor arbitrations involving In-House Drivers.
                   
                   <h3 className="text-xs font-bold text-white uppercase mt-4">5. LOW COMMISSION RATES AND FINANCIAL TERMS</h3>
-                  5.1 <strong className="text-white">Informal Outlet Commission Tier:</strong> Informal Kota Spots operate on a discounted <strong className="text-purple-400">8% - 12% commission tier</strong> with a reduced customer service fee of R2.00 (R5.00 for orders over 3km, compared to the standard R10.00 service fee).
+                  5.1 <strong className="text-white">Informal Outlet Commission Tier:</strong> Informal Kota Spots operate on the unified <strong className="text-purple-400">7% Basic / 8% Silver / 9% Gold (or 5% - 6.9% Owner Special) commission tier + 10% Extras</strong> with a customer service fee of R2.70 (under R50.00) or R3.00 (R50.00+). In-house deliveries carry a 5% platform logistics fee only when the delivery fee exceeds R10.00.
                   <br/>
-                  5.2 <strong className="text-white">Shared Gateway Fees:</strong> Paystack payment gateway card processing fees are split 65% Platform and 35% Merchant.
+                  5.2 <strong className="text-white">Shared Gateway Fees &amp; Duplicate Refunds:</strong> Paystack payment gateway card processing fees are split 65% Platform and 35% Merchant. Subaccount-split duplicate refunds are reconciled via pendingRefundDebt.
                   <br/>
-                  5.3 <strong className="text-white">Weekly Payouts:</strong> Net payouts are remitted directly to the Merchant's nominated bank account on a Weekly on Fridays schedule.
+                  5.3 <strong className="text-white">Payout Schedule:</strong> Paystack subaccounts settle directly, with fallback EFT payouts processed weekly on Fridays.
                   
                   <h3 className="text-xs font-bold text-white uppercase mt-4">6. TAMPER-EVIDENT PACKAGING & 48-HOUR DISPUTE WINDOW</h3>
                   6.1 <strong className="text-white">Tamper Packaging:</strong> The Merchant must securely seal all cooked meals (e.g. using staples, security tape, or branded stickers) before handing meals to its In-House Drivers.
@@ -602,28 +602,26 @@ DIGITAL LOGGING AND AUDIT TRAIL DATA
                   2.4 The Merchant must maintain its own commercial liability insurance covering product liability, foodborne illness, and food contamination.
                   
                   <h3 className="text-xs font-bold text-white uppercase mt-4">3. LOW-MARGIN FINANCIAL TERMS AND PLATFORM COMMISSIONS</h3>
-                  3.1 <strong className="text-white">Tiered Commission Structure & Operational Models:</strong> To support restaurant, franchise, and informal outlet profitability, the Platform operates on a transparent commission model:
+                  3.1 <strong className="text-white">Unified Commission Tiers &amp; Operational Models:</strong> Added on top of the Merchant&apos;s original menu prices across Franchises, Independent Outlets (with or without In-House Drivers), and Informal Kota Spots:
                   <br/>
-                  • <strong className="text-amber-400">Franchise Outlets:</strong> 10% - 16% corporate commission, R15 free delivery on R280+ baskets, R10.00 service fee.
+                  • <strong className="text-amber-400">Basic Tier (7%):</strong> 7% commission added on top of original menu prices, includes 2 free ad banners/month (zero customer delivery discounts).
                   <br/>
-                  • <strong className="text-emerald-400">Standard Independent Outlets:</strong> Basic 13% (2 free banners/mo, R15 off R220+), Silver 16% (4 banners/mo), Gold 18% (10 banners/mo). R10.00 service fee.
+                  • <strong className="text-emerald-400">Silver Tier (8%):</strong> 8% commission added on top of original menu prices, includes 4 free ad banners/month (zero customer delivery discounts).
                   <br/>
-                  • <strong className="text-teal-400">Independent Outlets with In-House Drivers:</strong> 5% lowest tier (equivalent to 13% visibility & 2 banners), 7% silver tier (equivalent to 16% visibility & 4 banners), 9% gold tier (equivalent to 18% visibility & 10 banners). Custom delivery fee control and discounted R5.00 customer service fee.
+                  • <strong className="text-teal-400">Gold Tier (9%):</strong> 9% commission added on top of original menu prices, includes 10 free ad banners/month (zero customer delivery discounts).
                   <br/>
-                  • <strong className="text-purple-400">Informal Kota Spots:</strong> 8% - 12% commission tier, operating with dedicated in-house couriers and a reduced R2.00 customer service fee (R5.00 over 3km).
+                  • <strong className="text-purple-400">Owner Special (5% - 6.9%) &amp; Extras (10%):</strong> Owner-approved rates (2 free ad banners/mo); 10% platform fee on optional extras. Unified customer service fee: R2.70 (&lt;R50) / R3.00 (R50+); full delivery fees apply with no discounts.
                   <br/>
-                  • <strong className="text-white">5-Minute Batch Window:</strong> Additional customer orders batched within our 5-minute checkout window receive a subtotal-tiered commission discount (Gold: 5% off under R250 / 9% off R250+; Silver: 3% off under R250 / 6% off R250+; Basic & Franchise: 2% off under R250 / 3% off R250+, down to 10% floor). Qualifying customers receive a R5.00 delivery discount.
+                  3.2 <strong className="text-white">Payment Processing &amp; Subaccounts:</strong> Paystack gateway card processing fees are split <strong className="text-white">65% Platform and 35% Merchant</strong>. Original menu payouts (less 35% Paystack share and any active debt/duplicate refund recovery via <code className="text-amber-300">pendingRefundDebt</code>) route directly to the Merchant&apos;s Paystack Subaccount.
                   <br/>
-                  3.2 <strong className="text-white">Payment Processing:</strong> Transactions are collected by the Platform’s integrated secure payment gateway. The Platform will deduct its low-margin commission fee, payment card gateway fees <strong className="text-white">split 65% Platform and 35% Merchant</strong>, and any applicable statutory taxes before remitting the remaining balance to the Merchant.
-                  <br/>
-                  3.3 <strong className="text-white">Payout Cycles:</strong> The Platform will credit the Merchant’s verified business bank account on a <strong className="text-white">Weekly on Fridays</strong> frequency. The Platform will explicitly reject any payouts requested to personal, non-business bank accounts.
+                  3.3 <strong className="text-white">Payout Cycles &amp; Tax Responsibility:</strong> Subaccounts settle directly via Paystack, with fallback EFT payouts processed <strong className="text-white">Weekly on Fridays</strong> to verified business accounts. Each Merchant is 100% solely responsible for SARS tax filings on its own food sales revenue.
                   
                   <h3 className="text-xs font-bold text-white uppercase mt-4">4. TRANSPARENT DRIVER LOGISTICS AND COMPENSATION</h3>
-                  4.1 <strong className="text-white">Zero Driver Delivery Commissions:</strong> The Platform operates a pro-driver logistics network. The Platform does not charge a commission on Couriers&apos; delivery fees. Couriers keep 100% of their delivery fees and 85% of customer tips (subject to a 15% platform tip fee).
+                  4.1 <strong className="text-white">Independent Contractor Logistics Network:</strong> Platform couriers operate as independent contractors (SARS #2010 / 3616), keeping <strong className="text-white">95% of single-order delivery fees</strong> (5% platform logistics fee), or <strong className="text-white">95% of a R20.00 base fee per order + extra distance pay on batched runs</strong> (with the R5.00/order base difference going to the Platform), and <strong className="text-white">85% of customer tips</strong> (15% platform tip fee), with 0% Paystack fee deducted from drivers.
                   <br/>
-                  4.2 <strong className="text-white">Base Delivery Fee:</strong> To sustainably fund this high-incentive driver ecosystem, the Platform charges customers a higher, transparent &quot;Base Delivery Fee&quot; per order.
+                  4.2 <strong className="text-white">Dynamic Base + Per-KM Delivery Fee &amp; Background Batching:</strong> Customer delivery fees are calculated dynamically from Owner-configured Base Fee (up to 3 km) + Per-KM Rate beyond 3 km. Five-minute order batching runs silently in the background (hidden from customers) to optimize driver dispatch.
                   <br/>
-                  4.3 <strong className="text-white">Delivery Fulfillment Models:</strong> (a) Platform Couriers: The Merchant is entirely exempt from paying courier logistics fees, courier commissions, or delivery subsidies. (b) In-House Delivery Operations: Merchants operating with In-House Drivers (qualified Independent Outlets and Informal Kota Spots) retain 100% of custom delivery fees, manage their couriers directly, and assume full operational and statutory responsibility (including COIDA and RAF indemnification) for their delivery staff.
+                  4.3 <strong className="text-white">Delivery Fulfillment Models:</strong> (a) Platform Couriers: The Merchant pays zero toward platform courier logistics. (b) In-House Delivery Operations: Merchants operating In-House Drivers retain custom delivery fees less a 5% platform fee only where delivery fees exceed R10.00 (0% if &lt;= R10.00); orders &gt;3 km for bicycle-only kitchens auto-dispatch to Platform Fleet drivers. Merchants assume full operational and statutory responsibility (including COIDA and RAF indemnification) for their in-house delivery staff.
                   
                   <h3 className="text-xs font-bold text-white uppercase mt-4">5. FOOD DISPUTE TIMELINES AND PERFORMANCE PENALTIES</h3>
                   5.1 <strong className="text-white">Strict 48-Hour Food Dispute Window:</strong> Because the Merchant is selling freshly cooked food items that degrade rapidly, any disputes regarding customer refunds, missing items, delivery slip-ups, or weekly payout calculations must be lodged in writing with the Platform within forty-eight (48) hours of the order time. Failure to lodge a dispute within 48 hours constitutes an absolute waiver of the Merchant's right to challenge the transaction.

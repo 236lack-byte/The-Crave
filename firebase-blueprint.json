@@ -23,7 +23,17 @@
         "restaurantId": { "type": "string" },
         "contractorId": { "type": "string" },
         "accessCodeVerified": { "type": "boolean" },
+        "accessCodeVerifiedAt": { "type": "string", "format": "date-time" },
         "driverAgreementAccepted": { "type": "boolean" },
+        "seniorAdminContractSigned": { "type": "boolean" },
+        "isDriverHq": { "type": "boolean" },
+        "driverHqId": { "type": "string" },
+        "driverHqName": { "type": "string" },
+        "driverHqEmail": { "type": "string" },
+        "isInHouseDriver": { "type": "boolean" },
+        "inHouseRestaurantId": { "type": "string" },
+        "inHouseRestaurantName": { "type": "string" },
+        "inHouseDriverEmail": { "type": "string" },
         "lastOrderDate": { "type": "string", "format": "date-time" },
         "isUnpaid": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" }
@@ -82,7 +92,20 @@
         "deliveredAt": { "type": "string", "format": "date-time" },
         "paystackReference": { "type": "string" },
         "driverId": { "type": "string" },
+        "driverHqId": { "type": "string" },
+        "driverHqName": { "type": "string" },
         "assignmentCandidateId": { "type": "string" },
+        "assignmentCandidateEmail": { "type": "string" },
+        "assignmentCandidateName": { "type": "string" },
+        "assignmentCandidatePhone": { "type": "string" },
+        "assignmentCandidateHqId": { "type": "string" },
+        "assignmentCandidateHqName": { "type": "string" },
+        "assignmentCandidateHqEmail": { "type": "string" },
+        "assignmentOfferDurationSeconds": { "type": "number" },
+        "assignmentHqReminderSent": { "type": "boolean" },
+        "assignmentHqReminderTargetDriverId": { "type": "string" },
+        "assignmentHqReminderTargetDriverName": { "type": "string" },
+        "assignmentAcceptedByHq": { "type": "boolean" },
         "assignmentStatus": { "type": "string" },
         "assignmentOfferTime": { "type": "string" },
         "candidateDriversQueue": { "type": "array", "items": { "type": "string" } },
@@ -193,8 +216,15 @@
         "email": { "type": "string" },
         "role": { "type": "string", "enum": ["admin", "admin_junior", "admin_senior", "driver", "restaurant", "franchise", "accountant", "owner", "rental_contractor"] },
         "accessCode": { "type": "string" },
+        "accessCodeVerified": { "type": "boolean" },
+        "accessCodeVerifiedAt": { "type": "string", "format": "date-time" },
+        "accessCodeVerifiedUid": { "type": "string" },
         "restaurantId": { "type": "string" },
-        "contractorId": { "type": "string" }
+        "contractorId": { "type": "string" },
+        "isDriverHq": { "type": "boolean" },
+        "driverHqId": { "type": "string" },
+        "driverHqName": { "type": "string" },
+        "driverHqEmail": { "type": "string" }
       },
       "required": ["email", "role", "accessCode"]
     },
@@ -461,6 +491,49 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["restaurantId", "productName", "price"]
+    },
+    "DriverHq": {
+      "title": "HQ Driver Portal Company",
+      "description": "Multi-driver transport company HQ account with shared banking details.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "adminEmail": { "type": "string" },
+        "adminUid": { "type": "string" },
+        "phone": { "type": "string" },
+        "bankName": { "type": "string" },
+        "accountHolder": { "type": "string" },
+        "accountNumber": { "type": "string" },
+        "branchCode": { "type": "string" },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "adminEmail", "createdAt"]
+    },
+    "DriverHqDriver": {
+      "title": "HQ Registered Driver",
+      "description": "Driver registered by an HQ Driver Portal administrator.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "hqId": { "type": "string" },
+        "hqName": { "type": "string" },
+        "hqEmail": { "type": "string" },
+        "uid": { "type": "string" },
+        "email": { "type": "string" },
+        "firstName": { "type": "string" },
+        "lastName": { "type": "string" },
+        "fullName": { "type": "string" },
+        "phone": { "type": "string" },
+        "vehicleType": { "type": "string" },
+        "accessCode": { "type": "string" },
+        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "hqId", "hqEmail", "email", "firstName", "vehicleType", "accessCode", "createdAt"]
     }
   },
   "firestore": {
@@ -531,6 +604,14 @@
     "/menu_pop_up_extras/{popUpExtraId}": {
       "schema": "MenuPopUpExtra",
       "description": "Pop-up paid extra upsell prompts displayed after a customer selects a menu item."
+    },
+    "/driver_hqs/{hqId}": {
+      "schema": "DriverHq",
+      "description": "HQ Driver Portal company profiles and shared payout banking details."
+    },
+    "/driver_hq_drivers/{driverDocId}": {
+      "schema": "DriverHqDriver",
+      "description": "Drivers registered under an HQ Driver Portal."
     }
   }
 }

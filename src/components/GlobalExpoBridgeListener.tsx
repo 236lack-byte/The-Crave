@@ -110,13 +110,19 @@ export const GlobalExpoBridgeListener: React.FC = () => {
         case 'ORDER_NOTIFICATION':
         case 'ORDER_ALERT':
           return orderId ? `/restaurant?orderId=${encodeURIComponent(orderId)}` : '/restaurant';
+        case 'DRIVER_HQ_OFFER':
+          return '/driver-hq';
         case 'DRIVER_OFFER':
         case 'OFFER':
         case 'DELIVERY_OFFER':
+        case 'HQ_CALL_DRIVER_REMINDER':
           return '/driver';
         case 'DRIVER_ARRIVED':
         case 'DRIVER_ARRIVAL':
         case 'READY_FOR_PICKUP':
+        case 'LATE_PAYMENT_CONFIRMED':
+        case 'DUPLICATE_PAYMENT_DETECTED':
+        case 'DUPLICATE_REFUND_ISSUED':
           return orderId ? `/track?orderId=${encodeURIComponent(orderId)}` : '/track';
         case 'ORDER_MESSAGE': {
           const senderRole = String(payload.senderRole || payload.data?.senderRole || '').toLowerCase();
@@ -192,6 +198,8 @@ export const GlobalExpoBridgeListener: React.FC = () => {
             type === 'OPEN_URL' ||
             type === 'NEW_ORDER' ||
             type === 'DRIVER_OFFER' ||
+            type === 'DRIVER_HQ_OFFER' ||
+            type === 'HQ_CALL_DRIVER_REMINDER' ||
             type === 'DRIVER_ARRIVED' ||
             type === 'READY_FOR_PICKUP' ||
             type === 'ORDER_MESSAGE' ||

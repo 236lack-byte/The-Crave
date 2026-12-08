@@ -1,7 +1,13 @@
 import { doc, onSnapshot, setDoc, getDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import { Order } from '../types';
-import { ExpenseRecord, PayrollRecord, isLivePaystackInvoiceOrder } from './accountingEngine';
+import type { DeliveryPricingConfig } from '../lib/payouts';
+import {
+  ExpenseRecord,
+  PayrollRecord,
+  BankTransactionRecord,
+  calculateAccountingData,
+} from './accountingEngine';
 
 export interface IncomeTaxBracket {
   bracket_id: string | number;
@@ -34,7 +40,17 @@ export interface SarsTaxRules {
 }
 
 export interface SarsComplianceStatus {
-  cumulativeTurnover: number;
+  cumulativeTurnover: number; // Platform Earned Fees Only (Service + Commissions + 5% Delivery + 15% Tip)
+  grossGmvProcessed?: number; // Total customer checkout GMV (informational only; NOT Platform Turnover)
+  restaurantSubaccountPassThroughExcluded?: number; // Settled direct to merchant Paystack subaccounts
+  driverContractorPassThroughExcluded?: number; // Independent contractor #2010 SARS 3616 (95% del + 85% tip - 5% COD)
+  platformFeeBreakdown?: {
+    serviceFees: number;
+    merchantCommissions: number;
+    deliveryFees5Percent: number;
+    tipFees15Percent: number;
+  };
+  paystackPlatformNetFeesDeducted?: number; // Platform's 65% net Paystack fee share
   vatThresholdAmount: number; // Mandatory R1,000,000
   voluntaryVatThreshold: number; // R50,000
   isVatRegistrationMandatory: boolean;
@@ -111,68 +127,81 @@ export async function extractSarsTaxRulesFromDoc(documentText: string): Promise<
 
 /**
  * Computes SARS Tax compliance, turnover threshold progress, and accrued liabilities across Crave & ERP.
+ * Unified strictly on Platform Earned Fees (Service Fees + Merchant Commissions + 5% Delivery Fees + 15% Tip Fees).
+ * Excludes Restaurant Paystack subaccount food payouts and Independent Contractor (#2010 SARS 3616) driver pass-throughs.
  */
 export function calculateSarsCompliance(
   orders: Order[] = [],
   expenses: ExpenseRecord[] = [],
   payrollRecords: PayrollRecord[] = [],
-  customRules?: SarsTaxRules
+  customRules?: SarsTaxRules,
+  bankTxs: BankTransactionRecord[] = [],
+  deliveryPricing?: DeliveryPricingConfig
 ): SarsComplianceStatus {
   const activeRules = customRules || DEFAULT_SARS_RULES;
 
-  // 1. Calculate cumulative business turnover / revenue strictly from verified LIVE Paystack gateway invoices
-  const liveOrders = orders.filter(isLivePaystackInvoiceOrder);
-  const totalRevenue = liveOrders.reduce((sum, order) => {
-    const total = Number((order as any).totalAmount || (order as any).total || 0);
-    return sum + (isNaN(total) ? 0 : total);
-  }, 0);
+  // 1. Derive unified Platform Fee-Only Revenue & Agency Exclusions via canonical accountingEngine
+  const accounting = calculateAccountingData(
+    orders,
+    expenses,
+    payrollRecords,
+    bankTxs,
+    0,
+    undefined,
+    deliveryPricing
+  );
 
-  // 2. Evaluate SARS VAT Threshold (Mandatory = R1,000,000 turnover)
+  // Platform SARS Taxable Turnover strictly includes Platform Earned Fees (excludes Merchant Subaccounts & Driver 95%/85%)
+  const cumulativeTurnover = accounting.totalRevenue;
+
+  // 2. Evaluate SARS VAT Threshold (Mandatory = R1,000,000 platform fee turnover)
   const vatThresholdAmount = 1000000;
   const voluntaryVatThreshold = 50000;
-  const isVatRegistrationMandatory = totalRevenue >= vatThresholdAmount;
+  const isVatRegistrationMandatory = cumulativeTurnover >= vatThresholdAmount;
 
   let vatStatus: 'VOLUNTARY_EXEMPT' | 'VOLUNTARY_REGISTERED' | 'MANDATORY_REGISTERED' = 'VOLUNTARY_EXEMPT';
   if (isVatRegistrationMandatory) {
     vatStatus = 'MANDATORY_REGISTERED';
-  } else if (totalRevenue >= voluntaryVatThreshold) {
+  } else if (cumulativeTurnover >= voluntaryVatThreshold) {
     vatStatus = 'VOLUNTARY_REGISTERED';
   }
 
-  // 3. Calculate VAT Deductions & Liabilities (15%)
-  // If VAT registered (or mandatory threshold reached), output VAT is calculated on total gross sales
-  const vatOutputAccrued = (totalRevenue / 1.15) * 0.15;
+  // 3. VAT201 (15% strictly on Platform Fee Turnover minus Input VAT on Platform Operating Expenses & Bank Fees)
+  const vatOutputAccrued = accounting.vatOutput15Percent;
+  const vatInputAccrued = accounting.vatInput15Percent;
+  const netVatPayable = accounting.vatNetPayable;
 
-  const totalOperatingExpenses = expenses.reduce((sum, exp) => sum + Number(exp.amount || 0), 0);
-  const vatInputAccrued = ((totalOperatingExpenses) / 1.15) * 0.15;
-  const netVatPayable = Math.max(0, vatOutputAccrued - vatInputAccrued);
+  // 4. EMP201 Payroll Taxes (Strictly Salaried Employees #2020 — Independent Contractor Drivers #2010 carry 0 PAYE/UIF/SDL)
+  const payeAccrued = accounting.payeTaxWithheld;
+  const uifAccrued = accounting.uifTotalDeductions;
+  const sdlAccrued = accounting.sdlTaxLiability;
 
-  // 4. Calculate PAYE, UIF, and SDL Payroll Taxes
-  let payeAccrued = 0;
-  let uifAccrued = 0;
-  let sdlAccrued = 0;
-
-  payrollRecords.forEach((p) => {
-    payeAccrued += Number(p.payeTax || 0);
-    uifAccrued += Number(p.uifEmployee || 0) + Number(p.uifEmployer || 0);
-    sdlAccrued += Number(p.sdlAmount || 0);
-  });
-
-  // 5. Calculate Corporate Income Tax (27% in SA)
-  const netProfitBeforeTax = totalRevenue - totalOperatingExpenses;
-  const corporateIncomeTaxProvision = netProfitBeforeTax > 0 ? netProfitBeforeTax * 0.27 : 0;
+  // 5. ITR14 Corporate Income Tax (27% on Platform Net Operating Profit before Tax)
+  const netProfitBeforeTax = accounting.netOperatingProfitBeforeTax;
+  const corporateIncomeTaxProvision = Number(accounting.estimatedCorporateTax27Percent.toFixed(2));
 
   // 6. Aggregate Total SARS Liabilities
-  const totalTaxLiability = netVatPayable + payeAccrued + uifAccrued + sdlAccrued + corporateIncomeTaxProvision;
+  const totalTaxLiability = Number(accounting.sarsTaxLiabilityTotal.toFixed(2));
 
-  // 7. Non-Tax Paying / Pre-Threshold Exemption Status
-  // Unless turnover exceeds R1,000,000 or entity is registered for tax remittance, default to pre-tax exempt mode
-  const isTaxPayingEntity = false; 
+  // 7. Pre-Threshold Exemption Status (below R1,000,000 mandatory turnover)
+  const isTaxPayingEntity = isVatRegistrationMandatory;
   const activeTaxRemittanceDue = isTaxPayingEntity ? totalTaxLiability : 0;
-  const taxFilingStatusNote = "Non-Tax Paying Entity / Pre-Tax Exemption Active (Operating below mandatory threshold, no current tax payable)";
+  const taxFilingStatusNote = isVatRegistrationMandatory
+    ? "Mandatory SARS VAT Registration Active (Platform fee turnover reached R1,000,000+)"
+    : "Non-Tax Paying Entity / Pre-Tax Exemption Active (Platform fee turnover excludes merchant food & contractor driver pass-throughs; below R1m threshold)";
 
   return {
-    cumulativeTurnover: totalRevenue,
+    cumulativeTurnover,
+    grossGmvProcessed: accounting.grossCustomerPayments,
+    restaurantSubaccountPassThroughExcluded: accounting.restaurantSubaccountPassThrough,
+    driverContractorPassThroughExcluded: accounting.driverAgencyPassThrough,
+    platformFeeBreakdown: {
+      serviceFees: accounting.platformServiceFees,
+      merchantCommissions: accounting.merchantCommissions,
+      deliveryFees5Percent: accounting.deliveryFeesRevenue,
+      tipFees15Percent: accounting.platformTipFees,
+    },
+    paystackPlatformNetFeesDeducted: accounting.paystackProcessingFees,
     vatThresholdAmount,
     voluntaryVatThreshold,
     isVatRegistrationMandatory,

@@ -1,12 +1,12 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { db, useAuth, handleFirestoreError, OperationType } from '../firebase';
-import { collection, query, onSnapshot, doc, updateDoc, where, orderBy, setDoc, serverTimestamp, getDoc, getDocs } from 'firebase/firestore';
-import { Order, Restaurant, UserProfile, BusinessSettings, VehicleType } from '../types';
+import { collection, query, onSnapshot, doc, updateDoc, where, orderBy, setDoc, serverTimestamp, getDoc, getDocs, deleteField } from 'firebase/firestore';
+import { Order, Restaurant, UserProfile, BusinessSettings, VehicleType, DriverHq } from '../types';
 import { sendOrderReceipt } from '../services/emailService';
 import { dispatchDriverArrivedPush } from '../services/pushNotificationService';
 import { formatCurrency, cn } from '../lib/utils';
 import { playOrderAlarm, stopOrderAlarm } from '../lib/sound';
-import { moveToNextDriver, findAndQueueDrivers, getEffectiveDeliveryDistanceKm, normalizeVehicleType } from '../utils/assignment';
+import { moveToNextDriver, findAndQueueDrivers, getEffectiveDeliveryDistanceKm, normalizeVehicleType, escalateHqOfferAtOneMinute } from '../utils/assignment';
 import { Truck, MapPin, Phone, MessageSquare, ExternalLink, Loader2, CheckCircle, Navigation, Map as MapIcon, List, Route as RouteIcon, Store, Clock, CreditCard, RefreshCw, Award, Info, User, Landmark, Shield, FileText, Check, AlertCircle, Bike, LogOut, X, Key, BellRing, CheckCircle2, Banknote, ArrowUp, CornerUpLeft, CornerUpRight, ChevronDown, ChevronUp, Crosshair, Flag, Volume2, VolumeX, SkipBack, SkipForward } from 'lucide-react';
 import { calculateDriverDue, calculateDriverTipShare, resolveEffectiveDeliveryRates, DeliveryPricingConfig } from '../lib/payouts';
 import { completeOrderDeliveryWithCodSettlement } from '../utils/codSettlement';
@@ -322,7 +322,7 @@ function MapStabilityController({
 }
 
 export default function DriverPortal() {
-  const { user, profile } = useAuth();
+  const { user, profile, isAdmin } = useAuth();
   const [orders, setOrders] = useState<Order[]>([]);
   const [restaurants, setRestaurants] = useState<Restaurant[]>([]);
   const [restaurantProfiles, setRestaurantProfiles] = useState<UserProfile[]>([]);
@@ -434,6 +434,7 @@ export default function DriverPortal() {
   const [accountHolderInput, setAccountHolderInput] = useState('');
   const [accountNumberInput, setAccountNumberInput] = useState('');
   const [branchCodeInput, setBranchCodeInput] = useState('');
+  const [hqBankInfo, setHqBankInfo] = useState<DriverHq | null>(null);
   const [vehicleType, setVehicleType] = useState<VehicleType>('motorcycle');
   const [prefOption1, setPrefOption1] = useState(false);
   const [prefOption2, setPrefOption2] = useState(false);
@@ -549,7 +550,31 @@ export default function DriverPortal() {
           accessCode: matchData.accessCode
         };
         setInHouseSession(session);
+        setViewMode('list');
         localStorage.setItem('in_house_driver_session', JSON.stringify(session));
+        window.dispatchEvent(new Event('in_house_session_changed'));
+
+        if (user?.uid && !isAdmin) {
+          await setDoc(doc(db, 'users', user.uid), {
+            isInHouseDriver: true,
+            inHouseRestaurantId: matchData.restaurantId,
+            inHouseRestaurantName: matchData.restaurantName || '',
+            inHouseDriverEmail: cleanEmail
+          }, { merge: true }).catch(() => {});
+        }
+
+        const locId = user?.uid || `inhouse_${matchData.restaurantId}_${cleanEmail.replace(/[^a-z0-9]/g, '_')}`;
+        await setDoc(doc(db, 'driver_locations', locId), {
+          driverId: locId,
+          driverName: session.driverName,
+          driverEmail: cleanEmail,
+          isInHouseDriver: true,
+          inHouseRestaurantId: matchData.restaurantId,
+          inHouseDriverId: matchData.id || cleanEmail,
+          vehicleType: session.vehicleType,
+          lastUpdated: serverTimestamp()
+        }, { merge: true }).catch(() => {});
+
         setShowInHouseLoginModal(false);
         setInHouseLoginEmail('');
         setInHouseLoginCode('');
@@ -563,10 +588,136 @@ export default function DriverPortal() {
     }
   };
 
-  const handleInHouseLogout = () => {
+  const handleInHouseLogout = async () => {
+    if (!isAdmin) return;
     setInHouseSession(null);
     localStorage.removeItem('in_house_driver_session');
+    window.dispatchEvent(new Event('in_house_session_changed'));
+    if (user?.uid) {
+      await updateDoc(doc(db, 'users', user.uid), {
+        isInHouseDriver: false,
+        inHouseRestaurantId: null,
+        inHouseRestaurantName: null,
+        inHouseDriverEmail: null
+      }).catch(() => {});
+      await updateDoc(doc(db, 'driver_locations', user.uid), {
+        isInHouseDriver: deleteField(),
+        inHouseRestaurantId: deleteField(),
+        inHouseDriverId: deleteField()
+      }).catch(() => {});
+    }
   };
+
+  const revokingInHouseRef = useRef(false);
+
+  // Auto-restore in-house lock from user profile if cleared locally, and auto-unlock ONLY if restaurant revoked driver
+  useEffect(() => {
+    if (isAdmin) return;
+
+    const unlockRevokedInHouse = async () => {
+      if (revokingInHouseRef.current) return;
+      revokingInHouseRef.current = true;
+      setInHouseSession(null);
+      try {
+        localStorage.removeItem('in_house_driver_session');
+      } catch {}
+      window.dispatchEvent(new Event('in_house_session_changed'));
+      try {
+        if (user?.uid) {
+          await updateDoc(doc(db, 'users', user.uid), {
+            isInHouseDriver: false,
+            inHouseRestaurantId: null,
+            inHouseRestaurantName: null,
+            inHouseDriverEmail: null
+          }).catch(() => {});
+          await updateDoc(doc(db, 'driver_locations', user.uid), {
+            status: 'offline',
+            trackingActive: false,
+            isInHouseDriver: deleteField(),
+            inHouseRestaurantId: deleteField(),
+            inHouseDriverId: deleteField()
+          }).catch(() => {});
+        }
+      } finally {
+        revokingInHouseRef.current = false;
+      }
+    };
+
+    if (inHouseSession) {
+      if (viewMode === 'earnings' || viewMode === 'profile') {
+        setViewMode('list');
+      }
+      if (restaurants.length > 0 && !revokingInHouseRef.current) {
+        const rest = restaurants.find(r => r.id === inHouseSession.restaurantId);
+        const ihEmail = inHouseSession.driverEmail.toLowerCase();
+        const stillInRestaurantList = Boolean(
+          rest?.inHouseDrivers?.some(d => d.email?.toLowerCase() === ihEmail && d.status !== 'revoked')
+        );
+        if (rest && !stillInRestaurantList) {
+          // Double check standalone in_house_drivers collection before unlocking
+          getDoc(doc(db, 'in_house_drivers', `${rest.id}_${ihEmail}`))
+            .then((snap) => {
+              if (!snap.exists() || snap.data()?.status === 'revoked') {
+                void unlockRevokedInHouse();
+              }
+            })
+            .catch(() => {});
+        }
+      }
+      return;
+    }
+
+    if (user?.uid && (profile?.isInHouseDriver || profile?.inHouseRestaurantId) && !revokingInHouseRef.current) {
+      const targetRestId = profile.inHouseRestaurantId || '';
+      const targetEmail = (profile.inHouseDriverEmail || user.email || '').toLowerCase();
+      if (!targetRestId || !targetEmail) return;
+
+      const rest = restaurants.find(r => r.id === targetRestId);
+      const matched = rest?.inHouseDrivers?.find(d => d.email?.toLowerCase() === targetEmail && d.status !== 'revoked');
+      if (matched && rest) {
+        const restored = {
+          driverId: matched.id,
+          restaurantId: rest.id,
+          restaurantName: rest.name,
+          driverEmail: matched.email,
+          driverName: matched.name || 'In-House Driver',
+          driverPhone: matched.phone,
+          vehicleType: matched.vehicleType || 'bicycle',
+          accessCode: matched.accessCode
+        };
+        setInHouseSession(restored);
+        try {
+          localStorage.setItem('in_house_driver_session', JSON.stringify(restored));
+        } catch {}
+        window.dispatchEvent(new Event('in_house_session_changed'));
+      } else if (restaurants.length > 0) {
+        getDoc(doc(db, 'in_house_drivers', `${targetRestId}_${targetEmail}`))
+          .then((snap) => {
+            if (snap.exists() && snap.data()?.status !== 'revoked') {
+              const d = snap.data() as any;
+              const restored = {
+                driverId: snap.id,
+                restaurantId: d.restaurantId,
+                restaurantName: d.restaurantName || profile.inHouseRestaurantName || 'Restaurant',
+                driverEmail: d.email,
+                driverName: d.name || 'In-House Driver',
+                driverPhone: d.phone,
+                vehicleType: d.vehicleType || 'bicycle',
+                accessCode: d.accessCode
+              };
+              setInHouseSession(restored);
+              try {
+                localStorage.setItem('in_house_driver_session', JSON.stringify(restored));
+              } catch {}
+              window.dispatchEvent(new Event('in_house_session_changed'));
+            } else {
+              void unlockRevokedInHouse();
+            }
+          })
+          .catch(() => {});
+      }
+    }
+  }, [inHouseSession, restaurants, profile?.isInHouseDriver, profile?.inHouseRestaurantId, profile?.inHouseDriverEmail, profile?.inHouseRestaurantName, user?.uid, user?.email, isAdmin, viewMode]);
 
   const handleToggleOption1 = (checked: boolean) => {
     if (checked) {
@@ -629,6 +780,31 @@ export default function DriverPortal() {
       setAgreementPhone(prev => prev || profile.phone || '');
     }
   }, [profile]);
+
+  // Subscribe to shared HQ Transport Company banking details when registered under an HQ
+  useEffect(() => {
+    if (!profile?.driverHqId || profile?.isDriverHq) {
+      setHqBankInfo(null);
+      return;
+    }
+
+    const unsubHq = onSnapshot(
+      doc(db, 'driver_hqs', profile.driverHqId),
+      (snap) => {
+        if (snap.exists()) {
+          const data = { id: snap.id, ...snap.data() } as DriverHq;
+          setHqBankInfo(data);
+          if (data.bankName) setBankNameInput(data.bankName);
+          if (data.accountHolder) setAccountHolderInput(data.accountHolder);
+          if (data.accountNumber) setAccountNumberInput(data.accountNumber);
+          if (data.branchCode !== undefined) setBranchCodeInput(data.branchCode || '');
+        }
+      },
+      (err) => console.warn('HQ bank info listener notice:', err)
+    );
+
+    return () => unsubHq();
+  }, [profile?.driverHqId, profile?.isDriverHq]);
 
   // Sync and persist local driver agreement state across reloads and wrapper sessions
   useEffect(() => {
@@ -833,12 +1009,13 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
     setIsSavingProfile(true);
     setSaveSuccess(false);
     try {
+      const isHqRegistered = Boolean(profile?.driverHqId && !profile?.isDriverHq);
       await updateDoc(doc(db, 'users', user.uid), {
         phone: phoneInput,
-        bankName: bankNameInput,
-        accountHolder: accountHolderInput,
-        accountNumber: accountNumberInput,
-        branchCode: branchCodeInput,
+        bankName: isHqRegistered ? (hqBankInfo?.bankName || bankNameInput) : bankNameInput,
+        accountHolder: isHqRegistered ? (hqBankInfo?.accountHolder || accountHolderInput) : accountHolderInput,
+        accountNumber: isHqRegistered ? (hqBankInfo?.accountNumber || accountNumberInput) : accountNumberInput,
+        branchCode: isHqRegistered ? (hqBankInfo?.branchCode ?? branchCodeInput) : branchCodeInput,
         vehicleType: vehicleType,
         prefOption1: prefOption1,
         prefOption2: prefOption2,
@@ -910,16 +1087,24 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
       ) {
         return false;
       }
+      if (inHouseSession) {
+        if (o.restaurantId !== inHouseSession.restaurantId) return false;
+        if (o.dispatchedToPlatformDriver || o.driverType === 'platform_fleet') return false;
+        const ihEmail = inHouseSession.driverEmail.toLowerCase();
+        if (o.assignmentCandidateEmail?.toLowerCase() === ihEmail) return true;
+        if (
+          (user?.uid && o.assignmentCandidateId === user.uid) ||
+          (activeLocationDocId && o.assignmentCandidateId === activeLocationDocId) ||
+          o.assignmentCandidateId === inHouseSession.driverEmail ||
+          (inHouseSession.driverId && o.assignmentCandidateId === inHouseSession.driverId)
+        ) {
+          return true;
+        }
+        return false;
+      }
       if (restrictToCrave && !isTheCraveRestaurant(o)) return false;
       if (user?.uid && o.assignmentCandidateId === user.uid) return true;
       if (activeLocationDocId && o.assignmentCandidateId === activeLocationDocId) return true;
-      if (inHouseSession) {
-        const ihEmail = inHouseSession.driverEmail.toLowerCase();
-        if (o.assignmentCandidateEmail?.toLowerCase() === ihEmail) return true;
-        if (o.assignmentCandidateId === inHouseSession.driverEmail || (inHouseSession.driverId && o.assignmentCandidateId === inHouseSession.driverId)) {
-          return true;
-        }
-      }
       return false;
     });
   }, [orders, user?.uid, user?.email, profile?.email, activeLocationDocId, inHouseSession]);
@@ -966,8 +1151,14 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
             driverId: acceptedDriverId,
             driverName: acceptedDriverName,
             ...(acceptedDriverEmail ? { driverEmail: acceptedDriverEmail } : {}),
+            ...(!inHouseSession && profile?.phone ? { driverPhone: profile.phone } : {}),
+            ...(!inHouseSession && profile?.driverHqId ? {
+              driverHqId: profile.driverHqId,
+              driverHqName: profile.driverHqName || '',
+            } : {}),
             driverType: inHouseSession ? 'in_house' : 'platform_fleet',
             assignmentStatus: 'accepted',
+            assignmentAcceptedAt: new Date().toISOString(),
             driverVehicleType: effectiveVehicle,
             driverPrefOption1: profile?.prefOption1 || false,
             driverPrefOption2: profile?.prefOption2 || false,
@@ -993,6 +1184,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
         for (const bo of toRemove) {
           await updateDoc(doc(db, 'orders', bo.id), {
             batchId: null,
+            is_batched: false,
             batchStatus: null,
             isFirstInBatch: null,
             batchAddedOrder: null,
@@ -1006,6 +1198,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
           const boWithUpdates = {
             ...bo,
             batchId: null,
+            is_batched: false,
             batchStatus: null,
             isFirstInBatch: null,
             batchAddedOrder: null,
@@ -1023,8 +1216,14 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
           driverId: acceptedDriverId,
           driverName: acceptedDriverName,
           ...(acceptedDriverEmail ? { driverEmail: acceptedDriverEmail } : {}),
+          ...(!inHouseSession && profile?.phone ? { driverPhone: profile.phone } : {}),
+          ...(!inHouseSession && profile?.driverHqId ? {
+            driverHqId: profile.driverHqId,
+            driverHqName: profile.driverHqName || '',
+          } : {}),
           driverType: inHouseSession ? 'in_house' : 'platform_fleet',
           assignmentStatus: 'accepted',
+          assignmentAcceptedAt: new Date().toISOString(),
           driverVehicleType: effectiveVehicle,
           driverPrefOption1: profile?.prefOption1 || false,
           driverPrefOption2: profile?.prefOption2 || false,
@@ -1059,11 +1258,17 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
     }
 
     const offerTime = new Date(activeOffer.assignmentOfferTime).getTime();
+    const totalAllowedSeconds = activeOffer.assignmentOfferDurationSeconds || (activeOffer.assignmentCandidateHqId ? 120 : 60);
+    let escalationTriggered = Boolean(activeOffer.assignmentHqReminderSent || activeOffer.assignmentHqReminderCheckedNoPeer);
     let timeoutTriggered = false;
     const updateCountdown = () => {
       const elapsed = Math.floor((Date.now() - offerTime) / 1000);
-      const remaining = Math.max(0, 60 - elapsed);
+      const remaining = Math.max(0, totalAllowedSeconds - elapsed);
       setOfferRemainingSeconds(remaining);
+      if (elapsed >= 60 && activeOffer.assignmentCandidateHqId && !escalationTriggered) {
+        escalationTriggered = true;
+        void escalateHqOfferAtOneMinute(db, activeOffer);
+      }
       if (remaining <= 0 && !timeoutTriggered) {
         timeoutTriggered = true;
         void moveToNextDriver(db, activeOffer, { reason: 'timeout' });
@@ -1197,7 +1402,14 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
             inHouseRestaurantId: inHouseSession.restaurantId,
             inHouseDriverId: inHouseSession.driverId || inHouseSession.driverEmail,
             isInHouseDriver: true
-          } : {}),
+          } : {
+            ...(profile?.phone ? { driverPhone: profile.phone } : {}),
+            ...(profile?.driverHqId ? {
+              hqId: profile.driverHqId,
+              hqName: profile.driverHqName || '',
+              hqEmail: profile.driverHqEmail || '',
+            } : {}),
+          }),
           status: isOnline ? 'online' : 'offline',
           trackingActive: isOnline && trackingActive,
           lastUpdated: serverTimestamp()
@@ -1236,7 +1448,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
       window.removeEventListener('nativeAppResume', handleResumeOrVisible);
       window.removeEventListener('focus', handleResumeOrVisible);
     };
-  }, [activeLocationDocId, isOnline, trackingActive, currentPos, activeDriverVehicleType, inHouseSession, user?.displayName, user?.email, profile?.firstName, profile?.lastName, profile?.email]);
+  }, [activeLocationDocId, isOnline, trackingActive, currentPos, activeDriverVehicleType, inHouseSession, user?.displayName, user?.email, profile?.firstName, profile?.lastName, profile?.email, profile?.phone, profile?.driverHqId, profile?.driverHqName, profile?.driverHqEmail]);
 
   // Real-time location tracking & Broadcasting ONLY when both Online and Tracking are explicitly toggled ON
   useEffect(() => {
@@ -1265,7 +1477,14 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
               inHouseRestaurantId: inHouseSession.restaurantId,
               inHouseDriverId: inHouseSession.driverId || inHouseSession.driverEmail,
               isInHouseDriver: true
-            } : {}),
+            } : {
+              ...(profile?.phone ? { driverPhone: profile.phone } : {}),
+              ...(profile?.driverHqId ? {
+                hqId: profile.driverHqId,
+                hqName: profile.driverHqName || '',
+                hqEmail: profile.driverHqEmail || '',
+              } : {}),
+            }),
             lat: res.lat,
             lng: res.lng,
             heading: 0,
@@ -1323,7 +1542,14 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                 inHouseRestaurantId: inHouseSession.restaurantId,
                 inHouseDriverId: inHouseSession.driverId || inHouseSession.driverEmail,
                 isInHouseDriver: true
-              } : {}),
+              } : {
+                ...(profile?.phone ? { driverPhone: profile.phone } : {}),
+                ...(profile?.driverHqId ? {
+                  hqId: profile.driverHqId,
+                  hqName: profile.driverHqName || '',
+                  hqEmail: profile.driverHqEmail || '',
+                } : {}),
+              }),
               lat: latitude,
               lng: longitude,
               heading: heading || 0,
@@ -2377,13 +2603,20 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
               </div>
             </div>
 
-            <button
-              onClick={handleInHouseLogout}
-              className="px-4 py-2 bg-white/10 hover:bg-red-500/20 hover:text-red-300 border border-white/10 rounded-xl text-xs font-bold text-white/80 transition-all cursor-pointer flex items-center gap-2"
-            >
-              <LogOut size={14} />
-              Exit Session
-            </button>
+            {isAdmin ? (
+              <button
+                onClick={handleInHouseLogout}
+                className="px-4 py-2 bg-white/10 hover:bg-red-500/20 hover:text-red-300 border border-white/10 rounded-xl text-xs font-bold text-white/80 transition-all cursor-pointer flex items-center gap-2"
+              >
+                <LogOut size={14} />
+                Exit Test Session
+              </button>
+            ) : (
+              <div className="px-3.5 py-2 bg-amber-500/15 border border-amber-500/30 rounded-xl text-[11px] font-black uppercase tracking-wider text-amber-300 flex items-center gap-2">
+                <Shield size={13} />
+                Locked to In-House Portal (Paid by Store)
+              </div>
+            )}
           </div>
         ) : (
           <div className="flex justify-end mb-6">
@@ -2403,7 +2636,14 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
               <Truck size={32} />
             </div>
             <div>
-              <h1 className="text-2xl sm:text-3xl font-black text-white uppercase italic tracking-tight">Driver Portal</h1>
+              <div className="flex items-center gap-2.5 flex-wrap">
+                <h1 className="text-2xl sm:text-3xl font-black text-white uppercase italic tracking-tight">Driver Portal</h1>
+                {!inHouseSession && profile?.driverHqId && !profile?.isDriverHq && (
+                  <span className="px-2.5 py-1 bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[10px] font-black uppercase tracking-wider rounded-full">
+                    HQ Fleet: {hqBankInfo?.name || profile.driverHqName || 'Company Driver'}
+                  </span>
+                )}
+              </div>
               <p className="text-white/40 text-[10px] font-bold uppercase tracking-widest mt-0.5">Active deliveries for today</p>
             </div>
           </div>
@@ -2542,7 +2782,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                             {activeOffer.status === 'preparing' ? 'Kitchen Preparing' : 'Ready for Collection'}
                           </span>
                           <span className="text-[10px] text-white/40 font-bold uppercase tracking-wider">
-                            Expires in {offerRemainingSeconds ?? 60}s
+                            Expires in {offerRemainingSeconds ?? (activeOffer.assignmentOfferDurationSeconds || (activeOffer.assignmentCandidateHqId ? 120 : 60))}s
                           </span>
                           <span className="px-2.5 py-0.5 bg-amber-400/20 text-amber-400 border border-amber-400/20 text-[9px] font-black uppercase tracking-wider rounded-md">
                             {vehicleType === 'car' ? 'Car Limit: Max 3' : 'Bike Limit: Max 2'}
@@ -2665,7 +2905,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                             {activeOffer.status === 'preparing' ? 'Kitchen Preparing' : 'Ready for Collection'}
                           </span>
                           <span className="text-[10px] text-white/40 font-bold uppercase tracking-wider">
-                            Expires in {offerRemainingSeconds ?? 60}s
+                            Expires in {offerRemainingSeconds ?? (activeOffer.assignmentOfferDurationSeconds || (activeOffer.assignmentCandidateHqId ? 120 : 60))}s
                           </span>
                         </div>
 
@@ -2711,14 +2951,20 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
               </div>
 
               {/* Progress bar matching countdown */}
-              <div className="absolute bottom-0 left-0 right-0 h-1.5 bg-white/5">
-                <motion.div 
-                  initial={{ width: "100%" }}
-                  animate={{ width: `${((offerRemainingSeconds ?? 60) / 60) * 100}%` }}
-                  transition={{ duration: 1, ease: "linear" }}
-                  className="bg-amber-500 h-full"
-                />
-              </div>
+              {(() => {
+                const totalSecs = activeOffer.assignmentOfferDurationSeconds || (activeOffer.assignmentCandidateHqId ? 120 : 60);
+                const pct = Math.min(100, Math.max(0, ((offerRemainingSeconds ?? totalSecs) / totalSecs) * 100));
+                return (
+                  <div className="absolute bottom-0 left-0 right-0 h-1.5 bg-white/5">
+                    <motion.div
+                      initial={{ width: "100%" }}
+                      animate={{ width: `${pct}%` }}
+                      transition={{ duration: 1, ease: "linear" }}
+                      className="bg-amber-500 h-full"
+                    />
+                  </div>
+                );
+              })()}
             </motion.div>
           )}
         </AnimatePresence>
@@ -3359,8 +3605,12 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                   </h3>
                   <ul className="space-y-1 text-[11px] font-semibold text-white/60">
                     <li className="flex justify-between">
-                      <span>OSM Base (≤ 3 km):</span>
+                      <span>Single Order Base (≤ 3 km):</span>
                       <span className="text-white font-bold">{formatCurrency(effectiveDriverRates.baseFee)} / order</span>
+                    </li>
+                    <li className="flex justify-between">
+                      <span>Batched Order Base (≤ 3 km):</span>
+                      <span className="text-amber-300 font-bold">{formatCurrency(Math.min(effectiveDriverRates.baseFee, 20))} / order</span>
                     </li>
                     <li className="flex justify-between">
                       <span>Per KM Rate (&gt; 3 km):</span>
@@ -3448,9 +3698,19 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                         <div className="space-y-1.5">
                           <span className="text-[9px] font-black uppercase text-white/40 tracking-widest block mb-1">Fee Breakdown</span>
                           <div className="flex justify-between">
-                            <span className="text-white/50">OSM Base Fee (First 3km):</span>
+                            <span className="text-white/50">
+                              {run.orders.length > 1 || (run.batchBasePlatformShare ?? 0) > 0
+                                ? 'Batched Base Fee (R20 max/order ≤ 3km):'
+                                : 'OSM Base Fee (First 3km):'}
+                            </span>
                             <span className="text-white font-bold">{formatCurrency(run.basePayout)}</span>
                           </div>
+                          {(run.batchBasePlatformShare ?? 0) > 0 && (
+                            <div className="flex justify-between text-amber-400/90">
+                              <span>Platform Batch Base Retention (R5/order):</span>
+                              <span className="font-bold">{formatCurrency(run.batchBasePlatformShare || 0)}</span>
+                            </div>
+                          )}
                           <div className="flex justify-between">
                             <span className="text-white/50">Extra Distance (&gt; 3km):</span>
                             <span className="text-emerald-400 font-bold">+{formatCurrency(run.extraDistancePayout)}</span>
@@ -3475,7 +3735,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                           )}
                           {run.codPlatformDeduction > 0 && (
                             <div className="flex justify-between text-amber-400 border-t border-white/5 pt-1">
-                              <span>COD 5% Platform Deduction ({run.codOrdersCount} COD):</span>
+                              <span>COD Platform Deduction ({run.codOrdersCount} COD):</span>
                               <span className="font-bold">-{formatCurrency(run.codPlatformDeduction)}</span>
                             </div>
                           )}
@@ -3588,9 +3848,19 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                         <div className="space-y-1.5">
                           <span className="text-[9px] font-black uppercase text-white/30 tracking-widest block mb-1">Fee Breakdown</span>
                           <div className="flex justify-between">
-                            <span>OSM Base Fee (First 3km):</span>
+                            <span>
+                              {run.orders.length > 1 || (run.batchBasePlatformShare ?? 0) > 0
+                                ? 'Batched Base Fee (R20 max/order ≤ 3km):'
+                                : 'OSM Base Fee (First 3km):'}
+                            </span>
                             <span className="text-white/70 font-bold">{formatCurrency(run.basePayout)}</span>
                           </div>
+                          {(run.batchBasePlatformShare ?? 0) > 0 && (
+                            <div className="flex justify-between text-amber-400/80">
+                              <span>Platform Batch Base Retention (R5/order):</span>
+                              <span className="font-bold">{formatCurrency(run.batchBasePlatformShare || 0)}</span>
+                            </div>
+                          )}
                           <div className="flex justify-between">
                             <span>Extra Distance (&gt; 3km):</span>
                             <span className="text-emerald-400/80 font-bold">+{formatCurrency(run.extraDistancePayout)}</span>
@@ -3615,7 +3885,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                           )}
                           {run.codPlatformDeduction > 0 && (
                             <div className="flex justify-between text-amber-400/80 border-t border-white/5 pt-1">
-                              <span>COD 5% Platform Deduction ({run.codOrdersCount} COD):</span>
+                              <span>COD Platform Deduction ({run.codOrdersCount} COD):</span>
                               <span className="font-bold">-{formatCurrency(run.codPlatformDeduction)}</span>
                             </div>
                           )}
@@ -3772,7 +4042,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                         <div className="text-xs">
                           <span className="font-extrabold text-white block uppercase tracking-wide text-[10px] text-primary">Option 1 (Receive All Delivery Types)</span>
                           <span className="text-white/70 font-semibold mt-1 block leading-normal">
-                            I accept all package sizes paid using the configured Owner Portal rate (<span className="text-primary font-bold">R{effectiveDriverRates.baseFee.toFixed(2)} base ≤ 3km</span> + <span className="text-primary font-bold">R{effectiveDriverRates.perKmRate.toFixed(2)}/km</span> extra, 95% net driver payout after 5% platform fee).
+                            I accept all package sizes paid using the configured Owner Portal rate (<span className="text-primary font-bold">R{effectiveDriverRates.baseFee.toFixed(2)} single base ≤ 3km</span>, <span className="text-amber-300 font-bold">R{Math.min(effectiveDriverRates.baseFee, 20).toFixed(2)}/order batched base</span> + <span className="text-primary font-bold">R{effectiveDriverRates.perKmRate.toFixed(2)}/km</span> extra, 95% net driver payout after 5% platform fee).
                           </span>
                         </div>
                       </label>
@@ -3788,7 +4058,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                         <div className="text-xs">
                           <span className="font-extrabold text-white block uppercase tracking-wide text-[10px] text-primary">Option 2 (Normal Delivery Packages)</span>
                           <span className="text-white/70 font-semibold mt-1 block leading-normal">
-                            I prefer standard packages paid from the Owner Portal delivery rate (<span className="text-primary font-bold">R{effectiveDriverRates.baseFee.toFixed(2)} base ≤ 3km</span> + <span className="text-primary font-bold">R{effectiveDriverRates.perKmRate.toFixed(2)}/km</span> extra, less 5% platform share).
+                            I prefer standard packages paid from the Owner Portal delivery rate (<span className="text-primary font-bold">R{effectiveDriverRates.baseFee.toFixed(2)} single base ≤ 3km</span>, <span className="text-amber-300 font-bold">R{Math.min(effectiveDriverRates.baseFee, 20).toFixed(2)}/order batched base</span> + <span className="text-primary font-bold">R{effectiveDriverRates.perKmRate.toFixed(2)}/km</span> extra, less 5% platform share).
                           </span>
                           <span className="text-white/40 text-[9px] font-medium block mt-1">
                             * Note: Eligible for single orders with subtotal R150+ or batched orders where orders are R150+.
@@ -3807,7 +4077,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                         <div className="text-xs">
                           <span className="font-extrabold text-white block uppercase tracking-wide text-[10px] text-primary">Option 3 (Batch Deliveries Only)</span>
                           <span className="text-white/70 font-semibold mt-1 block leading-normal">
-                            I prefer batched deliveries paid per order from the Owner Portal delivery pricing (<span className="text-primary font-bold">R{effectiveDriverRates.baseFee.toFixed(2)} base + R{effectiveDriverRates.perKmRate.toFixed(2)}/km</span>, 95% net driver payout after 5% platform fee).
+                            I prefer batched deliveries paid per order from the Owner Portal batched rate (<span className="text-amber-300 font-bold">R{Math.min(effectiveDriverRates.baseFee, 20).toFixed(2)}/order base + R{effectiveDriverRates.perKmRate.toFixed(2)}/km</span>, 95% net driver payout after 5% platform fee).
                           </span>
                           <span className="text-white/40 text-[9px] font-medium block mt-1">
                             * Note: The drop-off (customer destination) locations of the orders within the batch must be within OSM 2.5 km of each other to prevent overlapping drops.
@@ -3820,81 +4090,126 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
               </div>
 
               {/* Banking Details */}
-              <div className="space-y-4 pt-4">
-                <h3 className="text-xs font-black text-white uppercase tracking-wider border-b border-white/5 pb-2 flex items-center gap-2">
-                  <Landmark size={14} className="text-primary" /> Payout Banking Details
-                </h3>
+              {(() => {
+                const isHqManagedBank = Boolean(profile?.driverHqId && !profile?.isDriverHq);
+                const displayedBankName = isHqManagedBank ? (hqBankInfo?.bankName || bankNameInput) : bankNameInput;
+                const displayedAccountHolder = isHqManagedBank ? (hqBankInfo?.accountHolder || accountHolderInput) : accountHolderInput;
+                const displayedAccountNumber = isHqManagedBank ? (hqBankInfo?.accountNumber || accountNumberInput) : accountNumberInput;
+                const displayedBranchCode = isHqManagedBank ? (hqBankInfo?.branchCode ?? branchCodeInput) : branchCodeInput;
 
-                <div className="p-3.5 rounded-xl border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-amber-500/10 border-amber-500/30 text-amber-200">
-                  <div>
-                    <span className="text-[10px] font-black uppercase tracking-wider block">
-                      Payout Mode: Thursday ERP / CSV Weekly Payout
-                    </span>
-                    <span className="text-[11px] opacity-80">
-                      Compiled every Thursday at 23:59 CAT into the weekly EFT payout batch (less 5% platform fee on online &amp; COD deliveries).
-                    </span>
-                  </div>
-                </div>
+                return (
+                  <div className="space-y-4 pt-4">
+                    <h3 className="text-xs font-black text-white uppercase tracking-wider border-b border-white/5 pb-2 flex items-center gap-2">
+                      <Landmark size={14} className="text-primary" /> Payout Banking Details
+                    </h3>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div>
-                    <label className="text-[10px] font-black uppercase tracking-widest text-white/40 block mb-2">
-                      Bank Name
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      placeholder="e.g. Standard Bank, FNB"
-                      value={bankNameInput}
-                      onChange={(e) => setBankNameInput(e.target.value)}
-                      className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3.5 text-sm text-white focus:outline-none focus:border-primary transition-colors font-semibold"
-                    />
-                  </div>
+                    {isHqManagedBank ? (
+                      <div className="p-3.5 rounded-xl border text-xs flex flex-col gap-1 bg-indigo-500/10 border-indigo-500/30 text-indigo-200">
+                        <span className="text-[10px] font-black uppercase tracking-wider block text-indigo-300">
+                          Managed by {hqBankInfo?.name || profile?.driverHqName || 'Transport HQ'}
+                        </span>
+                        <span className="text-[11px] opacity-85">
+                          Your Thursday ERP / CSV payouts use the shared banking details configured on your HQ Driver Portal. Only your HQ admin can edit these fields.
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="p-3.5 rounded-xl border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-amber-500/10 border-amber-500/30 text-amber-200">
+                        <div>
+                          <span className="text-[10px] font-black uppercase tracking-wider block">
+                            Payout Mode: Thursday ERP / CSV Weekly Payout
+                          </span>
+                          <span className="text-[11px] opacity-80">
+                            Compiled every Thursday at 23:59 CAT into the weekly EFT payout batch (less 5% platform fee on online &amp; COD deliveries).
+                          </span>
+                        </div>
+                      </div>
+                    )}
 
-                  <div>
-                    <label className="text-[10px] font-black uppercase tracking-widest text-white/40 block mb-2">
-                      Account Holder Name
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      placeholder="e.g. John Doe"
-                      value={accountHolderInput}
-                      onChange={(e) => setAccountHolderInput(e.target.value)}
-                      className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3.5 text-sm text-white focus:outline-none focus:border-primary transition-colors font-semibold"
-                    />
-                  </div>
-                </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div>
+                        <label className="text-[10px] font-black uppercase tracking-widest text-white/40 block mb-2">
+                          Bank Name
+                        </label>
+                        <input
+                          type="text"
+                          required={!isHqManagedBank}
+                          disabled={isHqManagedBank}
+                          placeholder={isHqManagedBank ? 'Set on HQ Portal' : 'e.g. Standard Bank, FNB'}
+                          value={displayedBankName}
+                          onChange={(e) => setBankNameInput(e.target.value)}
+                          className={cn(
+                            "w-full border rounded-xl px-4 py-3.5 text-sm font-semibold focus:outline-none transition-colors",
+                            isHqManagedBank
+                              ? "bg-white/[0.02] border-white/5 text-white/60 cursor-not-allowed"
+                              : "bg-white/5 border-white/10 text-white focus:border-primary"
+                          )}
+                        />
+                      </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div>
-                    <label className="text-[10px] font-black uppercase tracking-widest text-white/40 block mb-2">
-                      Account Number
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      placeholder="e.g. 123456789"
-                      value={accountNumberInput}
-                      onChange={(e) => setAccountNumberInput(e.target.value)}
-                      className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3.5 text-sm text-white focus:outline-none focus:border-primary transition-colors font-semibold"
-                    />
-                  </div>
+                      <div>
+                        <label className="text-[10px] font-black uppercase tracking-widest text-white/40 block mb-2">
+                          Account Holder Name
+                        </label>
+                        <input
+                          type="text"
+                          required={!isHqManagedBank}
+                          disabled={isHqManagedBank}
+                          placeholder={isHqManagedBank ? 'Set on HQ Portal' : 'e.g. John Doe'}
+                          value={displayedAccountHolder}
+                          onChange={(e) => setAccountHolderInput(e.target.value)}
+                          className={cn(
+                            "w-full border rounded-xl px-4 py-3.5 text-sm font-semibold focus:outline-none transition-colors",
+                            isHqManagedBank
+                              ? "bg-white/[0.02] border-white/5 text-white/60 cursor-not-allowed"
+                              : "bg-white/5 border-white/10 text-white focus:border-primary"
+                          )}
+                        />
+                      </div>
+                    </div>
 
-                  <div>
-                    <label className="text-[10px] font-black uppercase tracking-widest text-white/40 block mb-2">
-                      Branch Code (Optional)
-                    </label>
-                    <input
-                      type="text"
-                      placeholder="e.g. 250655"
-                      value={branchCodeInput}
-                      onChange={(e) => setBranchCodeInput(e.target.value)}
-                      className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3.5 text-sm text-white focus:outline-none focus:border-primary transition-colors font-semibold"
-                    />
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div>
+                        <label className="text-[10px] font-black uppercase tracking-widest text-white/40 block mb-2">
+                          Account Number
+                        </label>
+                        <input
+                          type="text"
+                          required={!isHqManagedBank}
+                          disabled={isHqManagedBank}
+                          placeholder={isHqManagedBank ? 'Set on HQ Portal' : 'e.g. 123456789'}
+                          value={displayedAccountNumber}
+                          onChange={(e) => setAccountNumberInput(e.target.value)}
+                          className={cn(
+                            "w-full border rounded-xl px-4 py-3.5 text-sm font-semibold focus:outline-none transition-colors",
+                            isHqManagedBank
+                              ? "bg-white/[0.02] border-white/5 text-white/60 cursor-not-allowed"
+                              : "bg-white/5 border-white/10 text-white focus:border-primary"
+                          )}
+                        />
+                      </div>
+
+                      <div>
+                        <label className="text-[10px] font-black uppercase tracking-widest text-white/40 block mb-2">
+                          Branch Code (Optional)
+                        </label>
+                        <input
+                          type="text"
+                          disabled={isHqManagedBank}
+                          placeholder={isHqManagedBank ? 'Set on HQ Portal' : 'e.g. 250655'}
+                          value={displayedBranchCode}
+                          onChange={(e) => setBranchCodeInput(e.target.value)}
+                          className={cn(
+                            "w-full border rounded-xl px-4 py-3.5 text-sm font-semibold focus:outline-none transition-colors",
+                            isHqManagedBank
+                              ? "bg-white/[0.02] border-white/5 text-white/60 cursor-not-allowed"
+                              : "bg-white/5 border-white/10 text-white focus:border-primary"
+                          )}
+                        />
+                      </div>
+                    </div>
                   </div>
-                </div>
-              </div>
+                );
+              })()}
 
               {/* Submit button */}
               <div className="pt-4 border-t border-white/5">

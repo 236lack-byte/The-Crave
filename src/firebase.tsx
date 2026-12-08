@@ -34,7 +34,7 @@ import {
 } from 'firebase/firestore';
 import { initializeApp } from 'firebase/app';
 import { getStorage } from 'firebase/storage';
-import { UserProfile, UserRole, AuthorizedUser } from './types';
+import { UserProfile, UserRole, AuthorizedUser, DriverHq } from './types';
 
 import firebaseConfig from '../firebase-applet-config.json';
 
@@ -157,6 +157,7 @@ interface AuthContextType {
   isAdminJunior: boolean;
   isAdminSenior: boolean;
   isDriver: boolean;
+  isDriverHq: boolean;
   isRestaurant: boolean;
   isFranchise: boolean;
   isAccountant: boolean;
@@ -482,6 +483,81 @@ export function hasPreviousLoginSession(): boolean {
   return false;
 }
 
+async function findAuthorizedUserDoc(rawEmail?: string | null): Promise<{ id: string; ref: ReturnType<typeof doc>; data: AuthorizedUser } | null> {
+  if (!rawEmail) return null;
+  const trimmed = rawEmail.trim();
+  const clean = trimmed.toLowerCase();
+  const candidates = Array.from(new Set([clean, trimmed, rawEmail].filter(Boolean)));
+
+  for (const cand of candidates) {
+    try {
+      const ref = doc(db, 'authorized_users', cand);
+      const snap = await getDoc(ref);
+      if (snap.exists()) {
+        return { id: snap.id, ref, data: snap.data() as AuthorizedUser };
+      }
+    } catch {}
+  }
+
+  for (const cand of candidates) {
+    try {
+      const q = query(collection(db, 'authorized_users'), where('email', '==', cand));
+      const snap = await getDocs(q);
+      if (!snap.empty) {
+        const d = snap.docs[0];
+        return { id: d.id, ref: d.ref, data: d.data() as AuthorizedUser };
+      }
+    } catch {}
+  }
+
+  return null;
+}
+
+async function hasPriorPortalVerification(
+  profileData?: Partial<UserProfile> | null,
+  authData?: Partial<AuthorizedUser> | null,
+  rawEmail?: string | null,
+  currentUid?: string
+): Promise<boolean> {
+  if (
+    Boolean(profileData?.accessCodeVerified) ||
+    Boolean(authData?.accessCodeVerified) ||
+    Boolean(profileData?.driverAgreementAccepted) ||
+    Boolean(profileData?.seniorAdminContractSigned) ||
+    Boolean(profileData?.isInHouseDriver)
+  ) {
+    return true;
+  }
+
+  if (authData?.restaurantId) {
+    try {
+      const restSnap = await getDoc(doc(db, 'restaurants', authData.restaurantId));
+      if (restSnap.exists() && Boolean(restSnap.data()?.contractAccepted)) {
+        return true;
+      }
+    } catch {}
+  }
+
+  if (rawEmail) {
+    const clean = rawEmail.trim().toLowerCase();
+    const emailCandidates = Array.from(new Set([clean, rawEmail.trim()].filter(Boolean)));
+    for (const em of emailCandidates) {
+      try {
+        const snap = await getDocs(query(collection(db, 'users'), where('email', '==', em)));
+        for (const d of snap.docs) {
+          if (currentUid && d.id === currentUid) continue;
+          const u = d.data() as UserProfile;
+          if (u.accessCodeVerified || u.driverAgreementAccepted || u.seniorAdminContractSigned || u.isInHouseDriver) {
+            return true;
+          }
+        }
+      } catch {}
+    }
+  }
+
+  return false;
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
@@ -653,25 +729,57 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                       await updateDoc(docRef, { role: 'owner', accessCodeVerified: true });
                     }
                   } else {
-                    let authSnap = await getDoc(doc(db, 'authorized_users', user.email));
-                    if (!authSnap.exists() && user.email.toLowerCase() !== user.email) {
-                      authSnap = await getDoc(doc(db, 'authorized_users', user.email.toLowerCase()));
-                    }
-                    if (authSnap.exists()) {
-                      const authData = authSnap.data() as AuthorizedUser;
+                    const authMatch = await findAuthorizedUserDoc(user.email);
+                    if (authMatch) {
+                      const authData = authMatch.data;
+                      const alreadyVerified = await hasPriorPortalVerification(profileData, authData, user.email, user.uid);
+                      const verifiedAtIso = profileData.accessCodeVerifiedAt || authData.accessCodeVerifiedAt || new Date().toISOString();
+
+                      // Backfill authorized_users so prior portal users stay verified across reloads, edits, and devices
+                      if (alreadyVerified && !authData.accessCodeVerified) {
+                        setDoc(authMatch.ref, {
+                          accessCodeVerified: true,
+                          accessCodeVerifiedAt: verifiedAtIso,
+                          accessCodeVerifiedUid: user.uid
+                        }, { merge: true }).catch(() => {});
+                      }
+
                       const matchesRole = profileData.role === authData.role;
                       const matchesRest = (profileData.restaurantId || null) === (authData.restaurantId || null);
                       const matchesContractor = (profileData.contractorId || null) === (authData.contractorId || null);
                       const expectedDriverPayoutMode = authData.role === 'driver' ? 'thursday_erp_csv' : null;
                       const matchesDriverPayoutMode = (profileData.driverPayoutMode || null) === expectedDriverPayoutMode;
+                      const expectedIsDriverHq = authData.role === 'driver' ? Boolean(authData.isDriverHq) : false;
+                      const matchesIsDriverHq = Boolean(profileData.isDriverHq) === expectedIsDriverHq;
+                      const expectedDriverHqId = authData.role === 'driver' ? (authData.driverHqId || null) : null;
+                      const matchesDriverHqId = (profileData.driverHqId || null) === expectedDriverHqId;
+                      const expectedDriverHqName = authData.role === 'driver' ? (authData.driverHqName || null) : null;
+                      const matchesDriverHqName = (profileData.driverHqName || null) === expectedDriverHqName;
+                      const expectedDriverHqEmail = authData.role === 'driver' ? (authData.driverHqEmail || null) : null;
+                      const matchesDriverHqEmail = (profileData.driverHqEmail || null) === expectedDriverHqEmail;
                       const hasLegacyDriverSubaccount =
                         authData.role === 'driver' && Boolean(profileData.paystackSubaccountCode);
+                      const needsVerifiedBackfillOnUser = alreadyVerified && !profileData.accessCodeVerified;
 
-                      if (!matchesRole || !matchesRest || !matchesContractor || !matchesDriverPayoutMode || hasLegacyDriverSubaccount) {
+                      if (
+                        !matchesRole ||
+                        !matchesRest ||
+                        !matchesContractor ||
+                        !matchesDriverPayoutMode ||
+                        !matchesIsDriverHq ||
+                        !matchesDriverHqId ||
+                        !matchesDriverHqName ||
+                        !matchesDriverHqEmail ||
+                        hasLegacyDriverSubaccount ||
+                        needsVerifiedBackfillOnUser
+                      ) {
                         const updates: any = {};
                         if (!matchesRole) {
                           updates.role = authData.role;
-                          updates.accessCodeVerified = false; // Reset on role change
+                        }
+                        if (alreadyVerified && !profileData.accessCodeVerified) {
+                          updates.accessCodeVerified = true;
+                          updates.accessCodeVerifiedAt = verifiedAtIso;
                         }
                         if (!matchesRest) {
                           updates.restaurantId = authData.restaurantId || null;
@@ -682,6 +790,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                         if (!matchesDriverPayoutMode) {
                           updates.driverPayoutMode = expectedDriverPayoutMode;
                         }
+                        if (!matchesIsDriverHq) {
+                          updates.isDriverHq = expectedIsDriverHq;
+                        }
+                        if (!matchesDriverHqId) {
+                          updates.driverHqId = expectedDriverHqId;
+                        }
+                        if (!matchesDriverHqName) {
+                          updates.driverHqName = expectedDriverHqName;
+                        }
+                        if (!matchesDriverHqEmail) {
+                          updates.driverHqEmail = expectedDriverHqEmail;
+                        }
                         if (hasLegacyDriverSubaccount || !matchesDriverPayoutMode) {
                           updates.paystackSubaccountCode = null;
                           updates.paystackSubaccountVerified = null;
@@ -691,9 +811,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                           updates.paystackSubaccountAccountName = null;
                           updates.paystackSubaccountCheckedAt = null;
                         }
-                        
+
                         await updateDoc(docRef, updates);
-                        
+
                         // Also support immediate address syncing to restaurant if the user has an address
                         if (authData.restaurantId && profileData.location?.address) {
                           try {
@@ -707,6 +827,58 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                           }
                         }
                       }
+
+                      // Sync HQ adminUid or pull HQ bank details for HQ-registered drivers
+                      if (authData.role === 'driver' && authData.driverHqId) {
+                        try {
+                          const hqRef = doc(db, 'driver_hqs', authData.driverHqId);
+                          if (authData.isDriverHq) {
+                            await setDoc(hqRef, {
+                              id: authData.driverHqId,
+                              name: authData.driverHqName || profileData.driverHqName || profileData.firstName || 'Transport HQ',
+                              adminUid: user.uid,
+                              adminEmail: (user.email || '').toLowerCase(),
+                              isActive: true,
+                              updatedAt: new Date().toISOString()
+                            }, { merge: true });
+                          } else {
+                            const hqSnap = await getDoc(hqRef);
+                            if (hqSnap.exists()) {
+                              const hqData = hqSnap.data() as DriverHq;
+                              if (
+                                (hqData.bankName || '') !== (profileData.bankName || '') ||
+                                (hqData.accountHolder || '') !== (profileData.accountHolder || '') ||
+                                (hqData.accountNumber || '') !== (profileData.accountNumber || '') ||
+                                (hqData.branchCode || '') !== (profileData.branchCode || '')
+                              ) {
+                                await updateDoc(docRef, {
+                                  bankName: hqData.bankName || '',
+                                  accountHolder: hqData.accountHolder || '',
+                                  accountNumber: hqData.accountNumber || '',
+                                  branchCode: hqData.branchCode || '',
+                                  ...(hqData.name && hqData.name !== profileData.driverHqName ? { driverHqName: hqData.name } : {})
+                                });
+                              }
+                            }
+                          }
+                        } catch (hqSyncErr) {
+                          console.warn('Error syncing HQ driver metadata:', hqSyncErr);
+                        }
+                      }
+                    } else if (profileData.role && profileData.role !== 'customer' && profileData.role !== 'owner') {
+                      // User was removed from authorized_users (Team Management) -> revoke role immediately
+                      await updateDoc(docRef, {
+                        role: 'customer',
+                        accessCodeVerified: false,
+                        restaurantId: null,
+                        contractorId: null,
+                        driverPayoutMode: null,
+                        isDriverHq: false,
+                        driverHqId: null,
+                        driverHqName: null,
+                        driverHqEmail: null,
+                        driverHqSuspended: false
+                      });
                     }
                   }
                 } catch (authErr) {
@@ -722,8 +894,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               let existingData: UserProfile | null = null;
               if (user.email) {
                 try {
-                  const q = query(collection(db, 'users'), where('email', '==', user.email));
-                  const querySnap = await getDocs(q);
+                  const cleanEmail = user.email.trim().toLowerCase();
+                  let querySnap = await getDocs(query(collection(db, 'users'), where('email', '==', user.email)));
+                  if (querySnap.empty && cleanEmail !== user.email) {
+                    querySnap = await getDocs(query(collection(db, 'users'), where('email', '==', cleanEmail)));
+                  }
                   
                   if (!querySnap.empty) {
                     // Migrate
@@ -745,19 +920,49 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                 let restaurantId: string | null = null;
                 let contractorId: string | null = null;
                 let driverAuthExtras: Partial<UserProfile> = {};
+                let authVerified = false;
                 if (user.email && !isSystemOwnerEmail(user.email)) {
                   try {
-                    let authSnap = await getDoc(doc(db, 'authorized_users', user.email));
-                    if (!authSnap.exists() && user.email.toLowerCase() !== user.email) {
-                      authSnap = await getDoc(doc(db, 'authorized_users', user.email.toLowerCase()));
-                    }
-                    if (authSnap.exists()) {
-                      const authData = authSnap.data() as AuthorizedUser;
+                    const authMatch = await findAuthorizedUserDoc(user.email);
+                    if (authMatch) {
+                      const authData = authMatch.data;
                       role = authData.role;
                       restaurantId = authData.restaurantId || null;
                       contractorId = authData.contractorId || null;
+                      authVerified = await hasPriorPortalVerification(null, authData, user.email, user.uid);
+                      if (authVerified && !authData.accessCodeVerified) {
+                        setDoc(authMatch.ref, {
+                          accessCodeVerified: true,
+                          accessCodeVerifiedAt: authData.accessCodeVerifiedAt || new Date().toISOString(),
+                          accessCodeVerifiedUid: user.uid
+                        }, { merge: true }).catch(() => {});
+                      }
                       if (authData.role === 'driver') {
                         driverAuthExtras.driverPayoutMode = 'thursday_erp_csv';
+                        if (authData.isDriverHq) {
+                          driverAuthExtras.isDriverHq = true;
+                        }
+                        if (authData.driverHqId) {
+                          driverAuthExtras.driverHqId = authData.driverHqId;
+                        }
+                        if (authData.driverHqName) {
+                          driverAuthExtras.driverHqName = authData.driverHqName;
+                        }
+                        if (authData.driverHqEmail) {
+                          driverAuthExtras.driverHqEmail = authData.driverHqEmail;
+                        }
+                        if (authData.driverHqId && !authData.isDriverHq) {
+                          try {
+                            const hqSnap = await getDoc(doc(db, 'driver_hqs', authData.driverHqId));
+                            if (hqSnap.exists()) {
+                              const hqData = hqSnap.data() as DriverHq;
+                              if (hqData.bankName) driverAuthExtras.bankName = hqData.bankName;
+                              if (hqData.accountHolder) driverAuthExtras.accountHolder = hqData.accountHolder;
+                              if (hqData.accountNumber) driverAuthExtras.accountNumber = hqData.accountNumber;
+                              if (hqData.branchCode) driverAuthExtras.branchCode = hqData.branchCode;
+                            }
+                          } catch {}
+                        }
                       }
                     }
                   } catch (authErr) {
@@ -779,7 +984,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                   ...(restaurantId ? { restaurantId } : {}),
                   ...(contractorId ? { contractorId } : {}),
                   ...driverAuthExtras,
-                  accessCodeVerified: isSystemOwnerEmail(user.email),
+                  accessCodeVerified: isSystemOwnerEmail(user.email) || authVerified,
                   craveCredits: isReviewer ? 1000 : 0,
                   isTestAccount: isReviewer,
                   hasClaimedWelcomeCredits: true,
@@ -797,13 +1002,36 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               } else {
                 // Register existing user in anti-abuse registry
                 registerClaimedUser(user.uid, user.email || '').catch(() => {});
-                if (!existingData.hasClaimedWelcomeCredits) {
-                  const updatedWithFlag = { ...existingData, hasClaimedWelcomeCredits: true };
-                  setProfile(updatedWithFlag);
-                  updateDoc(docRef, { hasClaimedWelcomeCredits: true }).catch(() => {});
-                } else {
-                  setProfile(existingData);
+                let finalMigrated = { ...existingData };
+                if (!finalMigrated.hasClaimedWelcomeCredits) {
+                  finalMigrated.hasClaimedWelcomeCredits = true;
                 }
+                try {
+                  const authMatch = await findAuthorizedUserDoc(user.email);
+                  const alreadyVerified = await hasPriorPortalVerification(finalMigrated, authMatch?.data, user.email, user.uid);
+                  if (alreadyVerified) {
+                    const verifiedAtIso = finalMigrated.accessCodeVerifiedAt || authMatch?.data?.accessCodeVerifiedAt || new Date().toISOString();
+                    if (!finalMigrated.accessCodeVerified) {
+                      finalMigrated.accessCodeVerified = true;
+                      finalMigrated.accessCodeVerifiedAt = verifiedAtIso;
+                    }
+                    if (authMatch && !authMatch.data.accessCodeVerified) {
+                      setDoc(authMatch.ref, {
+                        accessCodeVerified: true,
+                        accessCodeVerifiedAt: verifiedAtIso,
+                        accessCodeVerifiedUid: user.uid
+                      }, { merge: true }).catch(() => {});
+                    }
+                  }
+                } catch {}
+                setProfile(finalMigrated);
+                updateDoc(docRef, {
+                  ...(finalMigrated.hasClaimedWelcomeCredits ? { hasClaimedWelcomeCredits: true } : {}),
+                  ...(finalMigrated.accessCodeVerified ? {
+                    accessCodeVerified: true,
+                    accessCodeVerifiedAt: finalMigrated.accessCodeVerifiedAt || new Date().toISOString()
+                  } : {})
+                }).catch(() => {});
               }
               setProfileLoading(false);
               setLoading(false);
@@ -1218,23 +1446,50 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const verifyAccessCode = async (code: string) => {
     if (!user || !user.email) return false;
+    const cleanCode = String(code || '').trim();
+    if (!cleanCode) return false;
     
     try {
-      let authSnap = await getDoc(doc(db, 'authorized_users', user.email));
-      if (!authSnap.exists() && user.email.toLowerCase() !== user.email) {
-        authSnap = await getDoc(doc(db, 'authorized_users', user.email.toLowerCase()));
-      }
+      const authMatch = await findAuthorizedUserDoc(user.email);
       
-      if (authSnap.exists()) {
-        const authData = authSnap.data() as AuthorizedUser;
-        if (authData.accessCode === code) {
+      if (authMatch) {
+        const authData = authMatch.data;
+        if (String(authData.accessCode || '').trim() === cleanCode) {
+          const nowIso = new Date().toISOString();
           const profileRef = doc(db, 'users', user.uid);
-          await updateDoc(profileRef, {
+          const verifyUpdates: Record<string, any> = {
             role: authData.role,
             restaurantId: authData.restaurantId || null,
             contractorId: authData.contractorId || null,
-            accessCodeVerified: true
-          });
+            accessCodeVerified: true,
+            accessCodeVerifiedAt: nowIso
+          };
+          if (authData.role === 'driver') {
+            verifyUpdates.driverPayoutMode = 'thursday_erp_csv';
+            verifyUpdates.isDriverHq = Boolean(authData.isDriverHq);
+            verifyUpdates.driverHqId = authData.driverHqId || null;
+            verifyUpdates.driverHqName = authData.driverHqName || null;
+            verifyUpdates.driverHqEmail = authData.driverHqEmail || null;
+          }
+          await setDoc(profileRef, verifyUpdates, { merge: true });
+          await setDoc(authMatch.ref, {
+            accessCodeVerified: true,
+            accessCodeVerifiedAt: nowIso,
+            accessCodeVerifiedUid: user.uid
+          }, { merge: true }).catch(() => {});
+
+          setProfile((prev) => (prev ? ({ ...prev, ...verifyUpdates } as UserProfile) : prev));
+
+          if (authData.role === 'driver' && authData.isDriverHq && authData.driverHqId) {
+            setDoc(doc(db, 'driver_hqs', authData.driverHqId), {
+              id: authData.driverHqId,
+              name: authData.driverHqName || 'Transport HQ',
+              adminUid: user.uid,
+              adminEmail: (user.email || '').toLowerCase(),
+              isActive: true,
+              updatedAt: nowIso
+            }, { merge: true }).catch(() => {});
+          }
           return true;
         }
       }
@@ -1250,12 +1505,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const isAdminSenior = role === 'admin_senior' || role === 'admin' || role === 'owner' || isOwner;
   const isAdminJunior = role === 'admin_junior' || isAdminSenior;
   const isAdmin = isAdminJunior;
-  const isDriver = role === 'driver' || isAdmin;
+  const isDriverHq = Boolean((role === 'driver' && profile?.isDriverHq) || isAdmin);
+  const isDriver = (role === 'driver' && !profile?.isDriverHq) || isAdmin;
   const isRestaurant = role === 'restaurant' || isAdmin;
   const isFranchise = role === 'franchise' || isAdmin;
   const isAccountant = role === 'accountant' || isAdminSenior;
   const isRentalContractor = role === 'rental_contractor' || isAdmin;
-  const needsVerification = !!(role && (role === 'admin_junior' || role === 'admin_senior' || role === 'driver' || role === 'admin' || role === 'restaurant' || role === 'franchise' || role === 'accountant' || role === 'rental_contractor') && !profile?.accessCodeVerified && !isOwner);
+  const needsVerification = !!(
+    role &&
+    role !== 'owner' &&
+    (role === 'admin_junior' || role === 'admin_senior' || role === 'driver' || role === 'admin' || role === 'restaurant' || role === 'franchise' || role === 'accountant' || role === 'rental_contractor') &&
+    !profile?.accessCodeVerified &&
+    !profile?.driverAgreementAccepted &&
+    !profile?.seniorAdminContractSigned &&
+    !profile?.isInHouseDriver &&
+    !isOwner
+  );
 
   const contextLoading = loading || profileLoading || nativeAuthBusy || !authReady;
   const contextAuthChecking = authChecking || nativeAuthBusy || !authReady || (Boolean(user) && profileLoading);
@@ -1276,7 +1541,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       isAdmin, 
       isAdminJunior,
       isAdminSenior,
-      isDriver, 
+      isDriver,
+      isDriverHq,
       isRestaurant,
       isFranchise,
       isAccountant,
@@ -1306,7 +1572,7 @@ export function getRoleLandingRoute(profile: UserProfile | null | undefined, isO
     return '/restaurant';
   }
   if (role === 'driver') {
-    return '/driver';
+    return profile.isDriverHq ? '/driver-hq' : '/driver';
   }
   if (role === 'rental_contractor') {
     return '/rental-portal';

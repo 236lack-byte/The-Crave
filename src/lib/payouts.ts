@@ -1,4 +1,5 @@
 import { Order } from '../types';
+import { toDate } from './utils';
 
 export interface DeliveryPricingConfig {
   deliveryBaseFee?: number;
@@ -16,6 +17,7 @@ export interface DeliveryRun {
   timeEnd: string;
   // Transparency breakdown fields
   basePayout: number;
+  batchBasePlatformShare?: number;
   smallOrderDeduction: number;
   smallOrderBonus?: number;
   premiumBonus?: number;
@@ -39,6 +41,14 @@ export const DRIVER_TIP_SHARE_RATE = 0.85;
 export const PLATFORM_DRIVER_DELIVERY_COMMISSION_RATE = 0.05; // 5% platform cut on driver delivery fee earnings
 export const DRIVER_DELIVERY_PAYOUT_SHARE_RATE = 0.95; // 95% paid out to platform driver
 export const IN_HOUSE_DELIVERY_FEE_THRESHOLD = 10; // R10 threshold above which in-house delivery fees also incur 5% platform fee
+export const BATCHED_DRIVER_BASE_FEE = 20; // Drivers earn R20 base fee per order on batched runs; remaining base fee (e.g. R5) goes to Platform
+
+export function isOrderBatched(
+  order: Partial<Order> & { is_batched?: boolean },
+  runOrdersCount: number = 1
+): boolean {
+  return Boolean(order?.is_batched === true || order?.batchId || runOrdersCount > 1);
+}
 
 /**
  * Calculates the platform's 5% commission on a driver's gross delivery earnings.
@@ -207,25 +217,36 @@ export function resolveEffectiveDeliveryRates(
 /**
  * Calculates gross & net (95%) driver delivery earnings for a single order using the
  * Owner Portal Delivery & Logistical Pricing Configuration:
- * - Distance <= 3 km: OSM Base Fee
+ * - Unbatched Distance <= 3 km: OSM Base Fee
+ * - Batched orders: Driver base fee is capped at R20.00 per order; the difference from the
+ *   customer base fee (e.g., R5.00 on a R25 base) is retained directly by the platform.
  * - Distance > 3 km: Base Fee + ((Distance - 3) * Per KM Rate)
- * - Distance unavailable: Standard Fallback Flat Fee
- * - Platform retains 5% of gross driver delivery earnings; driver receives 95%.
+ * - Distance unavailable: Standard Fallback Flat Fee (capped at R20 if batched)
+ * - Platform retains 5% of gross driver delivery earnings (+ R5 batched base fee retention); driver receives 95%.
  */
 export function calculateOrderDeliveryEarningsFromPricing(
-  order: Pick<Order, 'osmDistance' | 'deliveryFee' | 'pickupLocation' | 'location'>,
-  pricingOrPerKm?: number | DeliveryPricingConfig
+  order: Pick<Order, 'osmDistance' | 'deliveryFee' | 'pickupLocation' | 'location'> & {
+    batchId?: string | null;
+    is_batched?: boolean;
+  },
+  pricingOrPerKm?: number | DeliveryPricingConfig,
+  options?: { isBatched?: boolean }
 ): {
+  unbatchedBaseFee: number;
   baseFee: number;
+  batchBasePlatformShare: number;
   extraDistancePayout: number;
   grossDelivery: number;
   platformFee: number;
+  totalPlatformDeliveryShare: number;
   netDelivery: number;
   distanceKm: number;
   usedFallback: boolean;
+  isBatched: boolean;
 } {
   const pricing = normalizePricingConfig(pricingOrPerKm);
   const rates = resolveEffectiveDeliveryRates(pricing, order.deliveryFee);
+  const isBatched = options?.isBatched ?? isOrderBatched(order);
 
   const osmDist = Number(order.osmDistance || 0);
   const hasValidCoords =
@@ -244,41 +265,204 @@ export function calculateOrderDeliveryEarningsFromPricing(
       : 0;
   const distanceKm = osmDist > 0 ? osmDist : straightEstimatedKm;
 
-  let baseFee = 0;
+  let unbatchedBaseFee = 0;
   let extraDistancePayout = 0;
   let usedFallback = false;
 
   if (distanceKm > 0) {
-    baseFee = rates.baseFee;
+    unbatchedBaseFee = rates.baseFee;
     extraDistancePayout = Math.max(0, distanceKm - 3) * rates.perKmRate;
   } else {
     usedFallback = true;
-    baseFee = rates.fallbackFee;
+    unbatchedBaseFee = rates.fallbackFee;
     extraDistancePayout = 0;
   }
 
+  const baseFee = isBatched ? Math.min(unbatchedBaseFee, BATCHED_DRIVER_BASE_FEE) : unbatchedBaseFee;
+  const batchBasePlatformShare = isBatched
+    ? Math.max(0, Math.round((unbatchedBaseFee - baseFee) * 100) / 100)
+    : 0;
+
   const grossDelivery = Math.round((baseFee + extraDistancePayout) * 100) / 100;
   const platformFee = calculatePlatformDriverDeliveryFee(grossDelivery);
+  const totalPlatformDeliveryShare = Math.round((batchBasePlatformShare + platformFee) * 100) / 100;
   const netDelivery = Math.round((grossDelivery - platformFee) * 100) / 100;
 
   return {
+    unbatchedBaseFee: Math.round(unbatchedBaseFee * 100) / 100,
     baseFee: Math.round(baseFee * 100) / 100,
+    batchBasePlatformShare,
     extraDistancePayout: Math.round(extraDistancePayout * 100) / 100,
     grossDelivery,
     platformFee,
+    totalPlatformDeliveryShare,
     netDelivery,
     distanceKm: Math.round(distanceKm * 100) / 100,
     usedFallback,
+    isBatched,
   };
 }
 
 /**
  * 2. Payout & Delivery Run Tracking
  * Platform drivers are paid directly from the Owner Portal Delivery & Logistical Pricing
- * Configuration (OSM Base Fee <= 3km, Base Fee + ((Distance - 3) * Per KM Rate) > 3km,
+ * Configuration (OSM Base Fee <= 3km or R20.00 base on batched orders, Base Fee + ((Distance - 3) * Per KM Rate) > 3km,
  * or Standard Fallback Flat Fee when distance is unavailable), less a 5% platform fee
- * (driver keeps 95% of delivery earnings + 85% of customer tips).
+ * (driver keeps 95% of delivery earnings + 85% of customer tips; platform retains R5 base fee difference on batched orders).
  */
+export const CAT_UTC_OFFSET_MS = 2 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const WEEK_MS = 7 * DAY_MS;
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function getOrdinalDay(day: number): string {
+  const mod100 = day % 100;
+  if (mod100 >= 11 && mod100 <= 13) return `${day}th`;
+  switch (day % 10) {
+    case 1: return `${day}st`;
+    case 2: return `${day}nd`;
+    case 3: return `${day}rd`;
+    default: return `${day}th`;
+  }
+}
+
+export interface DriverPayoutCycle {
+  id: string; // CAT YYYY-MM-DD of Friday start date, e.g. '2026-12-04'
+  startMs: number; // Friday 00:00:00.000 CAT in UTC ms
+  exclusiveEndMs: number; // Next Friday 00:00:00.000 CAT in UTC ms
+  thursdayCutoffMs: number; // Thursday 23:59:00.000 CAT in UTC ms
+  endMs: number; // Thursday 23:59:59.999 CAT in UTC ms
+  label: string; // e.g. 'Dec 4th Fri - 10th Thu'
+  shortRangeLabel: string; // e.g. 'Fri 4 Dec 00:00 – Thu 10 Dec 23:59 CAT'
+  isCurrent: boolean;
+}
+
+export function isRealPlatformDeliveredOrder(o: Order): boolean {
+  return (
+    o.status === 'delivered' &&
+    o.driverType !== 'in_house' &&
+    !o.isCollection &&
+    o.orderType !== 'collection' &&
+    !o.isTestOrder &&
+    !o.isTestPayment &&
+    o.paymentMode !== 'test' &&
+    o.paystackGatewayMode !== 'test' &&
+    o.paystackDomain !== 'test' &&
+    !o.paystackPublicKey?.trim().startsWith('pk_test_') &&
+    o.restaurantName?.trim().toUpperCase() !== 'THE CRAVE' &&
+    o.restaurantId !== 'the_crave' &&
+    o.restaurantId !== 'the-crave' &&
+    o.customerEmail?.toLowerCase() !== 'appreview@thecrave.co.za'
+  );
+}
+
+export function getOrderDeliveryTimestampMs(
+  order: Pick<Order, 'deliveredAt' | 'createdAt'> & { updatedAt?: any }
+): number {
+  const parsed = toDate(order.deliveredAt) || toDate((order as any).updatedAt) || toDate(order.createdAt);
+  return parsed ? parsed.getTime() : 0;
+}
+
+function getCycleStartUtcMsForTimestamp(utcMs: number): number {
+  const cat = new Date(utcMs + CAT_UTC_OFFSET_MS);
+  const catYear = cat.getUTCFullYear();
+  const catMonth = cat.getUTCMonth();
+  const catDayOfMonth = cat.getUTCDate();
+  const catDayOfWeek = cat.getUTCDay(); // 0=Sun..6=Sat
+  const daysSinceFriday = (catDayOfWeek + 2) % 7; // Fri=0, Sat=1, ..., Thu=6
+  return Date.UTC(catYear, catMonth, catDayOfMonth - daysSinceFriday, 0, 0, 0, 0) - CAT_UTC_OFFSET_MS;
+}
+
+function buildCycleFromStartUtcMs(startMs: number, currentCycleStartMs: number): DriverPayoutCycle {
+  const exclusiveEndMs = startMs + WEEK_MS;
+  const endMs = exclusiveEndMs - 1;
+  const thursdayCutoffMs = exclusiveEndMs - 60 * 1000;
+
+  const startCat = new Date(startMs + CAT_UTC_OFFSET_MS);
+  const endCat = new Date(endMs + CAT_UTC_OFFSET_MS);
+  const nowCat = new Date(currentCycleStartMs + CAT_UTC_OFFSET_MS);
+
+  const sYear = startCat.getUTCFullYear();
+  const sMonth = SHORT_MONTHS[startCat.getUTCMonth()];
+  const sDay = startCat.getUTCDate();
+
+  const eYear = endCat.getUTCFullYear();
+  const eMonth = SHORT_MONTHS[endCat.getUTCMonth()];
+  const eDay = endCat.getUTCDate();
+
+  const currentYear = nowCat.getUTCFullYear();
+  const id = `${sYear}-${String(startCat.getUTCMonth() + 1).padStart(2, '0')}-${String(sDay).padStart(2, '0')}`;
+  const yearSuffix = eYear !== currentYear || sYear !== currentYear ? ` ${eYear}` : '';
+  const label =
+    sMonth === eMonth && sYear === eYear
+      ? `${sMonth} ${getOrdinalDay(sDay)} Fri - ${getOrdinalDay(eDay)} Thu${yearSuffix}`
+      : `${sMonth} ${getOrdinalDay(sDay)} Fri - ${eMonth} ${getOrdinalDay(eDay)} Thu${yearSuffix}`;
+
+  const shortRangeLabel = `Fri ${sDay} ${sMonth} 00:00 – Thu ${eDay} ${eMonth} 23:59 CAT`;
+
+  return {
+    id,
+    startMs,
+    exclusiveEndMs,
+    thursdayCutoffMs,
+    endMs,
+    label,
+    shortRangeLabel,
+    isCurrent: startMs === currentCycleStartMs,
+  };
+}
+
+export function getPayoutCycleForTimestamp(
+  timestampMs: number,
+  referenceNowMs: number = Date.now()
+): DriverPayoutCycle {
+  const currentStartMs = getCycleStartUtcMsForTimestamp(referenceNowMs);
+  const targetStartMs = getCycleStartUtcMsForTimestamp(timestampMs);
+  return buildCycleFromStartUtcMs(targetStartMs, currentStartMs);
+}
+
+export function buildDriverPayoutCycles(
+  orders: Order[],
+  referenceNowMs: number = Date.now(),
+  minWeeksBack: number = 8
+): DriverPayoutCycle[] {
+  const currentStartMs = getCycleStartUtcMsForTimestamp(referenceNowMs);
+  const minValidMs = Date.UTC(2020, 0, 1);
+  let earliestStartMs = currentStartMs - Math.max(0, minWeeksBack - 1) * WEEK_MS;
+
+  for (const o of orders) {
+    if (!o.driverId || !isRealPlatformDeliveredOrder(o)) continue;
+    const ts = getOrderDeliveryTimestampMs(o);
+    if (ts >= minValidMs && ts < currentStartMs + WEEK_MS) {
+      const cycleStart = getCycleStartUtcMsForTimestamp(ts);
+      if (cycleStart < earliestStartMs) {
+        earliestStartMs = cycleStart;
+      }
+    }
+  }
+
+  const maxHistoryStartMs = currentStartMs - 103 * WEEK_MS;
+  if (earliestStartMs < maxHistoryStartMs) {
+    earliestStartMs = maxHistoryStartMs;
+  }
+
+  const cycles: DriverPayoutCycle[] = [];
+  for (let startMs = currentStartMs; startMs >= earliestStartMs; startMs -= WEEK_MS) {
+    cycles.push(buildCycleFromStartUtcMs(startMs, currentStartMs));
+  }
+  return cycles;
+}
+
+export function filterOrdersByPayoutCycle(
+  orders: Order[],
+  cycle: Pick<DriverPayoutCycle, 'startMs' | 'exclusiveEndMs'>
+): Order[] {
+  return orders.filter((o) => {
+    const ts = getOrderDeliveryTimestampMs(o);
+    return ts >= cycle.startMs && ts < cycle.exclusiveEndMs;
+  });
+}
+
 export function groupDriverOrders(
   orders: Order[],
   driverId: string,
@@ -286,21 +470,7 @@ export function groupDriverOrders(
 ): DeliveryRun[] {
   // Filter for real platform-fleet deliveries completed by this driver (exclude in-house, collection, test, and sandbox orders)
   const driverOrders = orders.filter(
-    (o) => o.driverId === driverId && 
-      o.status === 'delivered' && 
-      o.driverType !== 'in_house' &&
-      !o.isCollection &&
-      o.orderType !== 'collection' &&
-      !o.isTestOrder && 
-      !o.isTestPayment && 
-      o.paymentMode !== 'test' && 
-      o.paystackGatewayMode !== 'test' &&
-      o.paystackDomain !== 'test' &&
-      !o.paystackPublicKey?.trim().startsWith('pk_test_') &&
-      o.restaurantName?.trim().toUpperCase() !== 'THE CRAVE' &&
-      o.restaurantId !== 'the_crave' &&
-      o.restaurantId !== 'the-crave' &&
-      o.customerEmail?.toLowerCase() !== 'appreview@thecrave.co.za'
+    (o) => o.driverId === driverId && isRealPlatformDeliveredOrder(o)
   );
 
   const runs: DeliveryRun[] = [];
@@ -355,6 +525,7 @@ function createDeliveryRun(
   const n = orders.length;
 
   let basePayout = 0;
+  let batchBasePlatformShare = 0;
   let smallOrderDeduction = 0;
   let smallOrderBonus = 0;
   let premiumBonus = 0;
@@ -372,16 +543,20 @@ function createDeliveryRun(
 
   if (n > 0) {
     // 1. Compute delivery earnings per order directly from Owner Portal Delivery & Logistical Pricing Configuration.
+    //    - Unbatched orders: full OSM base fee (e.g. R25). Batched orders: R20 driver base fee (R5 base share to platform).
     //    - Online orders: driver earns 95% of delivery fee (+ 85% tip) via Thursday ERP/CSV payout.
-    //    - Cash on Delivery (COD) orders: driver already kept 100% of delivery fee (+ 85% tip) in cash from the customer,
-    //      so the platform deducts the 5% platform logistics cut from what the platform owes the driver for online deliveries.
+    //    - Cash on Delivery (COD) orders: driver already kept 100% of customer delivery fee in cash,
+    //      so the platform deducts the 5% logistics cut + any R5 batched base fee retention from online deliveries.
     let customerTips = 0;
     for (const order of orders) {
-      const calc = calculateOrderDeliveryEarningsFromPricing(order, pricingOrPerKm);
+      const calc = calculateOrderDeliveryEarningsFromPricing(order, pricingOrPerKm, {
+        isBatched: isOrderBatched(order, n),
+      });
       const isCodOrder = order.paymentMethod === 'cod' || order.isCod === true;
+      batchBasePlatformShare += calc.batchBasePlatformShare;
       if (isCodOrder) {
         codOrdersCount += 1;
-        codPlatformDeduction += calc.platformFee;
+        codPlatformDeduction += calc.totalPlatformDeliveryShare;
       } else {
         onlineOrdersCount += 1;
         basePayout += calc.baseFee;
@@ -425,6 +600,7 @@ function createDeliveryRun(
     platformFee = calculatePlatformDriverDeliveryFee(grossDeliveryEarnings);
     netDeliveryEarnings = Math.round((grossDeliveryEarnings - platformFee) * 100) / 100;
     codPlatformDeduction = Math.round(codPlatformDeduction * 100) / 100;
+    batchBasePlatformShare = Math.round(batchBasePlatformShare * 100) / 100;
 
     // 4. Paystack processing fee (Drivers are excluded; split 65% platform / 35% restaurant)
     for (const order of orders) {
@@ -435,7 +611,7 @@ function createDeliveryRun(
     }
     paystackFeeShare = 0;
 
-    // Final net run payout = (95% online delivery fees + 85% online tips) - (5% COD platform deductions)
+    // Final net run payout = (95% online delivery fees + 85% online tips) - (COD platform deductions)
     payout = Math.round((netDeliveryEarnings + customerTips - codPlatformDeduction) * 100) / 100;
 
     basePayout = Math.round(basePayout * 100) / 100;
@@ -457,6 +633,7 @@ function createDeliveryRun(
       timeStart: minTime ? new Date(minTime).toISOString() : new Date().toISOString(),
       timeEnd: maxTime ? new Date(maxTime).toISOString() : new Date().toISOString(),
       basePayout,
+      batchBasePlatformShare,
       smallOrderDeduction,
       smallOrderBonus,
       premiumBonus,
@@ -483,6 +660,7 @@ function createDeliveryRun(
     timeStart: new Date(minTime).toISOString(),
     timeEnd: new Date(maxTime).toISOString(),
     basePayout,
+    batchBasePlatformShare,
     smallOrderDeduction,
     smallOrderBonus,
     premiumBonus,
@@ -506,8 +684,14 @@ export function calculateDriverDue(
 ) {
   const runs = groupDriverOrders(orders, driverId, pricingOrPerKm);
   const unpaidRuns = runs.filter((r) => !r.isPaid);
+  const paidRuns = runs.filter((r) => r.isPaid);
   const rawNetDue = Math.round(unpaidRuns.reduce((sum, r) => sum + r.payout, 0) * 100) / 100;
   const totalDue = Math.max(0, rawNetDue);
+  const totalPaidInScope = Math.round(paidRuns.reduce((sum, r) => sum + r.payout, 0) * 100) / 100;
+  const rawCycleTotal = Math.round(runs.reduce((sum, r) => sum + r.payout, 0) * 100) / 100;
+  const totalCyclePayout = Math.max(0, rawCycleTotal);
+  const totalCycleRunsCount = runs.length;
+  const totalCycleOrdersCount = runs.reduce((sum, r) => sum + r.orders.length, 0);
   const totalCodDeductionDue = Math.round(unpaidRuns.reduce((sum, r) => sum + (r.codPlatformDeduction || 0), 0) * 100) / 100;
   const carriedCodDebtBalance = rawNetDue < 0 ? Math.round(Math.abs(rawNetDue) * 100) / 100 : 0;
   const totalOnlineOrdersCount = unpaidRuns.reduce((sum, r) => sum + (r.onlineOrdersCount || 0), 0);
@@ -522,6 +706,10 @@ export function calculateDriverDue(
   return {
     totalDue,
     rawNetDue,
+    totalPaidInScope,
+    totalCyclePayout,
+    totalCycleRunsCount,
+    totalCycleOrdersCount,
     totalCodDeductionDue,
     carriedCodDebtBalance,
     totalOnlineOrdersCount,
@@ -536,6 +724,6 @@ export function calculateDriverDue(
     unpaidOrdersCount,
     allRuns: runs,
     unpaidRuns,
-    paidRuns: runs.filter((r) => r.isPaid),
+    paidRuns,
   };
 }

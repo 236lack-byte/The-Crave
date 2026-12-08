@@ -74,7 +74,12 @@ async function startServer() {
     console.error('[Server] Unhandled Rejection at:', promise, 'reason:', reason);
   });
 
-  app.use(express.json({ limit: '25mb' }));
+  app.use(express.json({
+    limit: '25mb',
+    verify: (req: any, _res, buf) => {
+      req.rawBody = buf;
+    }
+  }));
   app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
   // CORS middleware for PWA scanners & external calls
@@ -2436,6 +2441,311 @@ EXTRACT THE FOLLOWING STRUCTURE:
     }
   });
 
+  async function collectUserExpoTokens(userId?: string, email?: string): Promise<string[]> {
+    const tokens = new Set<string>();
+    if (!db) return [];
+
+    const addToken = (val: unknown) => {
+      if (isValidExpoPushToken(val)) tokens.add(val.trim());
+    };
+
+    if (userId) {
+      try {
+        const uSnap = await db.collection('users').doc(userId).get();
+        if (uSnap.exists) {
+          const uData = uSnap.data() || {};
+          addToken(uData.pushToken);
+          if (Array.isArray(uData.pushTokens)) uData.pushTokens.forEach(addToken);
+        }
+      } catch {}
+      try {
+        const ptSnap = await db.collection('push_tokens').where('userId', '==', userId).get();
+        ptSnap.forEach((docSnap: any) => addToken(docSnap.data()?.pushToken));
+      } catch {}
+    }
+
+    const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    if (cleanEmail) {
+      try {
+        const uByEmailSnap = await db.collection('users').where('email', '==', cleanEmail).get();
+        uByEmailSnap.forEach((docSnap: any) => {
+          const uData = docSnap.data() || {};
+          addToken(uData.pushToken);
+          if (Array.isArray(uData.pushTokens)) uData.pushTokens.forEach(addToken);
+        });
+      } catch {}
+      try {
+        const ptByEmailSnap = await db.collection('push_tokens').where('userEmail', '==', cleanEmail).get();
+        ptByEmailSnap.forEach((docSnap: any) => addToken(docSnap.data()?.pushToken));
+      } catch {}
+    }
+
+    return Array.from(tokens);
+  }
+
+  const hqEscalationInFlight = new Set<string>();
+  const hqEscalationProcessed = new Set<string>();
+
+  async function processHqOfferOneMinuteEscalation(orderId: string, orderData: any): Promise<{
+    processed: boolean;
+    reminderSent: boolean;
+    shouldTimeoutNow: boolean;
+    targetDriverName?: string;
+    reason?: string;
+  }> {
+    if (!db || !orderId || !orderData) {
+      return { processed: false, reminderSent: false, shouldTimeoutNow: false, reason: 'missing_context' };
+    }
+    const hqId = typeof orderData.assignmentCandidateHqId === 'string' ? orderData.assignmentCandidateHqId.trim() : '';
+    const candidateId = typeof orderData.assignmentCandidateId === 'string' ? orderData.assignmentCandidateId.trim() : '';
+    if (
+      !hqId ||
+      !candidateId ||
+      orderData.assignmentStatus !== 'offered' ||
+      orderData.driverId ||
+      orderData.assignmentHqReminderSent ||
+      orderData.assignmentHqReminderCheckedNoPeer
+    ) {
+      return {
+        processed: false,
+        reminderSent: Boolean(orderData.assignmentHqReminderSent),
+        shouldTimeoutNow: Boolean(orderData.assignmentHqReminderCheckedNoPeer),
+        reason: 'not_applicable'
+      };
+    }
+
+    const offerKey = `${orderId}:${orderData.assignmentOfferTime || ''}`;
+    if (hqEscalationProcessed.has(offerKey) || hqEscalationInFlight.has(offerKey)) {
+      return { processed: false, reminderSent: false, shouldTimeoutNow: false, reason: 'already_processed' };
+    }
+    hqEscalationInFlight.add(offerKey);
+
+    try {
+      // Re-read fresh order doc to stay strictly atomic across concurrent callers
+      const freshOrderSnap = await db.collection('orders').doc(orderId).get();
+      if (!freshOrderSnap.exists) {
+        return { processed: false, reminderSent: false, shouldTimeoutNow: false, reason: 'not_found' };
+      }
+      const fresh = freshOrderSnap.data() || {};
+      if (
+        fresh.assignmentStatus !== 'offered' ||
+        fresh.driverId ||
+        fresh.assignmentCandidateId !== candidateId ||
+        fresh.assignmentCandidateHqId !== hqId ||
+        fresh.assignmentHqReminderSent ||
+        fresh.assignmentHqReminderCheckedNoPeer
+      ) {
+        return {
+          processed: false,
+          reminderSent: Boolean(fresh.assignmentHqReminderSent),
+          shouldTimeoutNow: Boolean(fresh.assignmentHqReminderCheckedNoPeer),
+          reason: 'state_changed'
+        };
+      }
+
+      // Resolve all member UIDs/emails under this HQ
+      const hqMemberUids = new Set<string>();
+      const hqMemberEmails = new Set<string>();
+      const hqDriverNamesByUid = new Map<string, string>();
+      try {
+        const hqRegSnap = await db.collection('driver_hq_drivers').where('hqId', '==', hqId).get();
+        hqRegSnap.forEach((docSnap: any) => {
+          const d = docSnap.data() || {};
+          if (d.suspended) return;
+          if (typeof d.uid === 'string' && d.uid) {
+            hqMemberUids.add(d.uid);
+            const nm = [d.firstName, d.lastName].filter(Boolean).join(' ').trim();
+            if (nm) hqDriverNamesByUid.set(d.uid, nm);
+          }
+          if (typeof d.email === 'string' && d.email) hqMemberEmails.add(d.email.toLowerCase());
+        });
+      } catch {}
+
+      try {
+        const usersSnap = await db.collection('users').where('driverHqId', '==', hqId).get();
+        usersSnap.forEach((docSnap: any) => {
+          const u = docSnap.data() || {};
+          if (u.isDriverHq || u.driverHqSuspended) return;
+          hqMemberUids.add(docSnap.id);
+          if (typeof u.email === 'string' && u.email) hqMemberEmails.add(u.email.toLowerCase());
+          const nm = [u.firstName, u.lastName].filter(Boolean).join(' ').trim();
+          if (nm) hqDriverNamesByUid.set(docSnap.id, nm);
+        });
+      } catch {}
+
+      // Fetch online drivers & active out_for_delivery drivers
+      const [onlineSnap, activeOutSnap] = await Promise.all([
+        db.collection('driver_locations').where('status', '==', 'online').get(),
+        db.collection('orders').where('status', '==', 'out_for_delivery').get()
+      ]);
+
+      const busyDriverIds = new Set<string>();
+      activeOutSnap.forEach((docSnap: any) => {
+        const dId = docSnap.data()?.driverId;
+        if (typeof dId === 'string' && dId) busyDriverIds.add(dId);
+      });
+
+      const resolveLocMs = (d: any): number => {
+        const locTs = d.locationUpdatedAt;
+        const locMs = typeof locTs?.toMillis === 'function' ? locTs.toMillis() : (typeof locTs === 'number' ? locTs : Date.parse(locTs || ''));
+        const lastTs = d.lastUpdated;
+        const lastMs = typeof lastTs?.toMillis === 'function' ? lastTs.toMillis() : (typeof lastTs === 'number' ? lastTs : Date.parse(lastTs || ''));
+        return Math.max(Number.isFinite(locMs) ? locMs : 0, Number.isFinite(lastMs) ? lastMs : 0);
+      };
+
+      const nonMovingPeers: Array<{ driverId: string; driverName: string; email: string; isBusy: boolean; speed: number }> = [];
+      onlineSnap.forEach((docSnap: any) => {
+        const peerId = docSnap.id;
+        if (!peerId || peerId === candidateId) return;
+        const d = docSnap.data() || {};
+        if (d.trackingActive === false) return;
+        const tsMs = resolveLocMs(d);
+        if (tsMs > 0 && Date.now() - tsMs > 1800000) return;
+
+        const peerEmail = typeof d.driverEmail === 'string' ? d.driverEmail.toLowerCase() : '';
+        const matchesHq =
+          d.hqId === hqId ||
+          hqMemberUids.has(peerId) ||
+          (peerEmail && hqMemberEmails.has(peerEmail));
+        if (!matchesHq) return;
+
+        // Check non-moving threshold (<= 1.5 m/s ~ stationary / walking pace jitter)
+        const speedNum = typeof d.speed === 'number' && Number.isFinite(d.speed) ? d.speed : 0;
+        if (speedNum > 1.5) return;
+
+        nonMovingPeers.push({
+          driverId: peerId,
+          driverName: d.driverName || hqDriverNamesByUid.get(peerId) || peerEmail || 'Fleet Driver',
+          email: peerEmail,
+          isBusy: busyDriverIds.has(peerId),
+          speed: speedNum
+        });
+      });
+
+      // Prefer non-moving idle drivers first
+      nonMovingPeers.sort((a, b) => {
+        if (a.isBusy !== b.isBusy) return a.isBusy ? 1 : -1;
+        return a.speed - b.speed;
+      });
+
+      const candidateName =
+        fresh.assignmentCandidateName ||
+        hqDriverNamesByUid.get(candidateId) ||
+        fresh.assignmentCandidateEmail ||
+        'your driver';
+
+      let chosenPeer: { driverId: string; driverName: string; tokens: string[] } | null = null;
+      for (const peer of nonMovingPeers) {
+        const peerTokens = await collectUserExpoTokens(peer.driverId, peer.email);
+        if (peerTokens.length > 0) {
+          chosenPeer = {
+            driverId: peer.driverId,
+            driverName: peer.driverName,
+            tokens: peerTokens
+          };
+          break;
+        }
+      }
+
+      if (chosenPeer) {
+        const pushRes = await sendExpoPushNotification({
+          to: chosenPeer.tokens,
+          title: "📞 HQ Delivery Alert",
+          body: `call ${candidateName} and tell them they have a delivery request`,
+          sound: "default",
+          channelId: "order_alerts",
+          priority: "high",
+          data: {
+            type: 'HQ_CALL_DRIVER_REMINDER',
+            orderId,
+            hqId,
+            candidateId,
+            candidateName,
+            candidatePhone: fresh.assignmentCandidatePhone || '',
+            path: '/driver',
+            url: '/driver',
+            fullUrl: 'https://thecrave.co.za/driver'
+          }
+        });
+
+        await db.collection('orders').doc(orderId).set({
+          assignmentHqReminderSent: true,
+          assignmentHqReminderSentAt: new Date().toISOString(),
+          assignmentHqReminderTargetDriverId: chosenPeer.driverId,
+          assignmentHqReminderTargetDriverName: chosenPeer.driverName,
+          assignmentOfferDurationSeconds: 120
+        }, { merge: true });
+
+        hqEscalationProcessed.add(offerKey);
+        console.log(`[HQ 60s Escalation] Order ${orderId}: notified non-moving peer ${chosenPeer.driverName} (${chosenPeer.driverId}) to call ${candidateName}. Sent=${(pushRes as any).sentCount || 0}`);
+        return {
+          processed: true,
+          reminderSent: true,
+          shouldTimeoutNow: false,
+          targetDriverName: chosenPeer.driverName
+        };
+      }
+
+      // No non-moving peer driver in the same HQ can be reached via Expo push -> cut request to 60s
+      await db.collection('orders').doc(orderId).set({
+        assignmentHqReminderCheckedNoPeer: true,
+        assignmentOfferDurationSeconds: 60
+      }, { merge: true });
+
+      hqEscalationProcessed.add(offerKey);
+      console.log(`[HQ 60s Escalation] Order ${orderId}: no non-moving peer driver with Expo push token in HQ ${hqId}; cutting offer duration to 60s.`);
+      return {
+        processed: true,
+        reminderSent: false,
+        shouldTimeoutNow: true
+      };
+    } catch (err: any) {
+      console.warn(`[HQ 60s Escalation] Error checking order ${orderId}:`, err?.message || err);
+      return { processed: false, reminderSent: false, shouldTimeoutNow: false, reason: 'error' };
+    } finally {
+      hqEscalationInFlight.delete(offerKey);
+    }
+  }
+
+  app.post("/api/hq-driver-offer-escalation", async (req: express.Request, res: express.Response) => {
+    const orderId = typeof req.body?.orderId === 'string' ? req.body.orderId.trim() : '';
+    if (!orderId) return res.status(400).json({ success: false, error: "orderId is required" });
+    if (!db) return res.status(503).json({ success: false, error: "Push database is unavailable" });
+    const idToken = extractFirebaseIdToken(req);
+    if (!idToken) return res.status(401).json({ success: false, error: "Firebase sign-in is required" });
+
+    try {
+      const decoded = await verifyFirebaseToken(idToken);
+      const orderSnap = await db.collection('orders').doc(orderId).get();
+      if (!orderSnap.exists) return res.status(404).json({ success: false, error: "Order not found" });
+      const order = orderSnap.data() || {};
+
+      const callerProfileSnap = await db.collection('users').doc(decoded.uid).get();
+      const callerProfile = callerProfileSnap.exists ? callerProfileSnap.data() || {} : {};
+      const callerEmail = (decoded.email || '').toLowerCase();
+      const restaurantSnap = await db.collection('restaurants').doc(order.restaurantId).get();
+      const restaurant = restaurantSnap.exists ? restaurantSnap.data() || {} : {};
+      const emailAuthorized = [restaurant.ownerEmail, restaurant.assignedEmail, restaurant.email, restaurant.createdBy]
+        .some((email) => typeof email === 'string' && email.toLowerCase() === callerEmail);
+      const isAuthorized =
+        callerProfile.restaurantId === order.restaurantId ||
+        emailAuthorized ||
+        ['admin', 'admin_senior', 'admin_junior', 'owner'].includes(callerProfile.role) ||
+        (order.assignmentCandidateHqId && callerProfile.driverHqId === order.assignmentCandidateHqId) ||
+        (Array.isArray(order.candidateDriversQueue) && order.candidateDriversQueue.includes(decoded.uid));
+
+      if (!isAuthorized) {
+        return res.status(403).json({ success: false, error: "Not authorized for this order escalation" });
+      }
+
+      const result = await processHqOfferOneMinuteEscalation(orderId, order);
+      return res.status(200).json({ success: true, orderId, ...result });
+    } catch (error: any) {
+      const authError = typeof error?.code === 'string' && error.code.startsWith('auth/');
+      return res.status(authError ? 401 : 500).json({ success: false, error: error?.message || "Failed to process HQ offer escalation" });
+    }
+  });
+
   app.post("/api/notify-driver-offer", async (req: express.Request, res: express.Response) => {
     const orderId = typeof req.body?.orderId === 'string' ? req.body.orderId.trim() : '';
     const driverId = typeof req.body?.driverId === 'string' ? req.body.driverId.trim() : '';
@@ -2470,7 +2780,12 @@ EXTRACT THE FOLLOWING STRUCTURE:
       const isDriverInOfferQueue =
         (Array.isArray(order.candidateDriversQueue) && order.candidateDriversQueue.includes(decoded.uid)) ||
         (Array.isArray(order.declinedDriverIds) && order.declinedDriverIds.includes(decoded.uid));
-      if (!isRestaurantAccount && !isDriverInOfferQueue) {
+      const isHqAdmin = Boolean(
+        order.assignmentCandidateHqId &&
+        callerProfile.driverHqId === order.assignmentCandidateHqId &&
+        callerProfile.isDriverHq
+      );
+      if (!isRestaurantAccount && !isDriverInOfferQueue && !isHqAdmin) {
         return res.status(403).json({ success: false, error: "You are not authorized to dispatch this offer" });
       }
 
@@ -2489,39 +2804,89 @@ EXTRACT THE FOLLOWING STRUCTURE:
           reason: "Owner account 236lack@gmail.com only receives delivery offers from The Crave"
         });
       }
-      const tokens = new Set<string>();
-      if (typeof driver.pushToken === 'string') tokens.add(driver.pushToken);
-      if (Array.isArray(driver.pushTokens)) driver.pushTokens.forEach((token: unknown) => {
-        if (typeof token === 'string') tokens.add(token);
-      });
-      const registeredTokens = await db.collection('push_tokens').where('userId', '==', driverId).get();
-      registeredTokens.forEach((docSnap: any) => {
-        const token = docSnap.data()?.pushToken;
-        if (typeof token === 'string') tokens.add(token);
-      });
-      if (tokens.size === 0) {
-        return res.status(404).json({ success: false, error: "No push token is registered for the selected driver" });
+
+      const driverTokens = await collectUserExpoTokens(driverId, driverEmailLower);
+
+      const hqId = String(order.assignmentCandidateHqId || driver.driverHqId || driverLoc.hqId || '').trim();
+      let hqTokens: string[] = [];
+      let hqDocData: any = null;
+      if (hqId) {
+        try {
+          const hqSnap = await db.collection('driver_hqs').doc(hqId).get();
+          if (hqSnap.exists) hqDocData = hqSnap.data() || {};
+        } catch {}
+        hqTokens = await collectUserExpoTokens(
+          hqDocData?.adminUid,
+          hqDocData?.adminEmail || order.assignmentCandidateHqEmail || driver.driverHqEmail
+        );
+      }
+
+      if (driverTokens.length === 0 && hqTokens.length === 0) {
+        return res.status(404).json({ success: false, error: "No push token is registered for the selected driver or HQ" });
       }
 
       const shortId = orderId.slice(-6).toUpperCase();
+      const restaurantLabel = order.restaurantName || restaurant.name || 'a restaurant';
       const statusPhrase = order.status === 'preparing' ? 'is being prepared and needs a driver' : 'is ready for collection';
-      const result = await sendExpoPushNotification({
-        to: Array.from(tokens),
-        title: "🛵 New Delivery Offer",
-        body: `A nearby order from ${order.restaurantName || restaurant.name || 'a restaurant'} ${statusPhrase}. Open the Driver Portal to accept or reject Order #${shortId}.`,
-        sound: "default",
-        channelId: "order_alerts",
-        priority: "high",
-        data: {
-          type: 'DRIVER_OFFER',
-          orderId,
-          restaurantId: order.restaurantId,
-          path: '/driver',
-          url: '/driver',
-          fullUrl: "https://thecrave.co.za/driver"
-        }
+      const candidateDisplayName =
+        order.assignmentCandidateName ||
+        (driver.firstName ? `${driver.firstName} ${driver.lastName || ''}`.trim() : '') ||
+        driverLoc.driverName ||
+        driverEmailLower ||
+        'Fleet Driver';
+
+      let driverPushResult: any = { success: true, skipped: true };
+      if (driverTokens.length > 0) {
+        driverPushResult = await sendExpoPushNotification({
+          to: driverTokens,
+          title: "🛵 New Delivery Offer",
+          body: `A nearby order from ${restaurantLabel} ${statusPhrase}. Open the Driver Portal to accept or reject Order #${shortId}.`,
+          sound: "default",
+          channelId: "order_alerts",
+          priority: "high",
+          data: {
+            type: 'DRIVER_OFFER',
+            orderId,
+            restaurantId: order.restaurantId,
+            path: '/driver',
+            url: '/driver',
+            fullUrl: "https://thecrave.co.za/driver"
+          }
+        });
+      }
+
+      let hqPushResult: any = { success: true, skipped: true };
+      if (hqTokens.length > 0) {
+        hqPushResult = await sendExpoPushNotification({
+          to: hqTokens,
+          title: "🏢 HQ Delivery Request (2 Min)",
+          body: `Order #${shortId} from ${restaurantLabel} matched ${candidateDisplayName}. Open HQ Driver Portal to accept or manage this request.`,
+          sound: "default",
+          channelId: "order_alerts",
+          priority: "high",
+          data: {
+            type: 'DRIVER_HQ_OFFER',
+            orderId,
+            restaurantId: order.restaurantId,
+            hqId,
+            candidateId: driverId,
+            candidateName: candidateDisplayName,
+            path: '/driver-hq',
+            url: '/driver-hq',
+            fullUrl: "https://thecrave.co.za/driver-hq"
+          }
+        });
+      }
+
+      const anySuccess = Boolean(driverPushResult?.success || hqPushResult?.success || driverPushResult?.fcmCredentialsMissing || hqPushResult?.fcmCredentialsMissing);
+      return res.status(anySuccess ? 200 : 502).json({
+        success: anySuccess,
+        orderId,
+        driverId,
+        hqId: hqId || undefined,
+        driverPushResult,
+        hqPushResult
       });
-      return res.status(result.success || (result as any).fcmCredentialsMissing ? 200 : 502).json({ ...result, orderId, driverId });
     } catch (error: any) {
       console.error(`[Expo Push] Driver offer notification failed for ${orderId}:`, error?.message || error);
       const authError = typeof error?.code === 'string' && error.code.startsWith('auth/');
@@ -2952,6 +3317,39 @@ Return a structured JSON object:
     }
   });
   
+  const getPaystackCandidateKeys = async (): Promise<string[]> => {
+    const candidateKeys: string[] = [];
+    if (process.env.PAYSTACK_LIVE_SECRET_KEY) candidateKeys.push(process.env.PAYSTACK_LIVE_SECRET_KEY.trim());
+    if (process.env.PAYSTACK_SECRET_KEY) candidateKeys.push(process.env.PAYSTACK_SECRET_KEY.trim());
+    if (process.env.PAYSTACK_TEST_SECRET_KEY) candidateKeys.push(process.env.PAYSTACK_TEST_SECRET_KEY.trim());
+
+    if (db) {
+      try {
+        const settingsSnap = await db.collection('settings').doc('business').get();
+        if (settingsSnap.exists) {
+          const bData = settingsSnap.data() || {};
+          const bank = bData.bankDetails || {};
+          if (bData.paystackLiveSecretKey) candidateKeys.push(String(bData.paystackLiveSecretKey).trim());
+          if (bank.paystackLiveSecretKey) candidateKeys.push(String(bank.paystackLiveSecretKey).trim());
+          if (bData.paystackSecretKey) candidateKeys.push(String(bData.paystackSecretKey).trim());
+          if (bank.paystackSecretKey) candidateKeys.push(String(bank.paystackSecretKey).trim());
+          if (bData.paystackTestSecretKey) candidateKeys.push(String(bData.paystackTestSecretKey).trim());
+          if (bank.paystackTestSecretKey) candidateKeys.push(String(bank.paystackTestSecretKey).trim());
+        }
+      } catch (err) {
+        console.warn("Could not read business settings for Paystack keys:", err);
+      }
+    }
+
+    const unique = Array.from(new Set(candidateKeys)).filter(Boolean);
+    // Always prioritize live keys before test keys
+    return unique.sort((a, b) => {
+      const aLive = a.startsWith('sk_live_') ? 0 : 1;
+      const bLive = b.startsWith('sk_live_') ? 0 : 1;
+      return aLive - bLive;
+    });
+  };
+
   app.post("/api/paystack/initialize", async (req, res) => {
     const { email, amount, subaccount, transaction_charge, mode } = req.body;
     const isTestMode = mode === 'test';
@@ -2964,11 +3362,12 @@ Return a structured JSON object:
       try {
         const settingsSnap = await db.collection('settings').doc('business').get();
         if (settingsSnap.exists) {
-          const bData = settingsSnap.data();
-          const bSecret = bData?.paystackSecretKey?.trim() || '';
+          const bData = settingsSnap.data() || {};
+          const bank = bData.bankDetails || {};
+          const bSecret = (bData.paystackSecretKey || bank.paystackSecretKey || '').trim();
           SECRET_KEY = isTestMode
-            ? (bData?.paystackTestSecretKey?.trim() || (bSecret.startsWith('sk_test_') ? bSecret : ''))
-            : (bData?.paystackLiveSecretKey?.trim() || (bSecret.startsWith('sk_live_') ? bSecret : ''));
+            ? ((bData.paystackTestSecretKey || bank.paystackTestSecretKey || '').trim() || (bSecret.startsWith('sk_test_') ? bSecret : ''))
+            : ((bData.paystackLiveSecretKey || bank.paystackLiveSecretKey || '').trim() || (bSecret.startsWith('sk_live_') ? bSecret : ''));
         }
       } catch (err) {
         console.warn("Could not read business settings for Paystack initialize key:", err);
@@ -3013,66 +3412,156 @@ Return a structured JSON object:
     }
   });
 
-  // Paystack verification route (supports both Live and Test secret keys & explicitly identifies gatewayMode)
-  app.get("/api/paystack/verify/:reference", async (req, res) => {
-    const { reference } = req.params;
+  const PAYSTACK_LATE_WATCH_WINDOW_MS = 60_000;
+  const activePaystackWatchTimers = new Map<string, NodeJS.Timeout[]>();
 
-    // Collect candidate secret keys (live keys checked first)
-    let candidateKeys: string[] = [];
-    if (process.env.PAYSTACK_LIVE_SECRET_KEY) candidateKeys.push(process.env.PAYSTACK_LIVE_SECRET_KEY.trim());
-    if (process.env.PAYSTACK_SECRET_KEY) candidateKeys.push(process.env.PAYSTACK_SECRET_KEY.trim());
-    if (process.env.PAYSTACK_TEST_SECRET_KEY) candidateKeys.push(process.env.PAYSTACK_TEST_SECRET_KEY.trim());
+  const clearPaystackWatchTimers = (reference: string) => {
+    const timers = activePaystackWatchTimers.get(reference);
+    if (timers && timers.length > 0) {
+      timers.forEach((t) => clearTimeout(t));
+    }
+    activePaystackWatchTimers.delete(reference);
+  };
 
-    if (db) {
-      try {
-        const settingsSnap = await db.collection('settings').doc('business').get();
-        if (settingsSnap.exists) {
-          const bData = settingsSnap.data();
-          if (bData?.paystackLiveSecretKey) candidateKeys.push(bData.paystackLiveSecretKey.trim());
-          if (bData?.paystackSecretKey) candidateKeys.push(bData.paystackSecretKey.trim());
-          if (bData?.paystackTestSecretKey) candidateKeys.push(bData.paystackTestSecretKey.trim());
+  function stripUndefinedServer<T>(value: T): T {
+    if (value === null || value === undefined) return value;
+    if (Array.isArray(value)) {
+      return value
+        .filter((item) => item !== undefined)
+        .map((item) => stripUndefinedServer(item)) as unknown as T;
+    }
+    if (typeof value === 'object') {
+      if (value instanceof Date) return value;
+      const out: Record<string, any> = {};
+      for (const [k, v] of Object.entries(value as Record<string, any>)) {
+        if (v !== undefined) {
+          out[k] = stripUndefinedServer(v);
         }
-      } catch (err) {
-        console.warn("Could not read business settings for Paystack keys:", err);
+      }
+      return out as T;
+    }
+    return value;
+  }
+
+  async function collectCustomerPushTokensServer(
+    customerId?: string,
+    customerEmail?: string,
+    fallbackToken?: string
+  ): Promise<string[]> {
+    const tokens = new Set<string>();
+    const addToken = (t: unknown) => {
+      if (isValidExpoPushToken(t)) {
+        tokens.add(t.trim());
+      }
+    };
+
+    addToken(fallbackToken);
+    if (!db) return Array.from(tokens);
+
+    let resolvedEmail = typeof customerEmail === 'string' ? customerEmail.trim() : '';
+    const cleanUid = typeof customerId === 'string' ? customerId.trim() : '';
+
+    if (cleanUid) {
+      try {
+        const userSnap = await db.collection('users').doc(cleanUid).get();
+        if (userSnap.exists) {
+          const u = userSnap.data() || {};
+          addToken(u.pushToken);
+          if (Array.isArray(u.pushTokens)) u.pushTokens.forEach(addToken);
+          if (!resolvedEmail && typeof u.email === 'string') {
+            resolvedEmail = u.email.trim();
+          }
+        }
+      } catch {}
+
+      try {
+        const regSnap = await db.collection('push_tokens').where('userId', '==', cleanUid).get();
+        regSnap.forEach((docSnap: any) => addToken(docSnap.data()?.pushToken));
+      } catch {}
+    }
+
+    if (resolvedEmail && resolvedEmail.includes('@')) {
+      const variants = Array.from(new Set([resolvedEmail, resolvedEmail.toLowerCase()]));
+      for (const em of variants) {
+        try {
+          const uByEmail = await db.collection('users').where('email', '==', em).limit(5).get();
+          uByEmail.forEach((docSnap: any) => {
+            const u = docSnap.data() || {};
+            addToken(u.pushToken);
+            if (Array.isArray(u.pushTokens)) u.pushTokens.forEach(addToken);
+          });
+        } catch {}
+
+        try {
+          const tByEmail = await db.collection('push_tokens').where('userEmail', '==', em).get();
+          tByEmail.forEach((docSnap: any) => addToken(docSnap.data()?.pushToken));
+        } catch {}
+
+        try {
+          const tByLower = await db.collection('push_tokens').where('userEmailLower', '==', em.toLowerCase()).get();
+          tByLower.forEach((docSnap: any) => addToken(docSnap.data()?.pushToken));
+        } catch {}
       }
     }
 
-    candidateKeys = Array.from(new Set(candidateKeys)).filter(Boolean);
+    return Array.from(tokens);
+  }
 
-    // If no secret key is configured in the environment, allow mock/sandbox verification strictly marked as test
+  async function verifyPaystackReferenceServer(safeRef: string): Promise<{
+    status: 'success' | 'pending' | 'failed';
+    gatewayMode?: 'live' | 'test';
+    isLiveGateway?: boolean;
+    domain?: 'live' | 'test';
+    paystackStatus?: string;
+    message?: string;
+    confirmedVia?: string;
+    data?: any;
+  }> {
+    const candidateKeys = await getPaystackCandidateKeys();
+
     if (candidateKeys.length === 0) {
-      console.warn("No Paystack secret key configured, returning sandbox test approved for reference:", reference);
-      return res.status(200).json({
+      console.warn("No Paystack secret key configured, returning sandbox test approved for reference:", safeRef);
+      return {
         status: "success",
         gatewayMode: "test",
         isLiveGateway: false,
         domain: "test",
-        data: { reference, status: "success", domain: "test", gateway_response: "Approved (Sandbox/Simulated)" }
-      });
+        data: { reference: safeRef, status: "success", domain: "test", gateway_response: "Approved (Sandbox/Simulated)" }
+      };
     }
 
     let lastError: any = null;
+    let pendingMatch: any = null;
+    let lastPaystackStatus = '';
+
     for (const key of candidateKeys) {
       try {
-        const response = await fetch(`https://api.paystack.co/transaction/verify/${reference}`, {
-          headers: {
-            Authorization: `Bearer ${key}`
-          }
+        const response = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(safeRef)}`, {
+          headers: { Authorization: `Bearer ${key}` }
         });
 
         const data = await response.json();
+        const txStatus = String(data?.data?.status || '').toLowerCase();
+        if (txStatus) lastPaystackStatus = txStatus;
 
-        if (data.status && data.data?.status === "success") {
-          const paystackDomain = data.data?.domain === 'live' ? 'live' : 'test';
+        if (data.status && txStatus === "success") {
+          const paystackDomain: 'live' | 'test' = data.data?.domain === 'live' ? 'live' : 'test';
           const isLiveGateway = paystackDomain === 'live' && key.startsWith('sk_live_');
-          const gatewayMode = isLiveGateway ? 'live' : 'test';
-          return res.status(200).json({
+          const gatewayMode: 'live' | 'test' = isLiveGateway ? 'live' : 'test';
+          return {
             status: "success",
             gatewayMode,
             isLiveGateway,
             domain: paystackDomain,
+            paystackStatus: 'success',
             data: data.data
-          });
+          };
+        } else if (data.status && ['pending', 'ongoing', 'queued', 'processing'].includes(txStatus)) {
+          pendingMatch = {
+            paystackStatus: txStatus,
+            message: data.data?.gateway_response || "Payment is still being confirmed by Paystack.",
+            data: data.data
+          };
         } else {
           lastError = data;
         }
@@ -3082,7 +3571,848 @@ Return a structured JSON object:
       }
     }
 
-    return res.status(400).json({ status: "failed", message: lastError?.message || "Verification failed" });
+    if (pendingMatch) {
+      return {
+        status: "pending",
+        paystackStatus: pendingMatch.paystackStatus,
+        message: pendingMatch.message,
+        data: pendingMatch.data
+      };
+    }
+
+    if (db) {
+      try {
+        const pendingSnap = await db.collection('pending_paystack_checkouts').doc(safeRef).get();
+        if (pendingSnap.exists) {
+          const pData = pendingSnap.data() || {};
+          if (pData.webhookConfirmed === true && pData.paystackStatus === 'success') {
+            return {
+              status: "success",
+              gatewayMode: pData.gatewayMode === 'live' ? 'live' : 'test',
+              isLiveGateway: Boolean(pData.isLiveGateway),
+              domain: pData.domain === 'live' ? 'live' : 'test',
+              paystackStatus: 'success',
+              confirmedVia: 'webhook',
+              data: pData.verifiedPayload || { reference: safeRef, status: 'success', domain: pData.domain || 'live' }
+            };
+          }
+        }
+      } catch (whFallbackErr) {
+        console.warn("Could not inspect pending_paystack_checkouts fallback:", whFallbackErr);
+      }
+    }
+
+    return {
+      status: "failed",
+      paystackStatus: lastPaystackStatus || "unknown",
+      message: lastError?.data?.gateway_response || lastError?.message || "Verification failed"
+    };
+  }
+
+  async function fulfillLatePaystackOrderOnServer(
+    reference: string,
+    verifyResult: {
+      gatewayMode?: string;
+      isLiveGateway?: boolean;
+      domain?: string;
+      data?: any;
+    },
+    source: 'webhook' | 'watch_poll' | 'watch_expiry' | 'watch_start'
+  ): Promise<{ ok: boolean; orderId?: string; createdOnServer?: boolean; customerNotified?: boolean }> {
+    clearPaystackWatchTimers(reference);
+    if (!db) return { ok: false };
+
+    const pendingRef = db.collection('pending_paystack_checkouts').doc(reference);
+    const pendingSnap = await pendingRef.get();
+    const pData = pendingSnap.exists ? (pendingSnap.data() || {}) : {};
+
+    let orderId = typeof pData.orderId === 'string' ? pData.orderId.trim() : '';
+    let orderData: any = null;
+    let createdOnServer = false;
+
+    if (!orderId) {
+      const existingSnap = await db.collection('orders').where('paystackReference', '==', reference).limit(1).get();
+      if (!existingSnap.empty) {
+        orderId = existingSnap.docs[0].id;
+        orderData = existingSnap.docs[0].data() || {};
+      }
+    } else {
+      const existingById = await db.collection('orders').doc(orderId).get();
+      if (existingById.exists) {
+        orderData = existingById.data() || {};
+      } else {
+        orderId = '';
+      }
+    }
+
+    const now = new Date().toISOString();
+
+    if (!orderId && pData?.preparedOrderData && typeof pData.preparedOrderData === 'object') {
+      const draftOrder = stripUndefinedServer({ ...pData.preparedOrderData });
+      const verifiedLiveGateway =
+        verifyResult.isLiveGateway === true &&
+        verifyResult.gatewayMode === 'live' &&
+        verifyResult.domain !== 'test' &&
+        !Boolean(pData.isTestAccountOrRestaurant);
+
+      const resolvedMode: 'live' | 'test' = verifiedLiveGateway ? 'live' : 'test';
+      const resolvedDomain: 'live' | 'test' = verifyResult.domain === 'live' ? 'live' : 'test';
+
+      let debtRepaidInOrder = Number(draftOrder.debtRepaidInOrder || 0);
+      let refundDebtRepaidInOrder = Number(draftOrder.refundDebtRepaidInOrder || 0);
+      const restId = String(draftOrder.restaurantId || pData.restaurantId || '').trim();
+      const plannedCodDebt = Math.max(0, Number(pData.plannedCodDebtRepaid || 0));
+      const plannedRefundDebt = Math.max(0, Number(pData.plannedRefundDebtRepaid || 0));
+
+      if (restId && (plannedCodDebt > 0 || plannedRefundDebt > 0) && !pData.debtRepaymentApplied) {
+        try {
+          const restDocRef = db.collection('restaurants').doc(restId);
+          await db.runTransaction(async (tx) => {
+            const restSnap = await tx.get(restDocRef);
+            if (!restSnap.exists) return;
+            const latest = restSnap.data() || {};
+            const updateFields: Record<string, number> = {};
+
+            const latestCod = Math.max(0, Number(latest.pendingCodDebt || 0));
+            if (latestCod > 0 && plannedCodDebt > 0) {
+              debtRepaidInOrder = Math.min(latestCod, Math.round(plannedCodDebt * 100) / 100);
+              updateFields.pendingCodDebt = Math.max(0, Math.round((latestCod - debtRepaidInOrder) * 100) / 100);
+            }
+
+            const latestRefund = Math.max(0, Number(latest.pendingRefundDebt || 0));
+            if (latestRefund > 0 && plannedRefundDebt > 0) {
+              refundDebtRepaidInOrder = Math.min(latestRefund, Math.round(plannedRefundDebt * 100) / 100);
+              updateFields.pendingRefundDebt = Math.max(0, Math.round((latestRefund - refundDebtRepaidInOrder) * 100) / 100);
+            }
+
+            if (Object.keys(updateFields).length > 0) {
+              tx.update(restDocRef, updateFields);
+            }
+          });
+        } catch (debtErr) {
+          console.warn(`[Paystack Late Fulfill] Debt repayment skipped for ${reference}:`, debtErr);
+        }
+      }
+
+      const finalOrderPayload = stripUndefinedServer({
+        ...draftOrder,
+        paystackReference: reference,
+        paymentMethod: 'online',
+        paymentStatus: 'completed',
+        status: 'paid',
+        createdAt: now,
+        debtRepaidInOrder,
+        ...(refundDebtRepaidInOrder > 0 ? { refundDebtRepaidInOrder } : {}),
+        isTestOrder: !verifiedLiveGateway,
+        isTestPayment: !verifiedLiveGateway,
+        paymentMode: resolvedMode,
+        paystackGatewayMode: resolvedMode,
+        paystackDomain: resolvedDomain,
+        confirmedLateVia: source,
+      });
+
+      const txRes = await db.runTransaction(async (tx) => {
+        const lockRef = db.collection('paystack_fulfilled_refs').doc(reference);
+        const lockSnap = await tx.get(lockRef);
+        if (lockSnap.exists) {
+          return { orderId: String(lockSnap.data()?.orderId || ''), created: false };
+        }
+        const newOrderRef = db.collection('orders').doc();
+        tx.set(newOrderRef, finalOrderPayload);
+        tx.set(lockRef, {
+          orderId: newOrderRef.id,
+          reference,
+          customerId: finalOrderPayload.customerId || pData.customerId || '',
+          createdAt: now,
+          source
+        });
+        return { orderId: newOrderRef.id, created: true };
+      });
+
+      orderId = txRes.orderId;
+      createdOnServer = txRes.created;
+      if (txRes.created) {
+        orderData = finalOrderPayload;
+      } else if (orderId) {
+        const existingCreated = await db.collection('orders').doc(orderId).get();
+        orderData = existingCreated.exists ? (existingCreated.data() || finalOrderPayload) : finalOrderPayload;
+      }
+    }
+
+    if (orderId && orderData) {
+      await dispatchRestaurantNewOrderPush(orderId, orderData, 'watcher').catch((err) => {
+        console.warn(`[Paystack Late Fulfill] Restaurant push note for ${orderId}:`, err);
+      });
+
+      if (createdOnServer && orderData.is_batched && orderData.batchId) {
+        try {
+          const anchorId = String(orderData.batchId).trim();
+          if (anchorId && anchorId !== orderId) {
+            const anchorRef = db.collection('orders').doc(anchorId);
+            const anchorSnap = await anchorRef.get();
+            if (anchorSnap.exists) {
+              const anchorData = anchorSnap.data() || {};
+              if (!anchorData.batchId || anchorData.is_batched !== true) {
+                await anchorRef.set({
+                  batchId: anchorId,
+                  is_batched: true,
+                  isFirstInBatch: true,
+                  batchAddedOrder: false,
+                  batchStatus: anchorData.batchStatus || 'pending',
+                  batchCreatedAt: anchorData.batchCreatedAt || anchorData.createdAt || now,
+                }, { merge: true });
+              }
+            }
+          }
+        } catch (batchLinkErr) {
+          console.warn(`[Paystack Late Fulfill] Anchor batch link note for ${orderId}:`, batchLinkErr);
+        }
+      }
+
+      if (createdOnServer && orderData.customerId) {
+        try {
+          await db.collection('users').doc(String(orderData.customerId)).set({
+            lastOrderDate: now,
+            isUnpaid: false
+          }, { merge: true });
+        } catch {}
+      }
+    }
+
+    let shouldNotifyCustomerSuccess = false;
+    try {
+      shouldNotifyCustomerSuccess = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(pendingRef);
+        const cur = snap.exists ? (snap.data() || {}) : {};
+        const wasLateWatch = Boolean(cur.lateWatchActive || source !== 'webhook' || createdOnServer);
+        const alreadySent = Boolean(cur.customerOutcomePushSent);
+        tx.set(pendingRef, {
+          reference,
+          status: orderId ? 'completed' : (cur.status || 'completed'),
+          ...(orderId ? { orderId } : {}),
+          completedAt: cur.completedAt || now,
+          confirmedVia: source,
+          lateWatchActive: false,
+          webhookConfirmed: source === 'webhook' ? true : Boolean(cur.webhookConfirmed),
+          paystackStatus: 'success',
+          ...(createdOnServer ? { debtRepaymentApplied: true } : {}),
+          ...(!alreadySent && wasLateWatch && orderId ? { customerOutcomePushSent: true, customerOutcomeType: 'late_success' } : {})
+        }, { merge: true });
+        return Boolean(!alreadySent && wasLateWatch && orderId);
+      });
+    } catch (txErr) {
+      console.warn(`[Paystack Late Fulfill] Pending status update error for ${reference}:`, txErr);
+    }
+
+    let customerNotified = false;
+    if (shouldNotifyCustomerSuccess && orderId) {
+      try {
+        const customerTokens = await collectCustomerPushTokensServer(
+          orderData?.customerId || pData.customerId,
+          orderData?.customerEmail || pData.customerEmail,
+          orderData?.customerPushToken || pData.customerPushToken
+        );
+        if (customerTokens.length > 0) {
+          const shortId = orderId.slice(-6).toUpperCase();
+          const restName = orderData?.restaurantName || pData.restaurantName || 'the restaurant';
+          const totalNum = Number(orderData?.totalAmount ?? pData.totalAmount ?? 0);
+          const totalLabel = Number.isFinite(totalNum) && totalNum > 0 ? `R${totalNum.toFixed(2)}` : '';
+          const pushRes = await sendExpoPushNotification({
+            to: customerTokens,
+            title: "✅ Payment Successful — Order Placed!",
+            body: `Good news! Your payment for ${restName}${totalLabel ? ` (${totalLabel})` : ''} came through late and Order #${shortId} has now been placed.`,
+            sound: "default",
+            channelId: "order_alerts",
+            priority: "high",
+            data: {
+              type: 'LATE_PAYMENT_CONFIRMED',
+              orderId,
+              reference,
+              restaurantId: orderData?.restaurantId || pData.restaurantId || '',
+              path: `/track?orderId=${encodeURIComponent(orderId)}`,
+              url: `/track?orderId=${encodeURIComponent(orderId)}`,
+              fullUrl: `https://thecrave.co.za/track?orderId=${encodeURIComponent(orderId)}`
+            }
+          });
+          customerNotified = Boolean(pushRes.success);
+          console.log(`[Paystack Late Fulfill] Sent late-success Expo notification for ${reference} (order ${orderId}):`, pushRes.success);
+        }
+      } catch (pushErr) {
+        console.warn(`[Paystack Late Fulfill] Customer success push error for ${reference}:`, pushErr);
+      }
+    }
+
+    if (orderId && orderData) {
+      void detectAndRecordDuplicateChargesForOrderServer(orderId, orderData).catch((dupErr) => {
+        console.warn(`[Paystack Duplicate Check] Post-fulfill check note for ${orderId}:`, dupErr);
+      });
+    }
+
+    return { ok: true, orderId: orderId || undefined, createdOnServer, customerNotified };
+  }
+
+  async function finalizeExpiredWatchAttemptServer(reference: string) {
+    clearPaystackWatchTimers(reference);
+    if (!db) return;
+
+    try {
+      // 1. Check if already fulfilled in Firestore
+      const pendingRef = db.collection('pending_paystack_checkouts').doc(reference);
+      const pendingSnap = await pendingRef.get();
+      const pData = pendingSnap.exists ? (pendingSnap.data() || {}) : {};
+      if (pData.status === 'completed' || pData.status === 'confirmed_failed') {
+        return;
+      }
+
+      const existingOrderSnap = await db.collection('orders').where('paystackReference', '==', reference).limit(1).get();
+      if (!existingOrderSnap.empty) {
+        const existingDoc = existingOrderSnap.docs[0];
+        await fulfillLatePaystackOrderOnServer(
+          reference,
+          {
+            gatewayMode: existingDoc.data()?.paystackGatewayMode || 'live',
+            isLiveGateway: existingDoc.data()?.paymentMode === 'live',
+            domain: existingDoc.data()?.paystackDomain || 'live',
+            data: { reference, status: 'success' }
+          },
+          'watch_expiry'
+        );
+        return;
+      }
+
+      // 2. Final authoritative check against Paystack before declaring failure
+      const finalVerify = await verifyPaystackReferenceServer(reference);
+      if (finalVerify.status === 'success') {
+        await fulfillLatePaystackOrderOnServer(reference, finalVerify, 'watch_expiry');
+        return;
+      }
+
+      // 3. Window expired & Paystack still did not approve -> lock as confirmed_failed and notify customer via Expo Push
+      const now = new Date().toISOString();
+      const shouldNotifyFailure = await db.runTransaction(async (tx) => {
+        const curSnap = await tx.get(pendingRef);
+        const cur = curSnap.exists ? (curSnap.data() || {}) : {};
+        if (cur.status === 'completed' || cur.status === 'confirmed_failed' || cur.customerOutcomePushSent) {
+          return false;
+        }
+        tx.set(pendingRef, {
+          reference,
+          status: 'confirmed_failed',
+          lateWatchActive: false,
+          failedConfirmedAt: now,
+          finalPaystackStatus: finalVerify.paystackStatus || 'failed',
+          customerOutcomePushSent: true,
+          customerOutcomeType: 'late_failed'
+        }, { merge: true });
+        return true;
+      });
+
+      if (shouldNotifyFailure) {
+        const tokens = await collectCustomerPushTokensServer(
+          pData.customerId,
+          pData.customerEmail,
+          pData.customerPushToken
+        );
+        if (tokens.length > 0) {
+          const restName = pData.restaurantName || 'the restaurant';
+          const totalNum = Number(pData.totalAmount ?? 0);
+          const totalLabel = Number.isFinite(totalNum) && totalNum > 0 ? ` (${`R${totalNum.toFixed(2)}`})` : '';
+          await sendExpoPushNotification({
+            to: tokens,
+            title: "❌ Payment Failed — Order Not Placed",
+            body: `We checked if your payment for ${restName}${totalLabel} came through late, but unfortunately it failed. No order was placed.`,
+            sound: "default",
+            channelId: "order_alerts",
+            priority: "high",
+            data: {
+              type: 'LATE_PAYMENT_FAILED',
+              reference,
+              restaurantId: pData.restaurantId || '',
+              path: '/order',
+              url: '/order',
+              fullUrl: 'https://thecrave.co.za/order'
+            }
+          });
+          console.log(`[Paystack Late Watch] Sent confirmed-failure Expo notification for ${reference}`);
+        }
+      }
+    } catch (err) {
+      console.error(`[Paystack Late Watch] Finalize failed for ${reference}:`, err);
+    }
+  }
+
+  const schedulePaystackWatchTimers = (reference: string, expiresAtMs: number) => {
+    clearPaystackWatchTimers(reference);
+    const nowMs = Date.now();
+    const remainingMs = Math.max(1000, expiresAtMs - nowMs);
+    const timers: NodeJS.Timeout[] = [];
+
+    const pollOffsets = [10_000, 22_000, 36_000, 50_000];
+    for (const offset of pollOffsets) {
+      if (offset < remainingMs - 2500) {
+        timers.push(
+          setTimeout(async () => {
+            try {
+              const check = await verifyPaystackReferenceServer(reference);
+              if (check.status === 'success') {
+                await fulfillLatePaystackOrderOnServer(reference, check, 'watch_poll');
+              }
+            } catch {}
+          }, offset)
+        );
+      }
+    }
+
+    timers.push(
+      setTimeout(() => {
+        void finalizeExpiredWatchAttemptServer(reference);
+      }, remainingMs)
+    );
+
+    activePaystackWatchTimers.set(reference, timers);
+  };
+
+  // Backup sweeper every 5s so expired watch windows still finalize even across server restarts
+  const latePaystackWatchSweeper = setInterval(async () => {
+    if (!db) return;
+    try {
+      const watchingSnap = await db.collection('pending_paystack_checkouts').where('status', '==', 'watching').get();
+      if (watchingSnap.empty) return;
+      const nowMs = Date.now();
+      for (const docSnap of watchingSnap.docs) {
+        const d = docSnap.data() || {};
+        const expMs = Number(d.watchExpiresAtMs || 0);
+        if (expMs > 0 && nowMs >= expMs) {
+          await finalizeExpiredWatchAttemptServer(docSnap.id);
+        } else {
+          // Mid-watch check in case webhook didn't fire or server restarted mid-window
+          const check = await verifyPaystackReferenceServer(docSnap.id);
+          if (check.status === 'success') {
+            await fulfillLatePaystackOrderOnServer(docSnap.id, check, 'watch_poll');
+          }
+        }
+      }
+    } catch {
+      // Quietly ignore transient sweep errors
+    }
+  }, 5000);
+
+  server.on('close', () => {
+    clearInterval(latePaystackWatchSweeper);
+    activePaystackWatchTimers.forEach((timers) => timers.forEach((t) => clearTimeout(t)));
+    activePaystackWatchTimers.clear();
+  });
+
+  // Paystack verification route (supports both Live and Test secret keys, pending detection, & existing order check)
+  app.get("/api/paystack/verify/:reference", async (req, res) => {
+    const safeRef = String(req.params.reference || '').trim();
+    if (!safeRef || !/^[A-Za-z0-9._-]{3,128}$/.test(safeRef)) {
+      return res.status(400).json({ status: "failed", paystackStatus: "invalid_reference", message: "Invalid payment reference format." });
+    }
+
+    let existingOrderId: string | null = null;
+    if (db) {
+      try {
+        const existingSnap = await db.collection('orders').where('paystackReference', '==', safeRef).limit(1).get();
+        if (!existingSnap.empty) {
+          existingOrderId = existingSnap.docs[0].id;
+        }
+      } catch (e) {
+        console.warn("Could not check existing order for paystackReference:", e);
+      }
+    }
+
+    const result = await verifyPaystackReferenceServer(safeRef);
+    if (result.status === 'success') {
+      return res.status(200).json({
+        status: "success",
+        gatewayMode: result.gatewayMode,
+        isLiveGateway: result.isLiveGateway,
+        domain: result.domain,
+        existingOrderId,
+        ...(result.confirmedVia ? { confirmedVia: result.confirmedVia } : {}),
+        data: result.data
+      });
+    }
+    if (result.status === 'pending') {
+      return res.status(202).json({
+        status: "pending",
+        paystackStatus: result.paystackStatus || 'pending',
+        message: result.message || "Payment is still being confirmed by Paystack.",
+        existingOrderId,
+        data: result.data
+      });
+    }
+    return res.status(400).json({
+      status: "failed",
+      paystackStatus: result.paystackStatus || "unknown",
+      existingOrderId,
+      message: result.message || "Verification failed"
+    });
+  });
+
+  // Authenticated endpoint to start the 60s server + webhook confirmation watch window for an unconfirmed/failed popup attempt
+  app.post("/api/paystack/watch-attempt", async (req, res) => {
+    if (!db) {
+      return res.status(503).json({ status: "error", message: "Database is unavailable." });
+    }
+    const idToken = extractFirebaseIdToken(req);
+    if (!idToken) {
+      return res.status(401).json({ status: "error", message: "Sign in required." });
+    }
+
+    let decoded: any;
+    try {
+      decoded = await verifyFirebaseToken(idToken);
+    } catch {
+      return res.status(401).json({ status: "error", message: "Invalid or expired session." });
+    }
+
+    const callerUid = String(decoded?.uid || decoded?.user_id || decoded?.sub || '').trim();
+    const callerEmail = String(decoded?.email || '').trim().toLowerCase();
+    const safeRef = String(req.body?.reference || '').trim();
+    if (!safeRef || !/^[A-Za-z0-9._-]{3,128}$/.test(safeRef)) {
+      return res.status(400).json({ status: "error", message: "Invalid payment reference." });
+    }
+
+    const pendingRef = db.collection('pending_paystack_checkouts').doc(safeRef);
+    const existingPendingSnap = await pendingRef.get();
+    const existingPending = existingPendingSnap.exists ? (existingPendingSnap.data() || {}) : null;
+
+    if (existingPending) {
+      const ownerId = String(existingPending.customerId || '').trim();
+      const ownerEmail = String(existingPending.customerEmail || '').trim().toLowerCase();
+      if (ownerId && ownerId !== callerUid && (!ownerEmail || ownerEmail !== callerEmail)) {
+        return res.status(403).json({ status: "error", message: "Unauthorized payment reference." });
+      }
+      if (existingPending.status === 'completed' && existingPending.orderId) {
+        return res.status(200).json({
+          status: 'completed',
+          reference: safeRef,
+          orderId: existingPending.orderId
+        });
+      }
+      if (existingPending.status === 'confirmed_failed') {
+        return res.status(200).json({
+          status: 'confirmed_failed',
+          reference: safeRef
+        });
+      }
+    }
+
+    const incomingPrepared = req.body?.preparedOrderData && typeof req.body.preparedOrderData === 'object'
+      ? stripUndefinedServer(req.body.preparedOrderData)
+      : null;
+
+    if (incomingPrepared?.customerId && incomingPrepared.customerId !== callerUid) {
+      return res.status(403).json({ status: "error", message: "Customer mismatch on checkout draft." });
+    }
+
+    const customerPushToken = typeof req.body?.customerPushToken === 'string' && isValidExpoPushToken(req.body.customerPushToken)
+      ? req.body.customerPushToken.trim()
+      : existingPending?.customerPushToken;
+
+    const nowMs = Date.now();
+    const expiresAtMs = existingPending?.watchExpiresAtMs && Number(existingPending.watchExpiresAtMs) > nowMs
+      ? Number(existingPending.watchExpiresAtMs)
+      : (nowMs + PAYSTACK_LATE_WATCH_WINDOW_MS);
+
+    await pendingRef.set(stripUndefinedServer({
+      reference: safeRef,
+      customerId: callerUid,
+      customerEmail: callerEmail || existingPending?.customerEmail || '',
+      restaurantId: String(req.body?.restaurantId || existingPending?.restaurantId || incomingPrepared?.restaurantId || ''),
+      restaurantName: String(req.body?.restaurantName || existingPending?.restaurantName || incomingPrepared?.restaurantName || ''),
+      totalAmount: Number(req.body?.totalAmount ?? existingPending?.totalAmount ?? incomingPrepared?.totalAmount ?? 0),
+      ...(customerPushToken ? { customerPushToken } : {}),
+      ...(incomingPrepared && !existingPending?.preparedOrderData ? { preparedOrderData: incomingPrepared } : {}),
+      ...(typeof req.body?.isTestAccountOrRestaurant === 'boolean' ? { isTestAccountOrRestaurant: req.body.isTestAccountOrRestaurant } : {}),
+      ...(typeof req.body?.plannedRefundDebtRepaid === 'number' ? { plannedRefundDebtRepaid: req.body.plannedRefundDebtRepaid } : {}),
+      ...(typeof req.body?.plannedCodDebtRepaid === 'number' ? { plannedCodDebtRepaid: req.body.plannedCodDebtRepaid } : {}),
+      lateWatchActive: true,
+      status: 'watching',
+      triggerReason: String(req.body?.triggerReason || 'popup_unconfirmed'),
+      watchStartedAtMs: existingPending?.watchStartedAtMs || nowMs,
+      watchExpiresAtMs: expiresAtMs,
+      createdAt: existingPending?.createdAt || new Date().toISOString()
+    }), { merge: true });
+
+    // Check immediately if Paystack or an existing order already succeeded right at the start of watch
+    const existingOrderSnap = await db.collection('orders').where('paystackReference', '==', safeRef).limit(1).get();
+    if (!existingOrderSnap.empty) {
+      const exDoc = existingOrderSnap.docs[0];
+      const done = await fulfillLatePaystackOrderOnServer(safeRef, {
+        gatewayMode: exDoc.data()?.paystackGatewayMode || 'live',
+        isLiveGateway: exDoc.data()?.paymentMode === 'live',
+        domain: exDoc.data()?.paystackDomain || 'live',
+        data: { reference: safeRef, status: 'success' }
+      }, 'watch_start');
+      return res.status(200).json({ status: 'completed', reference: safeRef, orderId: done.orderId });
+    }
+
+    const immediateCheck = await verifyPaystackReferenceServer(safeRef);
+    if (immediateCheck.status === 'success') {
+      const done = await fulfillLatePaystackOrderOnServer(safeRef, immediateCheck, 'watch_start');
+      return res.status(200).json({ status: 'completed', reference: safeRef, orderId: done.orderId });
+    }
+
+    schedulePaystackWatchTimers(safeRef, expiresAtMs);
+    return res.status(200).json({
+      status: 'watching',
+      reference: safeRef,
+      expiresAtMs,
+      windowSeconds: Math.max(1, Math.ceil((expiresAtMs - Date.now()) / 1000))
+    });
+  });
+
+  // Authenticated recovery endpoint: checks Paystack directly for recent unfulfilled paid transactions belonging to the signed-in customer
+  app.post("/api/paystack/recover-recent", async (req, res) => {
+    const idToken = extractFirebaseIdToken(req);
+    if (!idToken) {
+      return res.status(401).json({ status: "error", message: "Sign in required to confirm payment with Paystack." });
+    }
+
+    let decoded: any;
+    try {
+      decoded = await verifyFirebaseToken(idToken);
+    } catch (err) {
+      return res.status(401).json({ status: "error", message: "Invalid or expired authentication session." });
+    }
+
+    const callerUid = String(decoded?.uid || decoded?.user_id || decoded?.sub || '').trim();
+    const callerEmail = String(decoded?.email || '').trim().toLowerCase();
+    if (!callerUid || !callerEmail) {
+      return res.status(401).json({ status: "error", message: "Verified user email required." });
+    }
+
+    const rawCandidateRefs = Array.isArray(req.body?.candidateReferences) ? req.body.candidateReferences : [];
+    const candidateReferences: string[] = Array.from(
+      new Set(
+        rawCandidateRefs
+          .map((r: any) => String(r || '').trim())
+          .filter((r: string) => /^[A-Za-z0-9._-]{3,128}$/.test(r))
+      )
+    ).slice(0, 10) as string[];
+    const expectedAmountZar = Number(req.body?.expectedAmount || 0);
+    const expectedAmountCents = expectedAmountZar > 0 ? Math.round(expectedAmountZar * 100) : 0;
+    const includeTest = Boolean(req.body?.includeTest);
+
+    const candidateKeys = await getPaystackCandidateKeys();
+    const keysToSearch = includeTest
+      ? candidateKeys
+      : candidateKeys.filter(k => k.startsWith('sk_live_'));
+    const effectiveKeys = keysToSearch.length > 0 ? keysToSearch : candidateKeys;
+
+    if (effectiveKeys.length === 0) {
+      return res.status(200).json({ status: "not_found", matches: [] });
+    }
+
+    const foundMap = new Map<string, any>();
+
+    const checkOrderExistsForRef = async (ref: string): Promise<boolean> => {
+      if (!db) return false;
+      try {
+        const snap = await db.collection('orders').where('paystackReference', '==', ref).limit(1).get();
+        return !snap.empty;
+      } catch {
+        return false;
+      }
+    };
+
+    // 1. Check any explicit candidate references first
+    for (const ref of candidateReferences) {
+      if (await checkOrderExistsForRef(ref)) continue;
+
+      let ownsPendingCheckout = false;
+      if (db) {
+        try {
+          const pSnap = await db.collection('pending_paystack_checkouts').doc(ref).get();
+          if (pSnap.exists) {
+            const pData = pSnap.data() || {};
+            if (pData.customerId === callerUid || String(pData.customerEmail || '').toLowerCase() === callerEmail) {
+              ownsPendingCheckout = true;
+            }
+          }
+        } catch {}
+      }
+
+      for (const key of effectiveKeys) {
+        try {
+          const resp = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(ref)}`, {
+            headers: { Authorization: `Bearer ${key}` }
+          });
+          const payload = await resp.json();
+          if (payload?.status && String(payload?.data?.status || '').toLowerCase() === 'success') {
+            const tx = payload.data;
+            const txEmail = String(tx?.customer?.email || '').trim().toLowerCase();
+            if (txEmail === callerEmail || ownsPendingCheckout) {
+              const paystackDomain = tx?.domain === 'live' ? 'live' : 'test';
+              const isLiveGateway = paystackDomain === 'live' && key.startsWith('sk_live_');
+              foundMap.set(tx.reference, {
+                reference: tx.reference,
+                amountCents: Number(tx.amount || 0),
+                amountZar: Math.round(Number(tx.amount || 0)) / 100,
+                paidAt: tx.paid_at || tx.created_at || new Date().toISOString(),
+                channel: tx.channel || 'card',
+                gatewayMode: isLiveGateway ? 'live' : 'test',
+                isLiveGateway,
+                domain: paystackDomain,
+                amountMatched: expectedAmountCents > 0 ? Math.abs(Number(tx.amount || 0) - expectedAmountCents) <= 150 : true,
+                data: tx
+              });
+              break;
+            }
+          }
+        } catch (err) {
+          console.warn("Recover-recent ref verify error:", err);
+        }
+      }
+    }
+
+    // 2. Query recent successful Paystack transactions for this customer's email (last 24h)
+    const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
+    for (const key of effectiveKeys) {
+      try {
+        const listResp = await fetch(`https://api.paystack.co/transaction?status=success&perPage=30`, {
+          headers: { Authorization: `Bearer ${key}` }
+        });
+        const listPayload = await listResp.json();
+        const txList = Array.isArray(listPayload?.data) ? listPayload.data : [];
+
+        for (const tx of txList) {
+          if (!tx?.reference || foundMap.has(tx.reference)) continue;
+          if (String(tx.status || '').toLowerCase() !== 'success') continue;
+          const txEmail = String(tx?.customer?.email || '').trim().toLowerCase();
+          if (txEmail !== callerEmail) continue;
+
+          const txTimeMs = new Date(tx.paid_at || tx.created_at || 0).getTime();
+          if (txTimeMs && txTimeMs < cutoffMs) continue;
+
+          const amountCents = Number(tx.amount || 0);
+          const amountMatched = expectedAmountCents > 0 ? Math.abs(amountCents - expectedAmountCents) <= 150 : true;
+          if (expectedAmountCents > 0 && !amountMatched) continue;
+
+          if (await checkOrderExistsForRef(tx.reference)) continue;
+
+          const paystackDomain = tx?.domain === 'live' ? 'live' : 'test';
+          const isLiveGateway = paystackDomain === 'live' && key.startsWith('sk_live_');
+          foundMap.set(tx.reference, {
+            reference: tx.reference,
+            amountCents,
+            amountZar: Math.round(amountCents) / 100,
+            paidAt: tx.paid_at || tx.created_at || new Date().toISOString(),
+            channel: tx.channel || 'card',
+            gatewayMode: isLiveGateway ? 'live' : 'test',
+            isLiveGateway,
+            domain: paystackDomain,
+            amountMatched,
+            data: tx
+          });
+        }
+      } catch (err) {
+        console.warn("Recover-recent transaction list error:", err);
+      }
+    }
+
+    const matches = Array.from(foundMap.values()).sort((a, b) => {
+      if (a.amountMatched !== b.amountMatched) return a.amountMatched ? -1 : 1;
+      return new Date(b.paidAt || 0).getTime() - new Date(a.paidAt || 0).getTime();
+    });
+
+    return res.status(200).json({
+      status: matches.length > 0 ? "found" : "not_found",
+      matches
+    });
+  });
+
+  // Paystack Webhook listener (verifies HMAC-SHA512 signature, creates late orders atomically, and pushes customer confirmation)
+  app.post("/api/paystack/webhook", async (req: any, res) => {
+    const signature = String(req.headers['x-paystack-signature'] || '').trim();
+    const rawBodyBuf: Buffer = req.rawBody instanceof Buffer
+      ? req.rawBody
+      : Buffer.from(JSON.stringify(req.body || {}));
+
+    const candidateKeys = await getPaystackCandidateKeys();
+    if (!signature || candidateKeys.length === 0) {
+      return res.sendStatus(401);
+    }
+
+    let matchedKey: string | null = null;
+    for (const key of candidateKeys) {
+      const expectedSig = crypto.createHmac('sha512', key).update(rawBodyBuf).digest('hex');
+      const sigBuf = Buffer.from(signature, 'utf8');
+      const expBuf = Buffer.from(expectedSig, 'utf8');
+      if (sigBuf.length === expBuf.length && crypto.timingSafeEqual(sigBuf, expBuf)) {
+        matchedKey = key;
+        break;
+      }
+    }
+
+    if (!matchedKey) {
+      return res.sendStatus(401);
+    }
+
+    const event = req.body?.event;
+    const txData = req.body?.data;
+    const reference = String(txData?.reference || '').trim();
+
+    if (event === 'charge.success' && reference && db) {
+      try {
+        const paystackDomain: 'live' | 'test' = txData?.domain === 'live' ? 'live' : 'test';
+        const isLiveGateway = paystackDomain === 'live' && matchedKey.startsWith('sk_live_');
+        const verifiedPayload = {
+          id: txData.id,
+          reference,
+          status: txData.status,
+          amount: txData.amount,
+          currency: txData.currency,
+          channel: txData.channel,
+          domain: paystackDomain,
+          paid_at: txData.paid_at || new Date().toISOString(),
+          ...(txData.subaccount ? { subaccount: txData.subaccount } : {}),
+          ...(txData.fees_split ? { fees_split: txData.fees_split } : {}),
+          ...(txData.transaction_charge !== undefined ? { transaction_charge: txData.transaction_charge } : {}),
+          ...(txData.customer?.email ? { customer: { email: txData.customer.email } } : {})
+        };
+
+        await db.collection('pending_paystack_checkouts').doc(reference).set({
+          reference,
+          webhookConfirmed: true,
+          paystackStatus: 'success',
+          gatewayMode: isLiveGateway ? 'live' : 'test',
+          isLiveGateway,
+          domain: paystackDomain,
+          webhookConfirmedAt: new Date().toISOString(),
+          verifiedPayload
+        }, { merge: true });
+
+        const fulfillOutcome = await fulfillLatePaystackOrderOnServer(
+          reference,
+          {
+            gatewayMode: isLiveGateway ? 'live' : 'test',
+            isLiveGateway,
+            domain: paystackDomain,
+            data: verifiedPayload
+          },
+          'webhook'
+        );
+
+        // If this webhook reference did NOT fulfill an order (e.g. an extra attempt settled late after another reference succeeded),
+        // match it against the customer's recent paid online order and raise a duplicate-payment alert for customer review.
+        if (!fulfillOutcome.orderId) {
+          void handleUnlinkedWebhookChargeDuplicateCheckServer({
+            tx: verifiedPayload,
+            gatewayMode: isLiveGateway ? 'live' : 'test'
+          }).catch((dupErr) => {
+            console.warn(`[Paystack Webhook] Unlinked duplicate scan error for ${reference}:`, dupErr);
+          });
+        }
+      } catch (err) {
+        console.error("[Paystack Webhook] Failed to process charge.success:", err);
+      }
+    }
+
+    return res.sendStatus(200);
   });
 
   const getTokenVerifierAuth = () => {
@@ -3156,10 +4486,11 @@ Return a structured JSON object:
         const settingsSnap = await db.collection("settings").doc("business").get();
         if (settingsSnap && settingsSnap.exists) {
           const bData = settingsSnap.data() || {};
-          const bSecret = bData?.paystackSecretKey?.trim() || "";
+          const bank = bData.bankDetails || {};
+          const bSecret = (bData.paystackSecretKey || bank.paystackSecretKey || "").trim();
           secretKey = preferTestMode
-            ? (bData?.paystackTestSecretKey?.trim() || (bSecret.startsWith("sk_test_") ? bSecret : ""))
-            : (bData?.paystackLiveSecretKey?.trim() || (bSecret.startsWith("sk_live_") ? bSecret : ""));
+            ? ((bData.paystackTestSecretKey || bank.paystackTestSecretKey || "").trim() || (bSecret.startsWith("sk_test_") ? bSecret : ""))
+            : ((bData.paystackLiveSecretKey || bank.paystackLiveSecretKey || "").trim() || (bSecret.startsWith("sk_live_") ? bSecret : ""));
         }
       } catch (err) {
         console.warn("Could not read business settings for Paystack secret key:", err);
@@ -3388,6 +4719,720 @@ Return a structured JSON object:
     } catch (error: any) {
       console.error("[Paystack Refund Status] Error:", error);
       return res.status(500).json({ status: "error", message: error?.message || "Failed to check refund status." });
+    }
+  });
+
+  function computeEstimatedRestaurantSubaccountShareServer(
+    tx: any,
+    extraAmountZar: number,
+    activeOrderData: any,
+    restaurantData: any
+  ): {
+    paystackSubaccountCode: string;
+    hasSubaccountSplit: boolean;
+    estimatedRestaurantSubaccountShare: number;
+  } {
+    const txSubaccountCode =
+      typeof tx?.subaccount === 'string'
+        ? tx.subaccount.trim()
+        : String(tx?.subaccount?.subaccount_code || tx?.subaccount?.code || '').trim();
+    const orderSubCode = String(activeOrderData?.paystackSubaccountCode || '').trim();
+    const restSubCode = String(restaurantData?.paystackSubaccountCode || '').trim();
+    const resolvedSubCode = txSubaccountCode || orderSubCode || (tx?.subaccount !== null ? restSubCode : '');
+    const hasSubaccountSplit = Boolean(resolvedSubCode);
+
+    if (!hasSubaccountSplit || extraAmountZar <= 0) {
+      return {
+        paystackSubaccountCode: resolvedSubCode,
+        hasSubaccountSplit,
+        estimatedRestaurantSubaccountShare: 0
+      };
+    }
+
+    const feesSplitSubKobo = Number(tx?.fees_split?.subaccount || 0);
+    if (Number.isFinite(feesSplitSubKobo) && feesSplitSubKobo > 0) {
+      return {
+        paystackSubaccountCode: resolvedSubCode,
+        hasSubaccountSplit: true,
+        estimatedRestaurantSubaccountShare: Math.min(
+          extraAmountZar,
+          Math.round(feesSplitSubKobo) / 100
+        )
+      };
+    }
+
+    const txChargeKobo = Number(tx?.transaction_charge || 0);
+    if (Number.isFinite(txChargeKobo) && txChargeKobo > 0) {
+      const remainderAfterPlatform = Math.max(0, extraAmountZar - txChargeKobo / 100);
+      return {
+        paystackSubaccountCode: resolvedSubCode,
+        hasSubaccountSplit: true,
+        estimatedRestaurantSubaccountShare: Math.min(
+          extraAmountZar,
+          Math.round(remainderAfterPlatform * 100) / 100
+        )
+      };
+    }
+
+    // Fallback: compute restaurant food base (+ in-house delivery share if applicable) proportionally
+    const itemsList = Array.isArray(activeOrderData?.items) ? activeOrderData.items : [];
+    const hasTrackedOrig = itemsList.length > 0 && itemsList.every((it: any) => typeof it?.originalPrice === 'number' && it.originalPrice > 0);
+    const itemsOriginalTotal = hasTrackedOrig
+      ? itemsList.reduce((sum: number, it: any) => sum + Number(it.originalPrice || 0) * Number(it?.quantity || 1), 0)
+      : 0;
+    const itemsGrossTotal = itemsList.reduce(
+      (sum: number, it: any) => sum + Number(it?.price || 0) * Number(it?.quantity || 1),
+      0
+    );
+    const fallbackCommRate = Number(activeOrderData?.appliedCommissionPercentage ?? 7);
+    const baseFoodShare = hasTrackedOrig
+      ? itemsOriginalTotal
+      : (itemsGrossTotal > 0 ? itemsGrossTotal / (1 + Math.max(0, fallbackCommRate) / 100) : 0);
+    const activeTotal = Math.max(0, Number(activeOrderData?.totalAmount || 0));
+    const ratio = activeTotal > 0 ? Math.min(1.5, extraAmountZar / activeTotal) : 1;
+    let estShare = baseFoodShare > 0
+      ? Math.round(baseFoodShare * ratio * 100) / 100
+      : Math.round(extraAmountZar * 0.8 * 100) / 100;
+    estShare = Math.max(0, Math.min(extraAmountZar, estShare));
+
+    return {
+      paystackSubaccountCode: resolvedSubCode,
+      hasSubaccountSplit: true,
+      estimatedRestaurantSubaccountShare: estShare
+    };
+  }
+
+  async function isPaystackRefAlreadyLinkedToOrderServer(reference: string): Promise<boolean> {
+    if (!db || !reference) return false;
+    try {
+      const orderSnap = await db.collection('orders').where('paystackReference', '==', reference).limit(1).get();
+      if (!orderSnap.empty) return true;
+      const lockSnap = await db.collection('paystack_fulfilled_refs').doc(reference).get();
+      if (lockSnap.exists && lockSnap.data()?.orderId) return true;
+    } catch {}
+    return false;
+  }
+
+  async function upsertDuplicatePaymentAlertServer(params: {
+    tx: any;
+    activeOrderId: string;
+    activeOrderData: any;
+    gatewayMode: 'live' | 'test';
+    restaurantData?: any;
+  }): Promise<{ createdOrUpdated: boolean; alertId?: string; pushSent?: boolean }> {
+    if (!db) return { createdOrUpdated: false };
+    const { tx, activeOrderId, activeOrderData, gatewayMode } = params;
+    const extraRef = String(tx?.reference || '').trim();
+    const activeRef = String(activeOrderData?.paystackReference || '').trim();
+
+    if (!extraRef || !activeOrderId || extraRef === activeRef) {
+      return { createdOrUpdated: false };
+    }
+    if (await isPaystackRefAlreadyLinkedToOrderServer(extraRef)) {
+      return { createdOrUpdated: false };
+    }
+
+    const extraAmountZar = Math.round(Number(tx?.amount || 0)) / 100;
+    if (!Number.isFinite(extraAmountZar) || extraAmountZar <= 0) {
+      return { createdOrUpdated: false };
+    }
+
+    const docId = extraRef.replace(/[/\\]/g, '_');
+    const restId = String(activeOrderData?.restaurantId || '').trim();
+    let restaurantData = params.restaurantData || null;
+    if (!restaurantData && restId) {
+      try {
+        const restSnap = await db.collection('restaurants').doc(restId).get();
+        if (restSnap.exists) restaurantData = restSnap.data() || null;
+      } catch {}
+    }
+
+    const subInfo = computeEstimatedRestaurantSubaccountShareServer(
+      tx,
+      extraAmountZar,
+      activeOrderData,
+      restaurantData
+    );
+
+    const nowIso = new Date().toISOString();
+    const alertRef = db.collection('duplicate_payment_alerts').doc(docId);
+
+    const txOutcome = await db.runTransaction(async (fTx) => {
+      const curSnap = await fTx.get(alertRef);
+      const cur = curSnap.exists ? (curSnap.data() || {}) : null;
+
+      if (cur && ['intentional_confirmed', 'refund_requested', 'refunded', 'resolved_manually'].includes(String(cur.status || ''))) {
+        return { skip: true, shouldPush: false };
+      }
+
+      const payload = stripUndefinedServer({
+        id: docId,
+        extraPaystackReference: extraRef,
+        ...(tx?.id !== undefined ? { extraPaystackTransactionId: tx.id } : {}),
+        extraAmount: extraAmountZar,
+        channel: String(tx?.channel || 'card'),
+        paidAt: String(tx?.paid_at || tx?.created_at || cur?.paidAt || nowIso),
+        gatewayMode,
+        activeOrderId,
+        activeOrderReference: activeRef,
+        activeOrderAmount: Math.round(Number(activeOrderData?.totalAmount || 0) * 100) / 100,
+        customerId: String(activeOrderData?.customerId || ''),
+        customerName: String(activeOrderData?.customerName || 'Customer'),
+        customerEmail: String(activeOrderData?.customerEmail || tx?.customer?.email || '').trim().toLowerCase(),
+        ...(activeOrderData?.customerPhone ? { customerPhone: String(activeOrderData.customerPhone) } : {}),
+        restaurantId: restId,
+        restaurantName: String(activeOrderData?.restaurantName || restaurantData?.name || ''),
+        ...(subInfo.paystackSubaccountCode ? { paystackSubaccountCode: subInfo.paystackSubaccountCode } : {}),
+        hasSubaccountSplit: subInfo.hasSubaccountSplit,
+        estimatedRestaurantSubaccountShare: subInfo.estimatedRestaurantSubaccountShare,
+        status: cur?.status || 'pending_customer_choice',
+        customerPromptPushSent: Boolean(cur?.customerPromptPushSent),
+        createdAt: cur?.createdAt || nowIso,
+        updatedAt: nowIso
+      });
+
+      fTx.set(alertRef, payload, { merge: true });
+      return {
+        skip: false,
+        shouldPush: !Boolean(cur?.customerPromptPushSent)
+      };
+    });
+
+    if (txOutcome.skip) {
+      return { createdOrUpdated: false, alertId: docId };
+    }
+
+    let pushSent = false;
+    if (txOutcome.shouldPush) {
+      try {
+        const customerTokens = await collectCustomerPushTokensServer(
+          activeOrderData?.customerId,
+          activeOrderData?.customerEmail || tx?.customer?.email,
+          activeOrderData?.customerPushToken
+        );
+        if (customerTokens.length > 0) {
+          const shortOrderId = activeOrderId.slice(-6).toUpperCase();
+          const restLabel = activeOrderData?.restaurantName || 'your order';
+          const pushRes = await sendExpoPushNotification({
+            to: customerTokens,
+            title: "⚠️ Extra Payment Detected — Intentional?",
+            body: `We spotted an extra payment of R${extraAmountZar.toFixed(2)} alongside Order #${shortOrderId} (${restLabel}). Was this intentional? Tap to confirm or request a refund.`,
+            sound: "default",
+            channelId: "order_alerts",
+            priority: "high",
+            data: {
+              type: 'DUPLICATE_PAYMENT_DETECTED',
+              orderId: activeOrderId,
+              alertId: docId,
+              extraReference: extraRef,
+              path: `/track?orderId=${encodeURIComponent(activeOrderId)}`,
+              url: `/track?orderId=${encodeURIComponent(activeOrderId)}`,
+              fullUrl: `https://thecrave.co.za/track?orderId=${encodeURIComponent(activeOrderId)}`
+            }
+          });
+          pushSent = Boolean(pushRes.success);
+          if (pushSent) {
+            await alertRef.set({ customerPromptPushSent: true, updatedAt: new Date().toISOString() }, { merge: true });
+          }
+        }
+      } catch (pushErr) {
+        console.warn(`[Paystack Duplicate] Push notification error for ${docId}:`, pushErr);
+      }
+    }
+
+    return { createdOrUpdated: true, alertId: docId, pushSent };
+  }
+
+  async function detectAndRecordDuplicateChargesForOrderServer(orderId: string, providedOrderData?: any): Promise<any[]> {
+    if (!db || !orderId) return [];
+
+    let orderData = providedOrderData;
+    if (!orderData) {
+      const snap = await db.collection('orders').doc(orderId).get();
+      if (!snap.exists) return [];
+      orderData = snap.data() || {};
+    }
+
+    if (orderData.paymentMethod !== 'online' || !orderData.paystackReference) {
+      return [];
+    }
+
+    const activeRef = String(orderData.paystackReference).trim();
+    const customerEmail = String(orderData.customerEmail || '').trim().toLowerCase();
+    const customerId = String(orderData.customerId || '').trim();
+    if (!customerEmail) return [];
+
+    const orderMs = new Date(orderData.createdAt || Date.now()).getTime() || Date.now();
+    const windowMs = 45 * 60 * 1000;
+
+    const isTestOrder = Boolean(
+      orderData.isTestOrder ||
+      orderData.isTestPayment ||
+      orderData.paymentMode === 'test' ||
+      orderData.paystackGatewayMode === 'test' ||
+      orderData.paystackDomain === 'test' ||
+      String(orderData.paystackPublicKey || '').trim().startsWith('pk_test_') ||
+      /^(sim_|test_|mock_|crave_test)/i.test(activeRef)
+    );
+
+    const candidateKeys = await getPaystackCandidateKeys();
+    const scopedKeys = isTestOrder
+      ? candidateKeys.filter((k) => k.startsWith('sk_test_'))
+      : candidateKeys.filter((k) => k.startsWith('sk_live_'));
+    const effectiveKeys = scopedKeys.length > 0 ? scopedKeys : candidateKeys;
+
+    let restaurantData: any = null;
+    if (orderData.restaurantId) {
+      try {
+        const restSnap = await db.collection('restaurants').doc(String(orderData.restaurantId)).get();
+        if (restSnap.exists) restaurantData = restSnap.data() || null;
+      } catch {}
+    }
+
+    const candidateTxs = new Map<string, { tx: any; gatewayMode: 'live' | 'test' }>();
+
+    // 1. Scan recent successful Paystack transactions for this customer's email within +-45 mins of order
+    for (const key of effectiveKeys) {
+      try {
+        const listResp = await fetch(`https://api.paystack.co/transaction?status=success&perPage=50`, {
+          headers: { Authorization: `Bearer ${key}` }
+        });
+        const listPayload = await listResp.json().catch(() => ({}));
+        const txList = Array.isArray(listPayload?.data) ? listPayload.data : [];
+
+        for (const tx of txList) {
+          const ref = String(tx?.reference || '').trim();
+          if (!ref || ref === activeRef || candidateTxs.has(ref)) continue;
+          if (String(tx?.status || '').toLowerCase() !== 'success') continue;
+
+          const txEmail = String(tx?.customer?.email || '').trim().toLowerCase();
+          if (txEmail !== customerEmail) continue;
+
+          const txMs = new Date(tx?.paid_at || tx?.created_at || 0).getTime();
+          if (txMs && Math.abs(txMs - orderMs) > windowMs) continue;
+
+          const paystackDomain = tx?.domain === 'live' ? 'live' : 'test';
+          const gatewayMode: 'live' | 'test' = paystackDomain === 'live' && key.startsWith('sk_live_') ? 'live' : 'test';
+          candidateTxs.set(ref, { tx, gatewayMode });
+        }
+      } catch (err) {
+        console.warn('[Paystack Duplicate Scan] List error:', err);
+      }
+    }
+
+    // 2. Also check any recent pending_paystack_checkouts by customerId whose reference never got linked to an order
+    if (customerId) {
+      try {
+        const pSnap = await db.collection('pending_paystack_checkouts').where('customerId', '==', customerId).get();
+        for (const pDoc of pSnap.docs) {
+          const pData = pDoc.data() || {};
+          const pRef = String(pData.reference || pDoc.id || '').trim();
+          if (!pRef || pRef === activeRef || candidateTxs.has(pRef)) continue;
+          if (pData.orderId) continue;
+          const pMs = new Date(pData.createdAt || pData.watchStartedAtMs || 0).getTime();
+          if (pMs && Math.abs(pMs - orderMs) > windowMs) continue;
+
+          const verifyRes = await verifyPaystackReferenceServer(pRef);
+          if (verifyRes.status === 'success' && verifyRes.data) {
+            candidateTxs.set(pRef, {
+              tx: verifyRes.data,
+              gatewayMode: verifyRes.gatewayMode === 'live' ? 'live' : 'test'
+            });
+          }
+        }
+      } catch {}
+    }
+
+    // 3. Filter out any ref that belongs to a real order and upsert alerts for genuine duplicates
+    for (const [ref, entry] of candidateTxs.entries()) {
+      await upsertDuplicatePaymentAlertServer({
+        tx: { ...entry.tx, reference: ref },
+        activeOrderId: orderId,
+        activeOrderData: orderData,
+        gatewayMode: entry.gatewayMode,
+        restaurantData
+      });
+    }
+
+    const alertsSnap = await db.collection('duplicate_payment_alerts').where('activeOrderId', '==', orderId).get();
+    return alertsSnap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
+  }
+
+  async function handleUnlinkedWebhookChargeDuplicateCheckServer(params: {
+    tx: any;
+    gatewayMode: 'live' | 'test';
+  }) {
+    if (!db) return;
+    const { tx, gatewayMode } = params;
+    const reference = String(tx?.reference || '').trim();
+    if (!reference) return;
+
+    if (await isPaystackRefAlreadyLinkedToOrderServer(reference)) {
+      return;
+    }
+
+    const txEmail = String(tx?.customer?.email || '').trim().toLowerCase();
+    let pendingCustomerId = '';
+    try {
+      const pSnap = await db.collection('pending_paystack_checkouts').doc(reference).get();
+      if (pSnap.exists) {
+        pendingCustomerId = String(pSnap.data()?.customerId || '').trim();
+      }
+    } catch {}
+
+    let candidateOrders: Array<{ id: string; data: any }> = [];
+    if (pendingCustomerId) {
+      const snapByUid = await db.collection('orders').where('customerId', '==', pendingCustomerId).get();
+      candidateOrders = snapByUid.docs.map((d: any) => ({ id: d.id, data: d.data() || {} }));
+    } else if (txEmail) {
+      const snapByEmail = await db.collection('orders').where('customerEmail', '==', txEmail).get();
+      candidateOrders = snapByEmail.docs.map((d: any) => ({ id: d.id, data: d.data() || {} }));
+    }
+
+    const txMs = new Date(tx?.paid_at || Date.now()).getTime() || Date.now();
+    const recentPaidOnline = candidateOrders
+      .filter((o) => {
+        if (o.data.paymentMethod !== 'online' || !o.data.paystackReference) return false;
+        if (o.data.paystackReference === reference) return false;
+        if (o.data.status === 'cancelled') return false;
+        const oMs = new Date(o.data.createdAt || 0).getTime();
+        return oMs > 0 && Math.abs(txMs - oMs) <= 60 * 60 * 1000;
+      })
+      .sort((a, b) => new Date(b.data.createdAt || 0).getTime() - new Date(a.data.createdAt || 0).getTime());
+
+    if (recentPaidOnline.length > 0) {
+      const targetOrder = recentPaidOnline[0];
+      await upsertDuplicatePaymentAlertServer({
+        tx,
+        activeOrderId: targetOrder.id,
+        activeOrderData: targetOrder.data,
+        gatewayMode
+      });
+    }
+  }
+
+  // Customer-triggered duplicate scan when viewing an order on TrackOrder
+  app.post("/api/paystack/check-duplicates", async (req, res) => {
+    if (!db) {
+      return res.status(503).json({ status: "error", message: "Database unavailable." });
+    }
+    const idToken = extractFirebaseIdToken(req);
+    if (!idToken) {
+      return res.status(401).json({ status: "error", message: "Sign in required." });
+    }
+
+    let decoded: any;
+    try {
+      decoded = await verifyFirebaseToken(idToken);
+    } catch {
+      return res.status(401).json({ status: "error", message: "Invalid or expired session." });
+    }
+
+    const callerUid = String(decoded?.uid || decoded?.user_id || decoded?.sub || '').trim();
+    const callerEmail = String(decoded?.email || '').trim().toLowerCase();
+    const orderId = typeof req.body?.orderId === 'string' ? req.body.orderId.trim() : '';
+
+    if (!orderId) {
+      return res.status(400).json({ status: "error", message: "orderId is required." });
+    }
+
+    try {
+      const orderSnap = await db.collection('orders').doc(orderId).get();
+      if (!orderSnap.exists) {
+        return res.status(404).json({ status: "error", message: "Order not found." });
+      }
+      const orderData = orderSnap.data() || {};
+      const orderOwnerUid = String(orderData.customerId || '').trim();
+      const orderOwnerEmail = String(orderData.customerEmail || '').trim().toLowerCase();
+
+      if (orderOwnerUid !== callerUid && (!callerEmail || orderOwnerEmail !== callerEmail)) {
+        return res.status(403).json({ status: "error", message: "Unauthorized for this order." });
+      }
+
+      const alerts = await detectAndRecordDuplicateChargesForOrderServer(orderId, orderData);
+      return res.status(200).json({ status: "ok", alerts });
+    } catch (err: any) {
+      console.error("[Paystack Check Duplicates] Error:", err);
+      return res.status(500).json({ status: "error", message: err?.message || "Failed to check duplicate payments." });
+    }
+  });
+
+  // Customer confirms whether an extra Paystack payment was intentional or requests a refund
+  app.post("/api/paystack/duplicate-decision", async (req, res) => {
+    if (!db) {
+      return res.status(503).json({ status: "error", message: "Database unavailable." });
+    }
+    const idToken = extractFirebaseIdToken(req);
+    if (!idToken) {
+      return res.status(401).json({ status: "error", message: "Sign in required." });
+    }
+
+    let decoded: any;
+    try {
+      decoded = await verifyFirebaseToken(idToken);
+    } catch {
+      return res.status(401).json({ status: "error", message: "Invalid or expired session." });
+    }
+
+    const callerUid = String(decoded?.uid || decoded?.user_id || decoded?.sub || '').trim();
+    const callerEmail = String(decoded?.email || '').trim().toLowerCase();
+    const alertId = typeof req.body?.alertId === 'string' ? req.body.alertId.trim() : '';
+    const decision = req.body?.decision === 'refund_requested' ? 'refund_requested' : req.body?.decision === 'intentional' ? 'intentional' : null;
+
+    if (!alertId || !decision) {
+      return res.status(400).json({ status: "error", message: "alertId and valid decision ('refund_requested' or 'intentional') are required." });
+    }
+
+    try {
+      const alertRef = db.collection('duplicate_payment_alerts').doc(alertId);
+      const alertSnap = await alertRef.get();
+      if (!alertSnap.exists) {
+        return res.status(404).json({ status: "error", message: "Duplicate payment alert not found." });
+      }
+      const alertData = alertSnap.data() || {};
+
+      const ownerUid = String(alertData.customerId || '').trim();
+      const ownerEmail = String(alertData.customerEmail || '').trim().toLowerCase();
+      if (ownerUid !== callerUid && (!callerEmail || ownerEmail !== callerEmail)) {
+        return res.status(403).json({ status: "error", message: "Unauthorized for this alert." });
+      }
+
+      if (['refunded', 'resolved_manually'].includes(String(alertData.status || ''))) {
+        return res.status(409).json({ status: "error", message: "This duplicate payment alert has already been refunded/resolved." });
+      }
+
+      const nowIso = new Date().toISOString();
+      const nextStatus = decision === 'refund_requested' ? 'refund_requested' : 'intentional_confirmed';
+      await alertRef.set({
+        status: nextStatus,
+        customerDecision: decision,
+        customerRespondedAt: nowIso,
+        updatedAt: nowIso
+      }, { merge: true });
+
+      return res.status(200).json({
+        status: "ok",
+        alertStatus: nextStatus,
+        decision
+      });
+    } catch (err: any) {
+      console.error("[Paystack Duplicate Decision] Error:", err);
+      return res.status(500).json({ status: "error", message: err?.message || "Failed to record decision." });
+    }
+  });
+
+  // Admin issues a refund for an unlinked extra Paystack charge (excluding active order) and adds restaurant recovery to ledger
+  app.post("/api/paystack/refund-duplicate", async (req, res) => {
+    const caller = await verifyAdminCaller(req);
+    if (!caller) {
+      return res.status(401).json({ status: "error", message: "Unauthorized: Admin authentication required." });
+    }
+    if (!db) {
+      return res.status(500).json({ status: "error", message: "Database unavailable." });
+    }
+
+    const alertId = typeof req.body?.alertId === 'string' ? req.body.alertId.trim() : '';
+    const actionMode: 'paystack' | 'manual_ledger_only' =
+      req.body?.actionMode === 'manual_ledger_only' ? 'manual_ledger_only' : 'paystack';
+    const rawAmount = req.body?.amount;
+    const rawRecovery = req.body?.restaurantRecoveryAmount;
+    const customerNote = typeof req.body?.customerNote === 'string' ? req.body.customerNote.trim().slice(0, 250) : '';
+    const merchantNote = typeof req.body?.merchantNote === 'string' ? req.body.merchantNote.trim().slice(0, 250) : '';
+
+    if (!alertId) {
+      return res.status(400).json({ status: "error", message: "alertId is required." });
+    }
+
+    try {
+      const alertRef = db.collection('duplicate_payment_alerts').doc(alertId);
+      const alertSnap = await alertRef.get();
+      if (!alertSnap.exists) {
+        return res.status(404).json({ status: "error", message: "Duplicate payment alert not found." });
+      }
+      const alertData = alertSnap.data() || {};
+
+      if (['refunded', 'resolved_manually'].includes(String(alertData.status || ''))) {
+        return res.status(409).json({ status: "error", message: "This duplicate charge has already been refunded/resolved." });
+      }
+
+      const extraRef = String(alertData.extraPaystackReference || '').trim();
+      const activeOrderId = String(alertData.activeOrderId || '').trim();
+      const activeOrderRef = String(alertData.activeOrderReference || '').trim();
+
+      if (!extraRef) {
+        return res.status(400).json({ status: "error", message: "Missing extra Paystack reference." });
+      }
+      if (extraRef === activeOrderRef || (await isPaystackRefAlreadyLinkedToOrderServer(extraRef))) {
+        return res.status(409).json({
+          status: "error",
+          message: "Safety block: This Paystack reference is linked to an active order and cannot be refunded as a duplicate."
+        });
+      }
+
+      const maxExtraAmount = Math.round(Number(alertData.extraAmount || 0) * 100) / 100;
+      if (!Number.isFinite(maxExtraAmount) || maxExtraAmount <= 0) {
+        return res.status(400).json({ status: "error", message: "Invalid duplicate payment amount." });
+      }
+
+      const refundAmountZar = rawAmount !== undefined && rawAmount !== null && rawAmount !== ''
+        ? Math.round(Number(rawAmount) * 100) / 100
+        : maxExtraAmount;
+
+      if (!Number.isFinite(refundAmountZar) || refundAmountZar <= 0 || refundAmountZar > maxExtraAmount + 0.01) {
+        return res.status(400).json({
+          status: "error",
+          message: `Refund amount must be between R0.01 and R${maxExtraAmount.toFixed(2)}.`
+        });
+      }
+
+      const clampedRefundZar = Math.min(refundAmountZar, maxExtraAmount);
+      const recoveryZar = rawRecovery !== undefined && rawRecovery !== null && rawRecovery !== ''
+        ? Math.max(0, Math.min(clampedRefundZar, Math.round(Number(rawRecovery) * 100) / 100))
+        : 0;
+
+      let refundStatus = actionMode === 'manual_ledger_only' ? 'manual_resolved' : 'pending';
+      let refundPaystackId: string | number = '';
+
+      if (actionMode === 'paystack') {
+        const isTestPayment = alertData.gatewayMode === 'test' || /^(sim_|test_|mock_|crave_test)/i.test(extraRef);
+        const secretKey = await resolvePaystackSecretKey(isTestPayment);
+        if (!secretKey) {
+          return res.status(500).json({
+            status: "error",
+            message: `Paystack ${isTestPayment ? 'test' : 'live'} secret key is not configured.`
+          });
+        }
+
+        const refundPayload = {
+          transaction: extraRef,
+          amount: Math.round(clampedRefundZar * 100),
+          currency: 'ZAR',
+          customer_note:
+            customerNote ||
+            `Duplicate payment refund (kept Order #${activeOrderId.slice(-6).toUpperCase()} active)`,
+          merchant_note:
+            merchantNote ||
+            `Duplicate charge refund (${extraRef}) excluding active order (${activeOrderRef}) by ${caller.email || caller.uid}${recoveryZar > 0 ? ` | Restaurant ledger recovery: R${recoveryZar.toFixed(2)}` : ''}`
+        };
+
+        const paystackRes = await fetch('https://api.paystack.co/refund', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${secretKey}`,
+            'Content-Type': 'application/json',
+            'Cache-Control': 'no-cache'
+          },
+          body: JSON.stringify(refundPayload)
+        });
+
+        const paystackData = await paystackRes.json().catch(() => ({}));
+        if (!paystackRes.ok || !paystackData?.status) {
+          return res.status(paystackRes.status >= 400 && paystackRes.status < 500 ? paystackRes.status : 502).json({
+            status: "error",
+            message: paystackData?.message || "Paystack rejected the duplicate refund request."
+          });
+        }
+
+        const pRefund = paystackData.data || {};
+        refundStatus = String(pRefund.status || 'pending').toLowerCase();
+        refundPaystackId = pRefund.id ?? '';
+      }
+
+      const nowIso = new Date().toISOString();
+      const restId = String(alertData.restaurantId || '').trim();
+
+      const ledgerResult = await db.runTransaction(async (tx) => {
+        let previousPendingRefundDebt = 0;
+        let newPendingRefundDebt = 0;
+
+        if (recoveryZar > 0 && restId) {
+          const restRef = db.collection('restaurants').doc(restId);
+          const restSnap = await tx.get(restRef);
+          previousPendingRefundDebt = restSnap.exists ? Math.max(0, Number(restSnap.data()?.pendingRefundDebt || 0)) : 0;
+          newPendingRefundDebt = Math.round((previousPendingRefundDebt + recoveryZar) * 100) / 100;
+          tx.set(restRef, { pendingRefundDebt: newPendingRefundDebt }, { merge: true });
+        }
+
+        if (recoveryZar > 0) {
+          const ledgerDocRef = db.collection('restaurant_refund_ledger').doc();
+          tx.set(ledgerDocRef, stripUndefinedServer({
+            id: ledgerDocRef.id,
+            alertId,
+            restaurantId: restId,
+            restaurantName: String(alertData.restaurantName || ''),
+            activeOrderId,
+            activeOrderReference: activeOrderRef,
+            extraPaystackReference: extraRef,
+            refundAmount: clampedRefundZar,
+            restaurantRecoveryAdded: recoveryZar,
+            previousPendingRefundDebt,
+            newPendingRefundDebt,
+            actionMode,
+            processedByEmail: caller.email || caller.uid,
+            createdAt: nowIso
+          }));
+        }
+
+        tx.set(alertRef, stripUndefinedServer({
+          status: actionMode === 'manual_ledger_only' ? 'resolved_manually' : 'refunded',
+          refundStatus,
+          refundAmount: clampedRefundZar,
+          refundPaystackId,
+          refundRestaurantDebtCharged: recoveryZar,
+          refundedAt: nowIso,
+          refundedByEmail: caller.email || caller.uid,
+          actionMode,
+          updatedAt: nowIso
+        }), { merge: true });
+
+        return { previousPendingRefundDebt, newPendingRefundDebt };
+      });
+
+      // Notify customer via Expo Push Notification that their extra payment was refunded
+      try {
+        const customerTokens = await collectCustomerPushTokensServer(
+          alertData.customerId,
+          alertData.customerEmail,
+          undefined
+        );
+        if (customerTokens.length > 0) {
+          const shortOrderId = activeOrderId ? activeOrderId.slice(-6).toUpperCase() : '';
+          await sendExpoPushNotification({
+            to: customerTokens,
+            title: "💸 Extra Payment Refunded",
+            body: `Your duplicate payment of R${clampedRefundZar.toFixed(2)} (Ref: ${extraRef}) has been refunded while Order #${shortOrderId} remains active.`,
+            sound: "default",
+            channelId: "order_alerts",
+            priority: "high",
+            data: {
+              type: 'DUPLICATE_REFUND_ISSUED',
+              orderId: activeOrderId,
+              alertId,
+              extraReference: extraRef,
+              path: activeOrderId ? `/track?orderId=${encodeURIComponent(activeOrderId)}` : '/track',
+              url: activeOrderId ? `/track?orderId=${encodeURIComponent(activeOrderId)}` : '/track',
+              fullUrl: activeOrderId
+                ? `https://thecrave.co.za/track?orderId=${encodeURIComponent(activeOrderId)}`
+                : 'https://thecrave.co.za/track'
+            }
+          });
+        }
+      } catch (pushErr) {
+        console.warn('[Paystack Duplicate Refund] Customer push note:', pushErr);
+      }
+
+      return res.status(200).json({
+        status: "success",
+        refundStatus,
+        refundAmount: clampedRefundZar,
+        refundPaystackId,
+        restaurantDebtAdded: recoveryZar,
+        newRestaurantRefundDebt: ledgerResult.newPendingRefundDebt,
+        actionMode
+      });
+    } catch (err: any) {
+      console.error("[Paystack Duplicate Refund] Error:", err);
+      return res.status(500).json({ status: "error", message: err?.message || "Failed to process duplicate refund." });
     }
   });
 
@@ -3968,22 +6013,84 @@ Return a structured JSON object:
     let drivers: any[] = [];
     let orders: any[] = [];
     let businessPricing: any = {};
+    const hqMap = new Map<string, any>();
 
     if (db) {
       try {
-        const [usersSnap, ordersSnap, settingsSnap] = await Promise.all([
+        const [usersSnap, ordersSnap, settingsSnap, hqsSnap, authSnap, inHouseSnap, locSnap] = await Promise.all([
           db.collection('users').where('role', '==', 'driver').get(),
           db.collection('orders').get(),
-          db.collection('settings').doc('business').get()
+          db.collection('settings').doc('business').get(),
+          db.collection('driver_hqs').get(),
+          db.collection('authorized_users').get(),
+          db.collection('in_house_drivers').get(),
+          db.collection('driver_locations').get()
         ]);
+
+        const authorizedDriverEmails = new Set<string>();
+        if (authSnap && !authSnap.empty) {
+          authSnap.docs.forEach((doc: any) => {
+            const a = doc.data() || {};
+            if (a.role === 'driver' && !a.isDriverHq) {
+              const em = String(a.email || doc.id || '').trim().toLowerCase();
+              if (em) authorizedDriverEmails.add(em);
+            }
+          });
+        }
+
+        const inHouseEmails = new Set<string>();
+        const inHouseUids = new Set<string>();
+        if (inHouseSnap && !inHouseSnap.empty) {
+          inHouseSnap.docs.forEach((doc: any) => {
+            const d = doc.data() || {};
+            if (d.status !== 'revoked') {
+              if (typeof d.email === 'string' && d.email.trim()) inHouseEmails.add(d.email.trim().toLowerCase());
+              if (typeof d.uid === 'string' && d.uid) inHouseUids.add(d.uid);
+            }
+          });
+        }
+        if (locSnap && !locSnap.empty) {
+          locSnap.docs.forEach((doc: any) => {
+            const loc = doc.data() || {};
+            if (loc.isInHouseDriver || loc.inHouseRestaurantId || doc.id.startsWith('inhouse_')) {
+              inHouseUids.add(doc.id);
+              if (typeof loc.driverEmail === 'string' && loc.driverEmail.trim()) {
+                inHouseEmails.add(loc.driverEmail.trim().toLowerCase());
+              }
+            }
+          });
+        }
+
         if (usersSnap && !usersSnap.empty) {
-          drivers = usersSnap.docs.map((doc: any) => ({ id: doc.id, ...doc.data() }));
+          drivers = usersSnap.docs
+            .map((doc: any) => ({ id: doc.id, ...doc.data() }))
+            .filter((d: any) => {
+              if (d.isDriverHq) return false;
+              const dEmail = String(d.email || '').trim().toLowerCase();
+              const dUid = d.id || d.uid || '';
+              if (
+                d.isInHouseDriver ||
+                Boolean(d.inHouseRestaurantId) ||
+                (dEmail && inHouseEmails.has(dEmail)) ||
+                (dUid && inHouseUids.has(dUid))
+              ) {
+                return false;
+              }
+              if (authSnap && !dEmail) return false;
+              if (authSnap && !authorizedDriverEmails.has(dEmail)) return false;
+              return true;
+            });
         }
         if (ordersSnap && !ordersSnap.empty) {
           orders = ordersSnap.docs.map((doc: any) => ({ id: doc.id, ...doc.data() }));
         }
         if (settingsSnap && settingsSnap.exists) {
           businessPricing = settingsSnap.data() || {};
+        }
+        if (hqsSnap && !hqsSnap.empty) {
+          hqsSnap.docs.forEach((doc: any) => {
+            hqMap.set(doc.id, { id: doc.id, ...doc.data() });
+          });
         }
       } catch (dbErr: any) {
         console.warn("[ERP Bridge] Firestore query warning:", dbErr?.message || dbErr);
@@ -4019,6 +6126,13 @@ Return a structured JSON object:
       let tipsTotal = 0;
       let platformTipFeesTotal = 0;
 
+      const batchCountMap = new Map<string, number>();
+      driverOrders.forEach((o: any) => {
+        if (o.batchId) {
+          batchCountMap.set(o.batchId, (batchCountMap.get(o.batchId) || 0) + 1);
+        }
+      });
+
       driverOrders.forEach((o: any) => {
         const orderFallback =
           rawFallback !== undefined && Number(rawFallback) > 0
@@ -4047,22 +6161,28 @@ Return a structured JSON object:
               ? haversineKmServer(o.pickupLocation.lat, o.pickupLocation.lng, o.location.lat, o.location.lng) * 1.3
               : 0;
 
-        const orderBaseFee = distanceKm > 0 ? orderBase : orderFallback;
+        const unbatchedBaseFee = distanceKm > 0 ? orderBase : orderFallback;
+        const isBatched = Boolean(o.is_batched === true || o.batchId || (o.batchId && (batchCountMap.get(o.batchId) || 0) > 1));
+        const orderBaseFee = isBatched ? Math.min(unbatchedBaseFee, 20) : unbatchedBaseFee;
+        const batchBasePlatformShare = isBatched
+          ? Math.max(0, Math.round((unbatchedBaseFee - orderBaseFee) * 100) / 100)
+          : 0;
         const orderExtraKm = distanceKm > 0 ? Math.max(0, distanceKm - 3) * effectivePerKmRate : 0;
         const orderGross = Math.round((orderBaseFee + orderExtraKm) * 100) / 100;
         const orderPlatformFee = Math.round(orderGross * 0.05 * 100) / 100;
+        const orderTotalPlatformShare = Math.round((batchBasePlatformShare + orderPlatformFee) * 100) / 100;
         const orderNet = Math.round((orderGross - orderPlatformFee) * 100) / 100;
 
         const isCodOrder = o.paymentMethod === 'cod' || o.isCod === true;
         if (isCodOrder) {
           codDeliveriesCount += 1;
-          codPlatformDeductions += orderPlatformFee;
+          codPlatformDeductions += orderTotalPlatformShare;
         } else {
           onlineDeliveriesCount += 1;
           baseFareEarnings += orderBaseFee;
           extraDistanceEarnings += orderExtraKm;
           grossDeliveryEarnings += orderGross;
-          platformDeliveryFeesRetained += orderPlatformFee;
+          platformDeliveryFeesRetained += orderTotalPlatformShare;
           netDeliveryEarnings += orderNet;
 
           if (o.tipAmount) {
@@ -4090,10 +6210,11 @@ Return a structured JSON object:
       totalOutstandingPayout += grossTotalOwed;
 
       const invoiceNumber = `INV-CRV-DRV-${driverId.substring(0, 6).toUpperCase()}-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}`;
-      const bankName = driver.bankDetails?.bankName || driver.bankName || 'Not Provided';
-      const accountHolder = driver.bankDetails?.accountHolderName || driver.accountHolder || driver.displayName || driver.name || 'N/A';
-      const accountNumber = driver.bankDetails?.accountNumber || driver.accountNumber || 'N/A';
-      const branchCode = driver.bankDetails?.branchCode || driver.branchCode || '051001';
+      const hqRecord = driver.driverHqId ? hqMap.get(driver.driverHqId) : null;
+      const bankName = (hqRecord?.bankName) || driver.bankDetails?.bankName || driver.bankName || 'Not Provided';
+      const accountHolder = (hqRecord?.accountHolder) || driver.bankDetails?.accountHolderName || driver.accountHolder || driver.displayName || driver.name || 'N/A';
+      const accountNumber = (hqRecord?.accountNumber) || driver.bankDetails?.accountNumber || driver.accountNumber || 'N/A';
+      const branchCode = (hqRecord?.branchCode) || driver.bankDetails?.branchCode || driver.branchCode || '051001';
       const accountType = driver.bankDetails?.accountType || 'Cheque / Current';
       const eftReference = `CRV-DRV-${driverId.substring(0, 6).toUpperCase()}`;
       const verificationStatus = (bankName !== 'Not Provided' && accountNumber !== 'N/A') 
@@ -4107,6 +6228,7 @@ Return a structured JSON object:
         driverEmail: driver.email || 'N/A',
         driverPhone: driver.phoneNumber || driver.phone || 'N/A',
         vehicleType: driver.driverVehicleType || driver.vehicleType || 'car',
+        ...(driver.driverHqId ? { driverHqId: driver.driverHqId, driverHqName: hqRecord?.name || driver.driverHqName || '' } : {}),
         driverPayoutMode: 'thursday_erp_csv',
         bankingDetails: {
           bankName,
@@ -5212,25 +7334,170 @@ Do NOT wrap output in markdown code block fence or add commentary text.`;
           }
         }
 
-        // Recalculate SARS compliance turnover strictly from live Paystack gateway orders
+        // Recalculate SARS compliance turnover strictly from Platform Earned Fees on verified LIVE gateway & COD fleet orders
+        // Excludes Restaurant Paystack subaccount food share & Independent Contractor Driver 95%/85% pass-throughs (#2010 SARS 3616)
         try {
-          const ordersSnap = await db.collection('orders').get();
+          const [ordersSnap, settingsSnap, expSnap, paySnap] = await Promise.all([
+            db.collection('orders').get(),
+            db.collection('settings').doc('business').get(),
+            db.collection('accounting_expenses').get(),
+            db.collection('accounting_payrolls').get(),
+          ]);
+
           const allOrders = ordersSnap?.docs ? ordersSnap.docs.map((d: any) => ({ id: d.id, ...d.data() })) : [];
-          const liveOrders = allOrders.filter(isLivePaystackOrderServer);
+          const businessPricing = settingsSnap?.exists ? (settingsSnap.data() || {}) : {};
+          const rawBase = businessPricing?.deliveryBaseFee;
+          const rawRate = businessPricing?.deliveryPerKmRate;
+          const rawFallback = businessPricing?.deliveryFee;
+          const effectivePerKmRate = rawRate !== undefined ? Math.max(0, Number(rawRate) || 0) : 6;
+
+          const liveOrders = allOrders.filter((o: any) => isLivePaystackOrderServer(o) && o.status === 'delivered');
+          const liveCodFleetOrders = allOrders.filter((o: any) => isLiveCourierCodOrderServer(o) && o.status === 'delivered');
           liveOrderCount = liveOrders.length;
-          liveTurnover = liveOrders.reduce((sum: number, o: any) => sum + (Number(o.totalAmount || o.total || 0) || 0), 0);
 
-          let totalOperatingExpenses = 0;
-          try {
-            const expSnap = await db.collection('accounting_expenses').get();
-            if (expSnap?.docs) {
-              totalOperatingExpenses = expSnap.docs.reduce((sum: number, d: any) => sum + Number(d.data()?.amount || 0), 0);
+          let platformServiceFees = 0;
+          let merchantCommissions = 0;
+          let deliveryFees5Percent = 0;
+          let tipFees15Percent = 0;
+          let deliveryPromoSubsidies = 0;
+          let paystackPlatformFeesNet65 = 0;
+          let grossGmvProcessed = 0;
+          let restaurantSubaccountExcluded = 0;
+          let onlineDriverPassThrough = 0;
+
+          const calcDeliveryBaseServer = (o: any) => {
+            const orderFallback =
+              rawFallback !== undefined && Number(rawFallback) > 0
+                ? Math.max(0, Number(rawFallback))
+                : rawBase !== undefined && Number(rawBase) > 0
+                  ? Math.max(0, Number(rawBase))
+                  : Math.max(0, Number(o.deliveryFee) || 30);
+            const orderBase =
+              rawBase !== undefined
+                ? (Number(rawBase) === 0 && effectivePerKmRate === 0 && rawFallback !== undefined && Number(rawFallback) > 0
+                    ? Math.max(0, Number(rawFallback))
+                    : Math.max(0, Number(rawBase) || 0))
+                : orderFallback;
+            const osmDist = Number(o.osmDistance || 0);
+            const hasCoords = Boolean(o.pickupLocation?.lat && o.pickupLocation?.lng && o.location?.lat && o.location?.lng);
+            const distanceKm =
+              osmDist > 0
+                ? osmDist
+                : hasCoords
+                  ? haversineKmServer(o.pickupLocation.lat, o.pickupLocation.lng, o.location.lat, o.location.lng) * 1.3
+                  : 0;
+            const unbatchedBaseFee = distanceKm > 0 ? orderBase : orderFallback;
+            const isBatched = Boolean(o.is_batched === true || o.batchId);
+            const orderBaseFee = isBatched ? Math.min(unbatchedBaseFee, 20) : unbatchedBaseFee;
+            const batchBasePlatformShare = isBatched
+              ? Math.max(0, Math.round((unbatchedBaseFee - orderBaseFee) * 100) / 100)
+              : 0;
+            const orderExtraKm = distanceKm > 0 ? Math.max(0, distanceKm - 3) * effectivePerKmRate : 0;
+            const grossDel = Math.round((orderBaseFee + orderExtraKm) * 100) / 100;
+            const fivePct = Math.round(grossDel * 0.05 * 100) / 100;
+            const totalPlatformDel = Math.round((batchBasePlatformShare + fivePct) * 100) / 100;
+            const net95 = Math.round((grossDel - fivePct) * 100) / 100;
+            return { grossDel, fivePct, totalPlatformDel, net95, isBatched };
+          };
+
+          liveOrders.forEach((o: any) => {
+            const total = Math.max(0, Number(o.totalAmount || o.total || 0));
+            const delFee = Math.max(0, Number(o.deliveryFee || 0));
+            const tip = Math.max(0, Number(o.tipAmount || 0));
+            const smallOrderFee = Math.max(0, Number(o.smallOrderFee || 0));
+            const estSubBeforeService = Math.max(0, total - delFee - tip - smallOrderFee);
+            const serviceFeeBase =
+              o.serviceFee !== undefined
+                ? Math.max(0, Number(o.serviceFee))
+                : estSubBeforeService < 50
+                  ? 2.70
+                  : 3.00;
+            const svcRev = Math.round((serviceFeeBase + smallOrderFee) * 100) / 100;
+            const tipFee15 = Math.round(tip * 0.15 * 100) / 100;
+            const tipDriver85 = Math.round((tip - tipFee15) * 100) / 100;
+            const subtotalPaid = Math.max(0, total - delFee - serviceFeeBase - smallOrderFee - tip);
+            const commRev =
+              o.platformCommissionFee !== undefined
+                ? Math.max(0, Math.round(Number(o.platformCommissionFee) * 100) / 100)
+                : Math.round((subtotalPaid * (7 / 107)) * 100) / 100;
+            const restFood = Math.max(0, Math.round((subtotalPaid - commRev) * 100) / 100);
+
+            const isCollection = Boolean(o.isCollection || o.orderType === 'collection');
+            const isInHouse = o.driverType === 'in_house';
+            let platDelRev = 0;
+            let restInHouseDel = 0;
+
+            if (!isCollection) {
+              if (isInHouse) {
+                platDelRev = delFee > 10 ? Number(o.platformDeliveryFeeShare ?? Math.round(delFee * 0.05 * 100) / 100) : 0;
+                restInHouseDel = Math.max(0, Math.round((delFee - platDelRev) * 100) / 100);
+              } else {
+                const dc = calcDeliveryBaseServer(o);
+                const cut = dc.isBatched
+                  ? dc.totalPlatformDel
+                  : (o.platformDeliveryFeeShare !== undefined ? Math.max(0, Number(o.platformDeliveryFeeShare)) : dc.fivePct);
+                const drv95 = dc.isBatched
+                  ? dc.net95
+                  : (o.netDriverDeliveryShare !== undefined ? Math.max(0, Number(o.netDriverDeliveryShare)) : dc.net95);
+                platDelRev = Math.max(cut, Math.round((delFee - drv95) * 100) / 100);
+                onlineDriverPassThrough += drv95 + tipDriver85;
+                if (delFee < drv95 + platDelRev) {
+                  deliveryPromoSubsidies += Math.round((drv95 + platDelRev - delFee) * 100) / 100;
+                }
+              }
             }
-          } catch (_) {}
 
-          const vatOutputAccrued = (liveTurnover / 1.15) * 0.15;
-          const vatInputAccrued = (totalOperatingExpenses / 1.15) * 0.15;
-          const netVatPayable = Math.max(0, vatOutputAccrued - vatInputAccrued);
+            const psTotalFee = Math.round((total * 0.02 * 1.15) * 100) / 100;
+            const psRest35 = Math.round(psTotalFee * 0.35 * 100) / 100;
+            const psPlat65 = Math.max(0, Math.round((psTotalFee - psRest35) * 100) / 100);
+
+            grossGmvProcessed += total;
+            platformServiceFees += svcRev;
+            merchantCommissions += commRev;
+            deliveryFees5Percent += platDelRev;
+            tipFees15Percent += tipFee15;
+            paystackPlatformFeesNet65 += psPlat65;
+            restaurantSubaccountExcluded += Math.max(0, restFood + restInHouseDel - psRest35);
+          });
+
+          let codDriver5PctFees = 0;
+          liveCodFleetOrders.forEach((o: any) => {
+            codDriver5PctFees += calcDeliveryBaseServer(o).totalPlatformDel;
+          });
+          deliveryFees5Percent = Math.round((deliveryFees5Percent + codDriver5PctFees) * 100) / 100;
+          liveTurnover = Math.round((platformServiceFees + merchantCommissions + deliveryFees5Percent + tipFees15Percent) * 100) / 100;
+
+          let totalOperatingExpenses = deliveryPromoSubsidies + paystackPlatformFeesNet65;
+          let vatEligibleExpenses = 0;
+          if (expSnap?.docs) {
+            expSnap.docs.forEach((d: any) => {
+              const expData = d.data() || {};
+              const amt = Number(expData.amount || 0);
+              totalOperatingExpenses += amt;
+              if (expData.category !== 'driver_payout') {
+                vatEligibleExpenses += amt;
+              }
+            });
+          }
+
+          let salariedStaffGross = 0;
+          let payeAccrued = 0;
+          let uifAccrued = 0;
+          let sdlAccrued = 0;
+          if (paySnap?.docs) {
+            paySnap.docs.forEach((d: any) => {
+              const p = d.data() || {};
+              salariedStaffGross += Number(p.grossSalary || 0);
+              payeAccrued += Number(p.payeTax || 0);
+              uifAccrued += Number(p.uifEmployee || 0) + Number(p.uifEmployer || 0);
+              sdlAccrued += Number(p.sdlAmount || 0);
+            });
+          }
+          totalOperatingExpenses += salariedStaffGross;
+
+          const vatOutputAccrued = Number(((liveTurnover / 1.15) * 0.15).toFixed(2));
+          const vatInputAccrued = Number(((vatEligibleExpenses / 1.15) * 0.15).toFixed(2));
+          const netVatPayable = Math.max(0, Number((vatOutputAccrued - vatInputAccrued).toFixed(2)));
           const vatThresholdAmount = 1000000;
           const voluntaryVatThreshold = 50000;
           const isVatRegistrationMandatory = liveTurnover >= vatThresholdAmount;
@@ -5239,11 +7506,22 @@ Do NOT wrap output in markdown code block fence or add commentary text.`;
             : liveTurnover >= voluntaryVatThreshold
               ? 'VOLUNTARY_REGISTERED'
               : 'VOLUNTARY_EXEMPT';
-          const netProfitBeforeTax = liveTurnover - totalOperatingExpenses;
-          const corporateIncomeTaxProvision = netProfitBeforeTax > 0 ? netProfitBeforeTax * 0.27 : 0;
+          const netProfitBeforeTax = Number((liveTurnover - totalOperatingExpenses).toFixed(2));
+          const corporateIncomeTaxProvision = netProfitBeforeTax > 0 ? Number((netProfitBeforeTax * 0.27).toFixed(2)) : 0;
+          const driverContractorExcluded = Math.max(0, Number((onlineDriverPassThrough - codDriver5PctFees).toFixed(2)));
 
           await db.collection('sars_compliance_status').doc('current_status').set({
             cumulativeTurnover: liveTurnover,
+            grossGmvProcessed: Number(grossGmvProcessed.toFixed(2)),
+            restaurantSubaccountPassThroughExcluded: Number(restaurantSubaccountExcluded.toFixed(2)),
+            driverContractorPassThroughExcluded: driverContractorExcluded,
+            platformFeeBreakdown: {
+              serviceFees: Number(platformServiceFees.toFixed(2)),
+              merchantCommissions: Number(merchantCommissions.toFixed(2)),
+              deliveryFees5Percent: Number(deliveryFees5Percent.toFixed(2)),
+              tipFees15Percent: Number(tipFees15Percent.toFixed(2)),
+            },
+            paystackPlatformNetFeesDeducted: Number(paystackPlatformFeesNet65.toFixed(2)),
             vatThresholdAmount,
             voluntaryVatThreshold,
             progressPercentage: Math.min(100, (liveTurnover / vatThresholdAmount) * 100),
@@ -5252,9 +7530,12 @@ Do NOT wrap output in markdown code block fence or add commentary text.`;
             vatOutputAccrued,
             vatInputAccrued,
             netVatPayable,
+            payeAccrued,
+            uifAccrued,
+            sdlAccrued,
             netProfitBeforeTax,
             corporateIncomeTaxProvision,
-            totalTaxLiability: netVatPayable + corporateIncomeTaxProvision,
+            totalTaxLiability: Number((netVatPayable + payeAccrued + uifAccrued + sdlAccrued + corporateIncomeTaxProvision).toFixed(2)),
             lastUpdatedAt: new Date().toISOString(),
             purgedTestGatewayInvoicesAt: new Date().toISOString()
           }, { merge: true });
@@ -5268,7 +7549,7 @@ Do NOT wrap output in markdown code block fence or add commentary text.`;
         removedCounts,
         liveOrderCount,
         liveTurnover,
-        message: 'Purged test Paystack gateway invoices from books and recalculated SARS turnover strictly from live Paystack gateway invoices.'
+        message: 'Purged test Paystack gateway invoices from books and recalculated SARS Platform Fee Turnover (excluding merchant food & contractor driver pass-throughs).'
       });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to purge test gateway invoices' });
@@ -6078,6 +8359,32 @@ Status: DISPATCHED_SUCCESSFULLY
       console.error("[Month-End Reminder Cron Error]", err);
     }
   }, 6 * 60 * 60 * 1000);
+
+  // Server-side 5-second sweeper for HQ Driver Portal 60-second peer call reminder push
+  setInterval(async () => {
+    try {
+      if (!db) return;
+      const offeredSnap = await db.collection('orders').where('assignmentStatus', '==', 'offered').get();
+      if (offeredSnap.empty) return;
+      for (const docSnap of offeredSnap.docs) {
+        const oData = docSnap.data() || {};
+        if (
+          !oData.driverId &&
+          oData.assignmentCandidateHqId &&
+          oData.assignmentOfferTime &&
+          !oData.assignmentHqReminderSent &&
+          !oData.assignmentHqReminderCheckedNoPeer
+        ) {
+          const offerMs = Date.parse(oData.assignmentOfferTime);
+          if (Number.isFinite(offerMs) && (Date.now() - offerMs) >= 60000) {
+            await processHqOfferOneMinuteEscalation(docSnap.id, oData);
+          }
+        }
+      }
+    } catch {
+      // Quietly ignore transient background sweep read errors
+    }
+  }, 5000);
 
   // Dedicated Webhook endpoint for /api/crave/webhook
   app.post("/api/crave/webhook", async (req, res) => {

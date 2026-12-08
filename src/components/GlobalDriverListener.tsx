@@ -7,7 +7,33 @@ import { isNativeWebView, listenForNativeLocation } from '../utils/locationServi
 import { isOwnerAccount236, isTheCraveRestaurant } from '../utils/ownerScoping';
 
 export default function GlobalDriverListener() {
-  const { user, profile, isDriver } = useAuth();
+  const { user, profile, isDriver, isDriverHq, isAdmin } = useAuth();
+  const [hasLocalInHouseSession, setHasLocalInHouseSession] = useState<boolean>(() => {
+    try {
+      return Boolean(localStorage.getItem('in_house_driver_session'));
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    const syncInHouse = () => {
+      try {
+        setHasLocalInHouseSession(Boolean(localStorage.getItem('in_house_driver_session')));
+      } catch {
+        setHasLocalInHouseSession(false);
+      }
+    };
+    window.addEventListener('in_house_session_changed', syncInHouse);
+    window.addEventListener('storage', syncInHouse);
+    return () => {
+      window.removeEventListener('in_house_session_changed', syncInHouse);
+      window.removeEventListener('storage', syncInHouse);
+    };
+  }, []);
+
+  const isLockedInHouse = Boolean(!isAdmin && (hasLocalInHouseSession || profile?.isInHouseDriver || profile?.inHouseRestaurantId));
+  const isActualCourier = Boolean(isDriver && !profile?.isDriverHq && !isLockedInHouse);
   
   // Online and tracking states persist until manually changed by the driver in the Driver Portal
   const [isOnline, setIsOnline] = useState<boolean>(() => {
@@ -63,7 +89,7 @@ export default function GlobalDriverListener() {
   // Sync initial online status from Firestore if localStorage had no explicit value yet
   const hasCheckedDbRef = useRef(false);
   useEffect(() => {
-    if (!user || !isDriver || hasCheckedDbRef.current) return;
+    if (!user || !isActualCourier || hasCheckedDbRef.current) return;
     hasCheckedDbRef.current = true;
 
     const checkDbStatus = async () => {
@@ -89,11 +115,11 @@ export default function GlobalDriverListener() {
       }
     };
     checkDbStatus();
-  }, [user, isDriver]);
+  }, [user, isActualCourier]);
 
   // Sync driver status and heartbeat in Firestore ONLY when online/offline changes
   useEffect(() => {
-    if (!user || !isDriver) return;
+    if (!user || !isActualCourier) return;
 
     const updateStatusInDb = async (status: 'online' | 'offline') => {
       try {
@@ -101,6 +127,12 @@ export default function GlobalDriverListener() {
           driverId: user.uid,
           driverName: user.displayName || (profile?.firstName ? `${profile.firstName} ${profile.lastName || ''}`.trim() : 'Driver'),
           ...(user.email ? { driverEmail: user.email.toLowerCase() } : {}),
+          ...(profile?.phone ? { driverPhone: profile.phone } : {}),
+          ...(profile?.driverHqId ? {
+            hqId: profile.driverHqId,
+            hqName: profile.driverHqName || '',
+            hqEmail: profile.driverHqEmail || '',
+          } : {}),
           status: status,
           trackingActive: status === 'online' && trackingActive,
           lastUpdated: serverTimestamp()
@@ -131,11 +163,11 @@ export default function GlobalDriverListener() {
     } else {
       updateStatusInDb('offline');
     }
-  }, [user, isDriver, isOnline, trackingActive]);
+  }, [user, isActualCourier, isOnline, trackingActive, profile?.driverHqId, profile?.driverHqName, profile?.driverHqEmail, profile?.phone]);
 
   // Background Geolocation Tracking ONLY when both Online and Tracking are explicitly toggled ON
   useEffect(() => {
-    if (!user || !isDriver || !isOnline || !trackingActive) {
+    if (!user || !isActualCourier || !isOnline || !trackingActive) {
       if (typeof window !== 'undefined' && window.ReactNativeWebView?.postMessage) {
         try {
           window.ReactNativeWebView.postMessage(JSON.stringify({
@@ -164,6 +196,12 @@ export default function GlobalDriverListener() {
           driverId: user.uid,
           driverName: resolvedDriverName,
           ...(user.email ? { driverEmail: user.email.toLowerCase() } : {}),
+          ...(profile?.phone ? { driverPhone: profile.phone } : {}),
+          ...(profile?.driverHqId ? {
+            hqId: profile.driverHqId,
+            hqName: profile.driverHqName || '',
+            hqEmail: profile.driverHqEmail || '',
+          } : {}),
           lat: latitude,
           lng: longitude,
           heading: heading || 0,
@@ -212,6 +250,12 @@ export default function GlobalDriverListener() {
           driverId: user.uid,
           driverName: resolvedDriverName,
           ...(user.email ? { driverEmail: user.email.toLowerCase() } : {}),
+          ...(profile?.phone ? { driverPhone: profile.phone } : {}),
+          ...(profile?.driverHqId ? {
+            hqId: profile.driverHqId,
+            hqName: profile.driverHqName || '',
+            hqEmail: profile.driverHqEmail || '',
+          } : {}),
           status: 'online',
           trackingActive: true,
           locationUpdatedAt: serverTimestamp(),
@@ -269,11 +313,11 @@ export default function GlobalDriverListener() {
         navigator.geolocation.clearWatch(watchId);
       }
     };
-  }, [user, isDriver, isOnline, trackingActive, profile]);
+  }, [user, isActualCourier, isOnline, trackingActive, profile]);
 
   // Global background listener for incoming delivery offers with sound alarm
   useEffect(() => {
-    if (!user || !isDriver || !isOnline) {
+    if (!user || !isActualCourier || !isOnline) {
       stopOrderAlarm('global-driver');
       return;
     }
@@ -308,7 +352,44 @@ export default function GlobalDriverListener() {
       unsubscribe();
       stopOrderAlarm('global-driver');
     };
-  }, [user, isDriver, isOnline]);
+  }, [user, isActualCourier, isOnline]);
+
+  // Global background listener for HQ Admin incoming fleet delivery offers
+  useEffect(() => {
+    if (!user || !isDriverHq || !profile?.isDriverHq || !profile?.driverHqId) {
+      stopOrderAlarm('global-driver-hq');
+      return;
+    }
+
+    const qHq = query(
+      collection(db, 'orders'),
+      where('assignmentCandidateHqId', '==', profile.driverHqId),
+      where('assignmentStatus', '==', 'offered')
+    );
+
+    const unsubscribe = onSnapshot(qHq, (snapshot) => {
+      const activeHqOffers = snapshot.docs
+        .map(d => ({ id: d.id, ...d.data() } as Order))
+        .filter(
+          o =>
+            (o.status === 'preparing' || o.status === 'ready_for_collection') &&
+            !o.isCollection &&
+            o.orderType !== 'collection'
+        );
+      if (activeHqOffers.length > 0) {
+        playOrderAlarm('NEW HQ FLEET DELIVERY REQUEST!', '/driver-hq', 'global-driver-hq');
+      } else {
+        stopOrderAlarm('global-driver-hq');
+      }
+    }, (err) => {
+      console.warn('Global HQ offer listener snapshot error:', err);
+    });
+
+    return () => {
+      unsubscribe();
+      stopOrderAlarm('global-driver-hq');
+    };
+  }, [user, isDriverHq, profile?.isDriverHq, profile?.driverHqId]);
 
   return null;
 }

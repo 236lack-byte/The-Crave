@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Order } from '../types';
 import { formatCurrency, cn } from '../lib/utils';
 import { 
@@ -6,23 +6,33 @@ import {
   extractSarsTaxRulesFromDoc, calculateSarsCompliance, 
   syncSarsComplianceToFirestore, subscribeToSarsCompliance, subscribeToSarsTaxRules 
 } from '../utils/sarsTaxComplianceEngine';
-import { ExpenseRecord, PayrollRecord } from '../utils/accountingEngine';
+import { ExpenseRecord, PayrollRecord, BankTransactionRecord } from '../utils/accountingEngine';
+import type { DeliveryPricingConfig } from '../lib/payouts';
 import { 
   ShieldCheck, Sparkles, FileText, AlertTriangle, CheckCircle2, 
   TrendingUp, Percent, DollarSign, RefreshCw, Upload, Lock, Cpu, Table, ArrowRight, Download
 } from 'lucide-react';
 
+const EMPTY_ORDERS: Order[] = [];
+const EMPTY_EXPENSES: ExpenseRecord[] = [];
+const EMPTY_PAYROLLS: PayrollRecord[] = [];
+const EMPTY_BANK_TXS: BankTransactionRecord[] = [];
+
 interface SarsTaxCompliancePanelProps {
   orders: Order[];
   expenses?: ExpenseRecord[];
   payrollRecords?: PayrollRecord[];
+  bankTxs?: BankTransactionRecord[];
+  deliveryPricing?: DeliveryPricingConfig;
   isErpView?: boolean;
 }
 
 export default function SarsTaxCompliancePanel({
-  orders = [],
-  expenses = [],
-  payrollRecords = [],
+  orders = EMPTY_ORDERS,
+  expenses = EMPTY_EXPENSES,
+  payrollRecords = EMPTY_PAYROLLS,
+  bankTxs = EMPTY_BANK_TXS,
+  deliveryPricing,
   isErpView = false
 }: SarsTaxCompliancePanelProps) {
   const [activeTab, setActiveTab] = useState<'monitor' | 'ai_extractor' | 'rules_viewer'>('monitor');
@@ -66,7 +76,8 @@ For the taxpayer who paid the medical scheme contributions: R364 per month
 For the first dependent: R364 per month
 For each additional dependent: R246 per month`;
 
-  const lastSyncRef = React.useRef<string>('');
+  const lastSyncRef = useRef<string>('');
+  const lastStateSignatureRef = useRef<string>('');
 
   // 1. Subscribe to Firestore SARS Rules and Compliance Status
   useEffect(() => {
@@ -88,18 +99,26 @@ For each additional dependent: R246 per month`;
     };
   }, []);
 
-  // 2. Re-calculate compliance dynamically whenever orders/expenses/payroll change
+  const computedCompliance = useMemo(
+    () => calculateSarsCompliance(orders, expenses, payrollRecords, sarsRules, bankTxs, deliveryPricing),
+    [orders, expenses, payrollRecords, sarsRules, bankTxs, deliveryPricing]
+  );
+
+  // 2. Re-calculate compliance dynamically only when actual computed metrics change
   useEffect(() => {
-    const computed = calculateSarsCompliance(orders, expenses, payrollRecords, sarsRules);
-    setComplianceStatus(computed);
-    
-    // Only write to Firestore if the calculated numbers actually changed to prevent re-render / snapshot loops
-    const signature = `${computed.cumulativeTurnover.toFixed(2)}_${computed.netVatPayable.toFixed(2)}_${computed.payeAccrued.toFixed(2)}_${computed.vatStatus}`;
-    if (lastSyncRef.current !== signature) {
-      lastSyncRef.current = signature;
-      syncSarsComplianceToFirestore(computed);
+    const signature = `${computedCompliance.cumulativeTurnover.toFixed(2)}_${computedCompliance.netVatPayable.toFixed(2)}_${computedCompliance.payeAccrued.toFixed(2)}_${computedCompliance.corporateIncomeTaxProvision.toFixed(2)}_${computedCompliance.vatStatus}_${computedCompliance.activeRulesTaxYear}`;
+    if (lastStateSignatureRef.current !== signature) {
+      lastStateSignatureRef.current = signature;
+      setComplianceStatus(computedCompliance);
     }
-  }, [orders, expenses, payrollRecords, sarsRules]);
+
+    // Only write to Firestore if the calculated numbers actually changed to prevent re-render / snapshot loops
+    const syncSignature = `${computedCompliance.cumulativeTurnover.toFixed(2)}_${computedCompliance.netVatPayable.toFixed(2)}_${computedCompliance.payeAccrued.toFixed(2)}_${computedCompliance.vatStatus}`;
+    if (lastSyncRef.current !== syncSignature) {
+      lastSyncRef.current = syncSignature;
+      syncSarsComplianceToFirestore(computedCompliance);
+    }
+  }, [computedCompliance]);
 
   const handleDownloadSarsCsv = () => {
     if (!complianceStatus) return;
@@ -108,20 +127,30 @@ For each additional dependent: R246 per month`;
       ['Generated Date', new Date().toISOString()],
       ['Tax Year', complianceStatus.activeRulesTaxYear],
       [''],
-      ['--- SARS VAT201 RETURN (VALUE ADDED TAX) ---'],
-      ['Cumulative Turnover (ZAR)', complianceStatus.cumulativeTurnover.toFixed(2)],
+      ['--- PLATFORM FEE-ONLY TURNOVER & AGENCY PASS-THROUGH EXCLUSIONS ---'],
+      ['Customer Checkout GMV Processed (Informational Only)', (complianceStatus.grossGmvProcessed || 0).toFixed(2)],
+      ['Excluded: Restaurant Paystack Subaccount Food Share', (complianceStatus.restaurantSubaccountPassThroughExcluded || 0).toFixed(2)],
+      ['Excluded: Independent Contractor Drivers #2010 SARS 3616 (95% Del + 85% Tip - 5% COD)', (complianceStatus.driverContractorPassThroughExcluded || 0).toFixed(2)],
+      ['Platform Service Fees (R2.70 / R3.00)', (complianceStatus.platformFeeBreakdown?.serviceFees || 0).toFixed(2)],
+      ['Platform Merchant Commissions (7%-9% / 5%-6.9% + 10% Extras)', (complianceStatus.platformFeeBreakdown?.merchantCommissions || 0).toFixed(2)],
+      ['Platform 5% Delivery Fees (Online, COD & In-House >R10)', (complianceStatus.platformFeeBreakdown?.deliveryFees5Percent || 0).toFixed(2)],
+      ['Platform 15% Tip Fees', (complianceStatus.platformFeeBreakdown?.tipFees15Percent || 0).toFixed(2)],
+      ['Platform Net Paystack Gateway Fees Deducted (65% Share)', (complianceStatus.paystackPlatformNetFeesDeducted || 0).toFixed(2)],
+      [''],
+      ['--- SARS VAT201 RETURN (VALUE ADDED TAX ON PLATFORM FEES ONLY) ---'],
+      ['Platform Taxable Turnover (ZAR)', complianceStatus.cumulativeTurnover.toFixed(2)],
       ['VAT Threshold Status', complianceStatus.vatStatus],
       ['Standard Rate Output VAT (15%)', complianceStatus.vatOutputAccrued.toFixed(2)],
       ['Input VAT Claimable', complianceStatus.vatInputAccrued.toFixed(2)],
       ['NET VAT PAYABLE TO SARS', complianceStatus.netVatPayable.toFixed(2)],
       [''],
-      ['--- SARS EMP201 RETURN (PAYROLL TAXES) ---'],
+      ['--- SARS EMP201 RETURN (SALARIED STAFF ONLY — CONTRACTORS #2010 EXCLUDED) ---'],
       ['PAYE Employees Income Tax Withheld', complianceStatus.payeAccrued.toFixed(2)],
       ['UIF Statutory Contributions (2%)', complianceStatus.uifAccrued.toFixed(2)],
       ['Skills Development Levy (SDL 1%)', complianceStatus.sdlAccrued.toFixed(2)],
       ['TOTAL EMP201 PAYABLE TO SARS', (complianceStatus.payeAccrued + complianceStatus.uifAccrued + complianceStatus.sdlAccrued).toFixed(2)],
       [''],
-      ['--- SARS ITR14 CORPORATE INCOME TAX (27%) ---'],
+      ['--- SARS ITR14 CORPORATE INCOME TAX (27% ON PLATFORM NET PROFIT) ---'],
       ['Net Profit Before Tax', complianceStatus.netProfitBeforeTax.toFixed(2)],
       ['Corporate Tax Rate', '27%'],
       ['ESTIMATED CORPORATE TAX PROVISION', complianceStatus.corporateIncomeTaxProvision.toFixed(2)],
@@ -254,14 +283,16 @@ For each additional dependent: R246 per month`;
                   </span>
                 </div>
                 <p className="text-xs text-slate-300 font-medium mt-0.5">
-                  Operating below the SARS mandatory R1,000,000 threshold. Tax payments and VAT remittances are currently <strong>0.00 (Exempt)</strong> across all accounting books.
+                  {complianceStatus?.isVatRegistrationMandatory
+                    ? 'Platform fee turnover has exceeded the R1,000,000 mandatory threshold. Restaurant food subaccounts & independent contractor driver pass-throughs remain excluded.'
+                    : 'Operating below the SARS mandatory R1,000,000 platform-fee turnover threshold. Merchant subaccount food shares & independent contractor driver payouts (95% del + 85% tips) are excluded from taxable turnover.'}
                 </p>
               </div>
             </div>
 
             <div className="px-3.5 py-1.5 rounded-xl bg-slate-900/80 border border-slate-700/80 text-[11px] text-slate-300 font-mono font-bold flex items-center gap-2">
               <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-              <span>Current Remittance Due: R0.00</span>
+              <span>Current Remittance Due: {formatCurrency(complianceStatus?.activeTaxRemittanceDue || 0)}</span>
             </div>
           </div>
 
@@ -269,10 +300,10 @@ For each additional dependent: R246 per month`;
           <div className="bg-slate-800/80 border border-slate-700/70 p-6 rounded-2xl">
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-4">
               <div>
-                <span className="text-xs font-bold text-slate-400 uppercase tracking-widest block">SARS VAT Registration Threshold Monitor</span>
+                <span className="text-xs font-bold text-slate-400 uppercase tracking-widest block">SARS VAT Registration Threshold Monitor (Platform Earned Fees Only)</span>
                 <div className="flex items-baseline gap-2 mt-1">
                   <span className="text-3xl font-mono font-black text-white">{formatCurrency(cumulativeTurnover)}</span>
-                  <span className="text-slate-400 text-sm font-semibold">/ {formatCurrency(vatThreshold)} Cumulative Turnover</span>
+                  <span className="text-slate-400 text-sm font-semibold">/ {formatCurrency(vatThreshold)} Platform Fee Turnover</span>
                 </div>
               </div>
 
@@ -310,8 +341,55 @@ For each additional dependent: R246 per month`;
                 />
               </div>
               <p className="text-xs text-slate-400 leading-relaxed pt-1">
-                📌 <strong>SARS Compliance Rule:</strong> Under Section 23 of the South African Value-Added Tax Act 89 of 1991, mandatory VAT registration (15% Output VAT deduction) is enforced once taxable supplies exceed R1,000,000 in a 12-month period.
+                📌 <strong>SARS Principal vs. Agency Rule:</strong> Under Section 23 of the SA Value-Added Tax Act 89 of 1991, The Crave's taxable turnover strictly measures <strong>Platform Earned Fees</strong> (Service Fees, Merchant Commissions, 5% Delivery Fees, and 15% Tip Fees). Food revenue settled to Restaurants via Paystack Subaccounts and earnings paid to Independent Contractor Drivers (#2010 SARS 3616) are agency pass-throughs excluded from Platform VAT &amp; Income Tax.
               </p>
+            </div>
+          </div>
+
+          {/* Platform Fee-Only Tax Basis & Agency Exclusions Breakdown */}
+          <div className="bg-slate-900/90 border border-emerald-500/25 p-5 rounded-2xl grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="space-y-2">
+              <span className="text-[10px] font-black uppercase tracking-widest text-emerald-400 block">
+                Taxable Platform Earned Revenue Breakdown
+              </span>
+              <div className="grid grid-cols-2 gap-2 text-xs font-mono">
+                <div className="bg-slate-800/70 p-2.5 rounded-xl border border-slate-700/60">
+                  <span className="text-[10px] text-slate-400 block">Service Fees (R2.70 / R3)</span>
+                  <strong className="text-white">{formatCurrency(complianceStatus?.platformFeeBreakdown?.serviceFees || 0)}</strong>
+                </div>
+                <div className="bg-slate-800/70 p-2.5 rounded-xl border border-slate-700/60">
+                  <span className="text-[10px] text-slate-400 block">Merchant Commissions</span>
+                  <strong className="text-white">{formatCurrency(complianceStatus?.platformFeeBreakdown?.merchantCommissions || 0)}</strong>
+                </div>
+                <div className="bg-slate-800/70 p-2.5 rounded-xl border border-slate-700/60">
+                  <span className="text-[10px] text-slate-400 block">5% Delivery Cut (All Modes)</span>
+                  <strong className="text-white">{formatCurrency(complianceStatus?.platformFeeBreakdown?.deliveryFees5Percent || 0)}</strong>
+                </div>
+                <div className="bg-slate-800/70 p-2.5 rounded-xl border border-slate-700/60">
+                  <span className="text-[10px] text-slate-400 block">15% Platform Tip Fee</span>
+                  <strong className="text-white">{formatCurrency(complianceStatus?.platformFeeBreakdown?.tipFees15Percent || 0)}</strong>
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <span className="text-[10px] font-black uppercase tracking-widest text-amber-400 block">
+                Non-Taxable Agency Pass-Throughs Excluded from SARS
+              </span>
+              <div className="space-y-2 text-xs font-mono">
+                <div className="flex items-center justify-between bg-slate-800/70 p-2.5 rounded-xl border border-slate-700/60">
+                  <span className="text-slate-300">Restaurant Subaccount Food Split (Direct Payout)</span>
+                  <strong className="text-amber-300">{formatCurrency(complianceStatus?.restaurantSubaccountPassThroughExcluded || 0)}</strong>
+                </div>
+                <div className="flex items-center justify-between bg-slate-800/70 p-2.5 rounded-xl border border-slate-700/60">
+                  <span className="text-slate-300">Contractor Drivers #2010 SARS 3616 (0% PAYE/UIF)</span>
+                  <strong className="text-amber-300">{formatCurrency(complianceStatus?.driverContractorPassThroughExcluded || 0)}</strong>
+                </div>
+                <div className="flex items-center justify-between bg-slate-800/40 px-2.5 py-1.5 rounded-lg text-[11px] text-slate-400">
+                  <span>Customer Checkout GMV Processed (Informational):</span>
+                  <span className="font-bold text-slate-300">{formatCurrency(complianceStatus?.grossGmvProcessed || 0)}</span>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -343,7 +421,7 @@ For each additional dependent: R246 per month`;
                   {formatCurrency(complianceStatus?.payeAccrued || 0)}
                 </span>
                 <span className="text-xs text-slate-400 mt-1 block">
-                  Employees' Income Tax Withheld from Salaries
+                  Salaried Staff #2020 Only (Independent Drivers #2010 Excluded)
                 </span>
               </div>
               <div className="mt-3 pt-3 border-t border-slate-700/50 flex items-center justify-between text-[11px] text-slate-400 font-medium">

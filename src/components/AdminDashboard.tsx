@@ -1,13 +1,13 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useAuth, db, handleFirestoreError, OperationType, isSystemOwnerEmail } from '../firebase';
-import { collection, query, onSnapshot, doc, updateDoc, deleteDoc, orderBy, addDoc, setDoc, getDocs, where } from 'firebase/firestore';
-import { Order, UserProfile, UserRole, DriverPayoutMode, FoodProduct, AuthorizedUser, BusinessSettings, BankDetails, SupportTicket, SupportTicketStatus, Restaurant, CancellationAlert, CuisineOption, TeamChat, TransportRentalContractor, TransportRentalPayment, TransportRentalVehicleType, MenuExtraGroup, MenuPopUpExtra } from '../types';
+import { collection, query, onSnapshot, doc, updateDoc, deleteDoc, orderBy, addDoc, setDoc, getDoc, getDocs, where } from 'firebase/firestore';
+import { Order, UserProfile, UserRole, DriverPayoutMode, FoodProduct, AuthorizedUser, BusinessSettings, BankDetails, SupportTicket, SupportTicketStatus, Restaurant, CancellationAlert, DuplicatePaymentAlert, RestaurantRefundLedgerEntry, CuisineOption, TeamChat, TransportRentalContractor, TransportRentalPayment, TransportRentalVehicleType, MenuExtraGroup, MenuPopUpExtra, DriverHq } from '../types';
 import { sendOrderReceipt } from '../services/emailService';
 import { formatCurrency, cn, getDistance, toDate, toISODate, isRestaurantOpen, calculateCommissionFeeAmount, calculatePriceWithCommission, getEffectiveCommissionPercentage, getExtraPricingWithTenPercentFee } from '../lib/utils';
-import { calculateDriverDue, calculateNetInHouseDeliveryPayout, calculateRestaurantPaystackFeeShare, resolveEffectiveDeliveryRates, DeliveryPricingConfig } from '../lib/payouts';
+import { calculateDriverDue, calculateNetInHouseDeliveryPayout, calculateRestaurantPaystackFeeShare, resolveEffectiveDeliveryRates, DeliveryPricingConfig, buildDriverPayoutCycles, getOrderDeliveryTimestampMs, getPayoutCycleForTimestamp, isRealPlatformDeliveredOrder, filterOrdersByPayoutCycle, DriverPayoutCycle } from '../lib/payouts';
 import { completeOrderDeliveryWithCodSettlement } from '../utils/codSettlement';
-import { Truck, CheckCircle, Clock, MapPin, Phone, Users, Package, Settings, Search, ArrowLeft, ArrowRight, CreditCard, Navigation, User, Plus, Trash2, Edit2, Save, X, ShieldCheck, ShieldAlert, Key, Landmark, Bell, Volume2, MessageCircle, Loader2, Maximize2, ChevronDown, RotateCcw, BarChart3, HelpCircle, RefreshCw, Mail, Store, Upload, TriangleAlert, ImagePlus, Utensils, ExternalLink, Check, AlertCircle, Car, Building, FileText, Folder, Crown, Download, Sparkles, Server, Bike, ShoppingBag, LocateFixed, Eye, EyeOff, Gift } from 'lucide-react';
+import { Truck, CheckCircle, Clock, MapPin, Phone, Users, Package, Settings, Search, ArrowLeft, ArrowRight, CreditCard, Navigation, User, Plus, Trash2, Edit2, Save, X, ShieldCheck, ShieldAlert, Key, Landmark, Bell, Volume2, MessageCircle, Loader2, Maximize2, ChevronDown, ChevronLeft, ChevronRight, Calendar, RotateCcw, BarChart3, HelpCircle, RefreshCw, Mail, Store, Upload, TriangleAlert, ImagePlus, Utensils, ExternalLink, Check, AlertCircle, Car, Building, FileText, Folder, Crown, Download, Sparkles, Server, Bike, ShoppingBag, LocateFixed, Eye, EyeOff, Gift } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import logo from '../assets/images/the_crave_logo_1779111721398.png';
 import { ADMIN_BUSINESS_PLAN, generatePdfDocument, generateDocxBusinessPlan } from '../utils/documentGenerator';
@@ -936,9 +936,14 @@ export default function AdminDashboard() {
   const [customers, setCustomers] = useState<UserProfile[]>([]);
   const [driverLocations, setDriverLocations] = useState<DriverLocation[]>([]);
   const [cancellationAlerts, setCancellationAlerts] = useState<CancellationAlert[]>([]);
+  const [duplicatePaymentAlerts, setDuplicatePaymentAlerts] = useState<DuplicatePaymentAlert[]>([]);
+  const [refundLedgerEntries, setRefundLedgerEntries] = useState<RestaurantRefundLedgerEntry[]>([]);
   const [products, setProducts] = useState<FoodProduct[]>([]);
   const [restaurants, setRestaurants] = useState<Restaurant[]>([]);
   const [authorizedUsers, setAuthorizedUsers] = useState<AuthorizedUser[]>([]);
+  const [authorizedUsersLoaded, setAuthorizedUsersLoaded] = useState(false);
+  const [driverHqs, setDriverHqs] = useState<DriverHq[]>([]);
+  const [inHouseDriversRoster, setInHouseDriversRoster] = useState<any[]>([]);
   const [supportTickets, setSupportTickets] = useState<SupportTicket[]>([]);
   const [businessSettings, setBusinessSettings] = useState<BusinessSettings | null>(null);
   const [adImages, setAdImages] = useState<any[]>([]);
@@ -1006,6 +1011,8 @@ export default function AdminDashboard() {
     entityName?: string;
     driverPayoutMode?: DriverPayoutMode;
     paystackSubaccountCode?: string;
+    isDriverHq?: boolean;
+    driverHqName?: string;
   } | null>(null);
   const [activeTab, setActiveTab] = useState<'orders' | 'customers' | 'drivers' | 'settings' | 'menu' | 'team' | 'bank' | 'support' | 'restaurants' | 'pabbly' | 'cuisines' | 'ad_approvals' | 'partner_applications' | 'drive_backup' | 'business_plan' | 'erp_bridge' | 'accounting' | 'team_chat' | 'transport_rentals'>('orders');
   const [selectedPlanView, setSelectedPlanView] = useState<'master' | 'executive'>('master');
@@ -1025,8 +1032,6 @@ export default function AdminDashboard() {
     to: new Date().toISOString().split('T')[0]
   });
   const [isResettingStats, setIsResettingStats] = useState(false);
-  const [isTogglingBenefits, setIsTogglingBenefits] = useState(false);
-  const [benefitsToggleError, setBenefitsToggleError] = useState<string | null>(null);
   const [loadingAlertId, setLoadingAlertId] = useState<string | null>(null);
   const [refundHistoryTab, setRefundHistoryTab] = useState<'pending' | 'resolved'>('pending');
   const [refundModalState, setRefundModalState] = useState<{
@@ -1044,10 +1049,33 @@ export default function AdminDashboard() {
   } | null>(null);
   const [refreshingRefundOrderId, setRefreshingRefundOrderId] = useState<string | null>(null);
   const [refundFeedbackBanner, setRefundFeedbackBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [duplicateRefundModal, setDuplicateRefundModal] = useState<{
+    alert: DuplicatePaymentAlert;
+    actionMode: 'paystack' | 'manual_ledger_only';
+    refundAmount: string;
+    restaurantRecoveryAmount: string;
+    reason: string;
+    error: string;
+    submitting: boolean;
+    maxRefundable: number;
+    estimatedRestaurantShare: number;
+    recoveryEditedManually: boolean;
+  } | null>(null);
 
   // Driver Payouts State & Reset Logic
   const [expandedDriverId, setExpandedDriverId] = useState<string | null>(null);
   const [resettingDriverId, setResettingDriverId] = useState<string | null>(null);
+  const [selectedDriverCycleId, setSelectedDriverCycleId] = useState<string>('current');
+  const [driverCycleNowMs, setDriverCycleNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (activeTab !== 'drivers') return;
+    setDriverCycleNowMs(Date.now());
+    const intervalId = window.setInterval(() => {
+      setDriverCycleNowMs(Date.now());
+    }, 30000);
+    return () => window.clearInterval(intervalId);
+  }, [activeTab]);
 
   // Partner Applications UI State
   const [partnerSearch, setPartnerSearch] = useState('');
@@ -1087,21 +1115,23 @@ export default function AdminDashboard() {
     }
   }, [isAdminJunior, isAccountant, activeTab]);
 
-  const handleResetDriverPayout = async (driverId: string, driverName: string) => {
-    if (!window.confirm(`Are you sure you want to reset payouts to R0 for ${driverName}? This will mark all their completed deliveries as paid.`)) {
+  const handleResetDriverPayout = async (driverId: string, driverName: string, cycle?: DriverPayoutCycle) => {
+    const scopeText = cycle ? ` for "${cycle.label}"` : '';
+    if (!window.confirm(`Are you sure you want to reset payouts to R0 for ${driverName}${scopeText}? This will mark their unpaid completed deliveries${scopeText} as paid.`)) {
       return;
     }
 
     try {
       setResettingDriverId(driverId);
 
-      // Find all unpaid orders for this driver that are delivered
-      const unpaidOrders = orders.filter(
+      // Find all unpaid orders for this driver that are delivered within the selected payout cycle
+      const scopedOrders = cycle ? filterOrdersByPayoutCycle(orders, cycle) : orders;
+      const unpaidOrders = scopedOrders.filter(
         o => o.driverId === driverId && o.status === 'delivered' && (o as any).payoutStatus !== 'paid'
       );
 
       if (unpaidOrders.length === 0) {
-        alert('No unpaid orders to reset.');
+        alert(`No unpaid orders to reset${scopeText}.`);
         setResettingDriverId(null);
         return;
       }
@@ -1115,7 +1145,7 @@ export default function AdminDashboard() {
       );
 
       await Promise.all(updatePromises);
-      alert(`Successfully paid and reset compensation for ${driverName}!`);
+      alert(`Successfully paid and reset compensation for ${driverName}${scopeText}!`);
     } catch (error) {
       console.error('Error resetting driver payouts:', error);
       alert('Failed to reset driver payouts. Please try again.');
@@ -1214,8 +1244,12 @@ export default function AdminDashboard() {
     const unsubAuth = onSnapshot(qAuth, 
       (snapshot) => {
         setAuthorizedUsers(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as unknown as AuthorizedUser)));
+        setAuthorizedUsersLoaded(true);
       },
-      (error) => handleFirestoreError(error, OperationType.LIST, 'authorized_users')
+      (error) => {
+        setAuthorizedUsersLoaded(true);
+        handleFirestoreError(error, OperationType.LIST, 'authorized_users');
+      }
     );
 
     const settingsPath = 'settings/business';
@@ -1252,6 +1286,22 @@ export default function AdminDashboard() {
         setCancellationAlerts(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as CancellationAlert)));
       },
       (error) => handleFirestoreError(error, OperationType.LIST, 'cancellation_alerts')
+    );
+
+    const qDupAlerts = query(collection(db, 'duplicate_payment_alerts'), orderBy('createdAt', 'desc'));
+    const unsubDupAlerts = onSnapshot(qDupAlerts,
+      (snapshot) => {
+        setDuplicatePaymentAlerts(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as DuplicatePaymentAlert)));
+      },
+      (error) => console.warn('Duplicate payment alerts listener notice:', error)
+    );
+
+    const qRefundLedger = query(collection(db, 'restaurant_refund_ledger'), orderBy('createdAt', 'desc'));
+    const unsubRefundLedger = onSnapshot(qRefundLedger,
+      (snapshot) => {
+        setRefundLedgerEntries(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as RestaurantRefundLedgerEntry)));
+      },
+      (error) => console.warn('Restaurant refund ledger listener notice:', error)
     );
 
     const qAdImages = query(collection(db, 'ad_images'), orderBy('createdAt', 'desc'));
@@ -1343,11 +1393,29 @@ export default function AdminDashboard() {
       (error) => handleFirestoreError(error, OperationType.LIST, 'transport_rental_payments')
     );
 
+    const qDriverHqs = query(collection(db, 'driver_hqs'));
+    const unsubDriverHqs = onSnapshot(qDriverHqs,
+      (snapshot) => {
+        setDriverHqs(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as DriverHq)));
+      },
+      (error) => console.warn('Driver HQs listener notice:', error)
+    );
+
+    const qInHouseDrivers = query(collection(db, 'in_house_drivers'));
+    const unsubInHouseDrivers = onSnapshot(qInHouseDrivers,
+      (snapshot) => {
+        setInHouseDriversRoster(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+      },
+      (error) => console.warn('In-house drivers listener notice:', error)
+    );
+
     return () => {
       unsubOrders();
       unsubUsers();
       unsubLocations();
       unsubAlerts();
+      unsubDupAlerts();
+      unsubRefundLedger();
       unsubProducts();
       unsubRestaurants();
       unsubAuth();
@@ -1360,6 +1428,8 @@ export default function AdminDashboard() {
       unsubTeamChats();
       unsubContractors();
       unsubRentalPayments();
+      unsubDriverHqs();
+      unsubInHouseDrivers();
     };
   }, []);
 
@@ -1897,7 +1967,7 @@ export default function AdminDashboard() {
         accessCode: accessCode,
         restaurantId: outletId
       };
-      await setDoc(doc(db, 'authorized_users', assignedEmail), authedUser);
+      await setDoc(doc(db, 'authorized_users', assignedEmail), authedUser, { merge: true });
 
       // Also update profile role if profile exists
       if (!profileSnapshot.empty) {
@@ -2090,6 +2160,104 @@ export default function AdminDashboard() {
         ...prev,
         submitting: false,
         error: err?.message || 'Failed to initiate Paystack refund.'
+      } : null);
+    }
+  };
+
+  const openDuplicateRefundModal = (
+    dupAlert: DuplicatePaymentAlert,
+    actionMode: 'paystack' | 'manual_ledger_only' = 'paystack'
+  ) => {
+    const maxRefundable = Math.max(0, Math.round((Number(dupAlert.extraAmount) || 0) * 100) / 100);
+    const matchingOrder = orders.find(o => o.id === dupAlert.activeOrderId);
+    const restaurant = restaurants.find(r => r.id === dupAlert.restaurantId);
+    const hasSubaccount = Boolean(
+      dupAlert.hasSubaccountSplit ||
+      (dupAlert.paystackSubaccountCode || '').trim() ||
+      (restaurant?.paystackSubaccountCode || '').trim()
+    );
+    let estShare = Number(dupAlert.estimatedRestaurantSubaccountShare || 0);
+    if (hasSubaccount && estShare <= 0 && matchingOrder) {
+      estShare = Math.min(maxRefundable, calculateOrderRestaurantEarnings(matchingOrder, restaurant));
+    }
+    estShare = Math.max(0, Math.min(maxRefundable, Math.round(estShare * 100) / 100));
+
+    setRefundFeedbackBanner(null);
+    setDuplicateRefundModal({
+      alert: dupAlert,
+      actionMode,
+      refundAmount: maxRefundable.toFixed(2),
+      restaurantRecoveryAmount: estShare.toFixed(2),
+      reason: `Duplicate charge refund (${dupAlert.extraPaystackReference}) — kept Order #${dupAlert.activeOrderId.slice(-6).toUpperCase()} active`,
+      error: '',
+      submitting: false,
+      maxRefundable,
+      estimatedRestaurantShare: estShare,
+      recoveryEditedManually: false,
+    });
+  };
+
+  const handleSubmitDuplicateRefund = async () => {
+    if (!duplicateRefundModal) return;
+    const parsedRefund = Math.round(Number(duplicateRefundModal.refundAmount) * 100) / 100;
+    const parsedRecovery = Math.round(Number(duplicateRefundModal.restaurantRecoveryAmount || 0) * 100) / 100;
+
+    if (!Number.isFinite(parsedRefund) || parsedRefund <= 0 || parsedRefund > duplicateRefundModal.maxRefundable + 0.01) {
+      setDuplicateRefundModal(prev => prev ? {
+        ...prev,
+        error: `Refund amount must be between R0.01 and R${duplicateRefundModal.maxRefundable.toFixed(2)}.`
+      } : null);
+      return;
+    }
+
+    if (!Number.isFinite(parsedRecovery) || parsedRecovery < 0 || parsedRecovery > parsedRefund + 0.01) {
+      setDuplicateRefundModal(prev => prev ? {
+        ...prev,
+        error: `Restaurant ledger recovery must be between R0.00 and R${parsedRefund.toFixed(2)}.`
+      } : null);
+      return;
+    }
+
+    setDuplicateRefundModal(prev => prev ? { ...prev, submitting: true, error: '' } : null);
+    try {
+      const idToken = user ? await user.getIdToken() : '';
+      if (!idToken) {
+        throw new Error('Admin session expired. Please sign in again.');
+      }
+
+      const res = await fetch('/api/paystack/refund-duplicate', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`
+        },
+        body: JSON.stringify({
+          alertId: duplicateRefundModal.alert.id,
+          actionMode: duplicateRefundModal.actionMode,
+          amount: parsedRefund,
+          restaurantRecoveryAmount: parsedRecovery,
+          customerNote: duplicateRefundModal.reason.trim()
+        })
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.status !== 'success') {
+        throw new Error(data.message || 'Duplicate refund failed.');
+      }
+
+      const refUsed = duplicateRefundModal.alert.extraPaystackReference;
+      const wasManual = duplicateRefundModal.actionMode === 'manual_ledger_only';
+      setDuplicateRefundModal(null);
+      setRefundFeedbackBanner({
+        type: 'success',
+        text: `${wasManual ? 'Manual refund recorded' : `Duplicate refund of ${formatCurrency(data.refundAmount ?? parsedRefund)} submitted to Paystack (${data.refundStatus || 'pending'})`} for Ref ${refUsed}. Active order was NOT touched${parsedRecovery > 0 ? `, and ${formatCurrency(parsedRecovery)} was added to ${duplicateRefundModal.alert.restaurantName}'s automatic payout recovery ledger` : ''}.`
+      });
+      setRefundHistoryTab('resolved');
+    } catch (err: any) {
+      setDuplicateRefundModal(prev => prev ? {
+        ...prev,
+        submitting: false,
+        error: err?.message || 'Failed to process duplicate refund.'
       } : null);
     }
   };
@@ -2308,6 +2476,17 @@ export default function AdminDashboard() {
       const cleanEmail = member.email.trim().toLowerCase();
       const isDriverRole = member.role === 'driver';
       const driverPayoutMode: DriverPayoutMode = 'thursday_erp_csv';
+      const isDriverHq = isDriverRole && Boolean(member.isDriverHq);
+      const generatedHqId = `hq_${cleanEmail.replace(/[^a-z0-9]/g, '_')}`;
+      const resolvedHqId = isDriverHq
+        ? ((member.driverHqId || '').trim() || generatedHqId)
+        : (isDriverRole && member.driverHqId && member.driverHqId !== generatedHqId ? member.driverHqId : undefined);
+      const resolvedHqName = isDriverHq
+        ? ((member.driverHqName || '').trim() || cleanEmail.split('@')[0])
+        : (resolvedHqId ? member.driverHqName : undefined);
+      const resolvedHqEmail = isDriverHq
+        ? cleanEmail
+        : (resolvedHqId ? member.driverHqEmail : undefined);
 
       const payload: AuthorizedUser = {
         email: cleanEmail,
@@ -2315,10 +2494,33 @@ export default function AdminDashboard() {
         accessCode: member.accessCode.trim(),
         ...(member.restaurantId ? { restaurantId: member.restaurantId } : {}),
         ...(member.contractorId ? { contractorId: member.contractorId } : {}),
-        ...(isDriverRole ? { driverPayoutMode } : {})
+        ...(isDriverRole ? { driverPayoutMode, isDriverHq } : {}),
+        ...(resolvedHqId ? { driverHqId: resolvedHqId } : {}),
+        ...(resolvedHqName ? { driverHqName: resolvedHqName } : {}),
+        ...(resolvedHqEmail ? { driverHqEmail: resolvedHqEmail } : {})
       };
 
-      await setDoc(doc(db, 'authorized_users', cleanEmail), payload);
+      const authRef = doc(db, 'authorized_users', cleanEmail);
+      const existingAuthSnap = await getDoc(authRef).catch(() => null);
+      const existingAuthVerified = Boolean(existingAuthSnap?.exists() && existingAuthSnap.data()?.accessCodeVerified);
+
+      await setDoc(authRef, {
+        ...payload,
+        ...(existingAuthVerified ? { accessCodeVerified: true } : {})
+      }, { merge: true });
+
+      if (isDriverHq && resolvedHqId) {
+        const hqRef = doc(db, 'driver_hqs', resolvedHqId);
+        const existingHq = await getDoc(hqRef);
+        await setDoc(hqRef, {
+          id: resolvedHqId,
+          name: resolvedHqName || 'Transport HQ',
+          adminEmail: cleanEmail,
+          isActive: true,
+          updatedAt: new Date().toISOString(),
+          ...(existingHq.exists() ? {} : { createdAt: new Date().toISOString() })
+        }, { merge: true });
+      }
       
       // Query the users collection to see if a user has signed in with this email already.
       // If we find them, update their profile with the assigned role, restaurantId / contractorId,
@@ -2328,12 +2530,18 @@ export default function AdminDashboard() {
       
       const updatePromises = userSnapshot.docs.map(async (docSnapshot) => {
         const profileData = docSnapshot.data() as UserProfile;
+        const keepVerified = Boolean(profileData.accessCodeVerified || existingAuthVerified);
         
         const userUpdate: Record<string, any> = {
           role: payload.role as UserRole,
+          ...(keepVerified ? { accessCodeVerified: true } : {}),
           restaurantId: payload.restaurantId || null,
           contractorId: payload.contractorId || null,
           driverPayoutMode: isDriverRole ? driverPayoutMode : null,
+          isDriverHq: isDriverHq,
+          driverHqId: resolvedHqId || null,
+          driverHqName: resolvedHqName || null,
+          driverHqEmail: resolvedHqEmail || null,
           paystackSubaccountCode: null,
           paystackSubaccountVerified: null,
           paystackSubaccountActive: null,
@@ -2344,6 +2552,14 @@ export default function AdminDashboard() {
         };
 
         await updateDoc(docSnapshot.ref, userUpdate);
+
+        if (isDriverHq && resolvedHqId) {
+          await setDoc(doc(db, 'driver_hqs', resolvedHqId), {
+            adminUid: docSnapshot.id,
+            adminEmail: cleanEmail,
+            updatedAt: new Date().toISOString()
+          }, { merge: true });
+        }
         
         // If they have an address on file and we linked them to a restaurant, copy it directly to the restaurant!
         if (payload.restaurantId && profileData.location?.address) {
@@ -2366,14 +2582,18 @@ export default function AdminDashboard() {
           ? transportContractors.find(c => c.id === payload.contractorId)?.name
           : payload.restaurantId
             ? restaurants.find(r => r.id === payload.restaurantId)?.name
-            : undefined;
+            : isDriverHq
+              ? resolvedHqName
+              : undefined;
 
       setTeamAssignSuccess({
         email: cleanEmail,
         role: payload.role,
         accessCode: payload.accessCode,
         entityName: linkedEntityName,
-        driverPayoutMode: isDriverRole ? driverPayoutMode : undefined
+        driverPayoutMode: isDriverRole ? driverPayoutMode : undefined,
+        isDriverHq,
+        driverHqName: resolvedHqName
       });
       setPrefillContractorIdForTeam('');
       setEditingTeamMember(null);
@@ -2392,8 +2612,53 @@ export default function AdminDashboard() {
       return;
     }
     setIsDeleting(true);
+    const cleanEmail = deleteAuthEmail.trim().toLowerCase();
     try {
       await deleteDoc(doc(db, 'authorized_users', deleteAuthEmail));
+      if (cleanEmail !== deleteAuthEmail) {
+        await deleteDoc(doc(db, 'authorized_users', cleanEmail)).catch(() => {});
+      }
+
+      // Downgrade linked user profile(s) so deleted drivers/members are removed from Owner Portal > Drivers too
+      const userDocsByEmail = new Map<string, any>();
+      try {
+        const snapLower = await getDocs(query(collection(db, 'users'), where('email', '==', cleanEmail)));
+        snapLower.docs.forEach((d) => userDocsByEmail.set(d.id, d));
+        if (cleanEmail !== deleteAuthEmail) {
+          const snapRaw = await getDocs(query(collection(db, 'users'), where('email', '==', deleteAuthEmail)));
+          snapRaw.docs.forEach((d) => userDocsByEmail.set(d.id, d));
+        }
+      } catch (qErr) {
+        console.warn('User lookup on team deletion notice:', qErr);
+      }
+
+      await Promise.all(
+        Array.from(userDocsByEmail.values()).map(async (uDoc: any) => {
+          const uData = uDoc.data() as UserProfile;
+          if (!isSystemOwnerEmail(uData.email)) {
+            await updateDoc(uDoc.ref, {
+              role: 'customer',
+              accessCodeVerified: false,
+              restaurantId: null,
+              contractorId: null,
+              driverPayoutMode: null,
+              isDriverHq: false,
+              driverHqId: null,
+              driverHqName: null,
+              driverHqEmail: null,
+              driverHqSuspended: false
+            }).catch(() => {});
+          }
+          await deleteDoc(doc(db, 'driver_locations', uDoc.id)).catch(() => {});
+        })
+      );
+
+      // Remove from HQ driver roster if registered there
+      try {
+        const hqRosterSnap = await getDocs(query(collection(db, 'driver_hq_drivers'), where('email', '==', cleanEmail)));
+        await Promise.all(hqRosterSnap.docs.map((d) => deleteDoc(d.ref).catch(() => {})));
+      } catch {}
+
       setDeleteAuthEmail(null);
     } catch (error) {
       console.error('Error deleting authorized user:', error);
@@ -2410,28 +2675,6 @@ export default function AdminDashboard() {
     } catch (error) {
       console.error('Error saving settings:', error);
       alert('Failed to save settings.');
-    }
-  };
-
-  const handleToggleHideCustomerBenefits = async () => {
-    if (!isOwner || isTogglingBenefits) return;
-    const nextValue = !Boolean(businessSettings?.hideCustomerBenefits);
-    setIsTogglingBenefits(true);
-    setBenefitsToggleError(null);
-    try {
-      await setDoc(
-        doc(db, 'settings', 'business'),
-        {
-          hideCustomerBenefits: nextValue,
-          updatedAt: new Date().toISOString()
-        },
-        { merge: true }
-      );
-    } catch (error) {
-      console.error('Error updating customer benefits visibility:', error);
-      setBenefitsToggleError('Could not update benefits visibility. Please try again.');
-    } finally {
-      setIsTogglingBenefits(false);
     }
   };
 
@@ -3116,9 +3359,9 @@ export default function AdminDashboard() {
                 className={`shrink-0 whitespace-nowrap px-4 py-2 rounded-lg font-bold text-xs sm:text-sm transition-all flex items-center justify-center gap-1.5 ${activeTab === 'support' ? 'bg-primary text-white shadow-md' : 'text-white/60 hover:text-white hover:bg-white/5'}`}
               >
                 💬 Support
-                {(supportTickets.filter(t => t.status === 'open').length > 0 || cancellationAlerts.filter(a => a.status === 'pending').length > 0 || adImages.filter(ad => ad.status === 'rejected' && ad.refundStatus !== 'resolved').length > 0) && (
+                {(supportTickets.filter(t => t.status === 'open').length > 0 || cancellationAlerts.filter(a => a.status === 'pending').length > 0 || duplicatePaymentAlerts.filter(d => d.status === 'refund_requested').length > 0 || adImages.filter(ad => ad.status === 'rejected' && ad.refundStatus !== 'resolved').length > 0) && (
                   <span className="ml-1.5 bg-red-500 text-white text-[10px] px-1.5 py-0.5 rounded-full font-extrabold">
-                    {supportTickets.filter(t => t.status === 'open').length + cancellationAlerts.filter(a => a.status === 'pending').length + adImages.filter(ad => ad.status === 'rejected' && ad.refundStatus !== 'resolved').length}
+                    {supportTickets.filter(t => t.status === 'open').length + cancellationAlerts.filter(a => a.status === 'pending').length + duplicatePaymentAlerts.filter(d => d.status === 'refund_requested').length + adImages.filter(ad => ad.status === 'rejected' && ad.refundStatus !== 'resolved').length}
                   </span>
                 )}
               </button>
@@ -4590,33 +4833,15 @@ export default function AdminDashboard() {
                   <div>
                     <h3 className="font-bold flex items-center gap-2 text-amber-900">
                       <Gift size={18} className="text-amber-600" />
-                      Customer Benefits &amp; Delivery Discounts
+                      Zero-Discount &amp; Background Batching Policy
                     </h3>
                     <p className="text-sm text-amber-900/75 mt-1">
-                      Toggle ON to hide “Benefits!” badges, Customer Perks guides, and all delivery fee / batch discounts across customer ordering.
+                      All customer delivery perks, tier discounts, and batch fee discounts are permanently OFF. The 5-minute batching window runs silently in the background (hidden from customers); batched drivers receive a R20.00 base cap per order while the R5.00 base difference + 5% logistics cut go to the platform.
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={handleToggleHideCustomerBenefits}
-                    disabled={isTogglingBenefits}
-                    aria-pressed={Boolean(businessSettings?.hideCustomerBenefits)}
-                    className={cn(
-                      "px-4 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider border transition-all flex items-center gap-2 shrink-0 cursor-pointer disabled:opacity-60",
-                      businessSettings?.hideCustomerBenefits
-                        ? "bg-amber-500 text-stone-950 border-amber-600 shadow-sm hover:bg-amber-400"
-                        : "bg-white text-stone-700 border-stone-300 hover:bg-stone-100"
-                    )}
-                  >
-                    {isTogglingBenefits ? (
-                      <Loader2 size={14} className="animate-spin" />
-                    ) : businessSettings?.hideCustomerBenefits ? (
-                      <EyeOff size={14} />
-                    ) : (
-                      <Eye size={14} />
-                    )}
-                    <span>{businessSettings?.hideCustomerBenefits ? 'Hidden (ON)' : 'Visible (OFF)'}</span>
-                  </button>
+                  <span className="px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider bg-amber-500 text-stone-950 border border-amber-600 shrink-0">
+                    No Discounts Active
+                  </span>
                 </div>
               </div>
             )}
@@ -5674,7 +5899,7 @@ export default function AdminDashboard() {
                                   ? "bg-red-50 text-red-600 border-red-200 hover:bg-red-100"
                                   : "bg-emerald-50 text-emerald-700 border-emerald-300 hover:bg-emerald-100"
                               )}
-                              title={restaurant.isBatchingDisabled ? "Batch countdown window OFF for customers" : "Batch countdown window ON (5 mins)"}
+                              title={restaurant.isBatchingDisabled ? "Background 5-min batching OFF" : "Background 5-min batching ON (hidden from customers)"}
                             >
                               {restaurant.isBatchingDisabled ? "OFF" : "ON"}
                             </button>
@@ -5687,7 +5912,7 @@ export default function AdminDashboard() {
                           )}
                           {restaurant.penaltyDebt !== undefined && restaurant.penaltyDebt > 0 && (
                             <div className="text-right bg-red-50 px-2.5 py-1 rounded-xl border border-red-200 flex flex-col items-end gap-1">
-                              <div className="text-[10px] font-bold text-red-800 uppercase">Penalty & 3% Debt</div>
+                              <div className="text-[10px] font-bold text-red-800 uppercase">Penalty Debt</div>
                               <div className="text-xs font-bold text-red-900 font-mono">R{(restaurant.penaltyDebt ?? 0).toFixed(2)}</div>
                               <button
                                 onClick={async (e) => {
@@ -6288,8 +6513,13 @@ export default function AdminDashboard() {
                   <strong className="font-mono text-sm bg-white px-2 py-0.5 rounded border border-emerald-300">{teamAssignSuccess.accessCode}</strong>
                 </div>
                 {teamAssignSuccess.role === 'driver' && (
-                  <div className="text-[11px] font-bold text-emerald-800 pt-0.5">
-                    Driver Payout Method: Thursday ERP / CSV Driver Payouts (Weekly 23:59 CAT)
+                  <div className="text-[11px] font-bold text-emerald-800 pt-0.5 flex flex-wrap items-center gap-2">
+                    <span>Driver Payout Method: Thursday ERP / CSV Driver Payouts (Weekly 23:59 CAT)</span>
+                    {teamAssignSuccess.isDriverHq && (
+                      <span className="px-2 py-0.5 rounded-full bg-amber-500 text-white text-[10px] font-black uppercase">
+                        HQ Driver Portal Activated{teamAssignSuccess.driverHqName ? `: ${teamAssignSuccess.driverHqName}` : ''}
+                      </span>
+                    )}
                   </div>
                 )}
               </div>
@@ -6345,13 +6575,20 @@ export default function AdminDashboard() {
                       <tr key={member.email} className="hover:bg-stone-50 transition-colors">
                         <td className="px-6 py-4 font-medium">{member.email}</td>
                         <td className="px-6 py-4">
-                          <span className={`px-3 py-1 rounded-full text-[10px] font-bold uppercase ${
-                            member.role.startsWith('admin') ? 'bg-purple-100 text-purple-700' : 
-                            member.role === 'restaurant' ? 'bg-orange-100 text-orange-700' :
-                            member.role === 'rental_contractor' ? 'bg-cyan-100 text-cyan-800' : 'bg-blue-100 text-blue-700'
-                          }`}>
-                            {member.role.replace('_', ' ')}
-                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className={`px-3 py-1 rounded-full text-[10px] font-bold uppercase ${
+                              member.role.startsWith('admin') ? 'bg-purple-100 text-purple-700' : 
+                              member.role === 'restaurant' ? 'bg-orange-100 text-orange-700' :
+                              member.role === 'rental_contractor' ? 'bg-cyan-100 text-cyan-800' : 'bg-blue-100 text-blue-700'
+                            }`}>
+                              {member.role.replace('_', ' ')}
+                            </span>
+                            {member.role === 'driver' && member.isDriverHq && (
+                              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase bg-amber-500/15 text-amber-800 border border-amber-400/50">
+                                HQ Portal
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="px-6 py-4">
                           {member.role === 'restaurant' && member.restaurantId ? (
@@ -6369,9 +6606,23 @@ export default function AdminDashboard() {
                               </span>
                             </div>
                           ) : member.role === 'driver' ? (
-                            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-black uppercase bg-amber-50 text-amber-800 border border-amber-200">
-                              <Clock size={11} />
-                              Thursday ERP / CSV Payouts
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {member.isDriverHq ? (
+                                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-black uppercase bg-amber-500/15 text-amber-900 border border-amber-400">
+                                  <Truck size={11} />
+                                  {member.driverHqName || 'Fleet HQ'} · Multi-Driver Portal
+                                </div>
+                              ) : member.driverHqId ? (
+                                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-black uppercase bg-blue-50 text-blue-800 border border-blue-200">
+                                  <Truck size={11} />
+                                  HQ Driver ({member.driverHqName || member.driverHqEmail || 'Fleet'})
+                                </div>
+                              ) : (
+                                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-black uppercase bg-amber-50 text-amber-800 border border-amber-200">
+                                  <Clock size={11} />
+                                  Thursday ERP / CSV Payouts
+                                </div>
+                              )}
                             </div>
                           ) : (
                             <span className="text-xs text-stone-400 font-medium">Business Wide</span>
@@ -6452,46 +6703,318 @@ export default function AdminDashboard() {
           </div>
 
           {(() => {
-            const drivers = customers.filter(c => c.role === 'driver');
+            const authorizedDriverEmails = new Set(
+              authorizedUsers
+                .filter(u => u.role === 'driver' && !u.isDriverHq && u.email)
+                .map(u => u.email.trim().toLowerCase())
+            );
+            const inHouseEmails = new Set<string>();
+            const inHouseUids = new Set<string>();
+
+            inHouseDriversRoster.forEach((d: any) => {
+              if (d?.status !== 'revoked') {
+                if (typeof d?.email === 'string' && d.email.trim()) inHouseEmails.add(d.email.trim().toLowerCase());
+                if (typeof d?.uid === 'string' && d.uid) inHouseUids.add(d.uid);
+              }
+            });
+            restaurants.forEach((r) => {
+              (r.inHouseDrivers || []).forEach((d) => {
+                if (d?.status !== 'revoked' && typeof d?.email === 'string' && d.email.trim()) {
+                  inHouseEmails.add(d.email.trim().toLowerCase());
+                }
+              });
+            });
+            driverLocations.forEach((loc: any) => {
+              const locId = loc.driverId || loc.id || '';
+              if (loc.isInHouseDriver || Boolean(loc.inHouseRestaurantId) || locId.startsWith('inhouse_')) {
+                if (locId) inHouseUids.add(locId);
+                if (typeof loc.driverEmail === 'string' && loc.driverEmail.trim()) {
+                  inHouseEmails.add(loc.driverEmail.trim().toLowerCase());
+                }
+              }
+            });
+
+            const drivers = customers.filter(c => {
+              if (c.role !== 'driver' || c.isDriverHq) return false;
+              const cEmail = (c.email || '').trim().toLowerCase();
+              const cUid = c.uid || c.id || '';
+              // Exclude drivers signed into or locked in an in-house portal (paid directly by their restaurant)
+              if (
+                c.isInHouseDriver ||
+                Boolean(c.inHouseRestaurantId) ||
+                (cEmail && inHouseEmails.has(cEmail)) ||
+                (cUid && inHouseUids.has(cUid))
+              ) {
+                return false;
+              }
+              // Exclude drivers deleted from Team Management
+              if (authorizedUsersLoaded && (!cEmail || !authorizedDriverEmails.has(cEmail))) {
+                return false;
+              }
+              return true;
+            });
             const deliveryPricingConfig: DeliveryPricingConfig = {
               deliveryBaseFee: businessSettings?.deliveryBaseFee,
               deliveryPerKmRate: businessSettings?.deliveryPerKmRate,
               deliveryFee: businessSettings?.deliveryFee
             };
             const effectiveRates = resolveEffectiveDeliveryRates(deliveryPricingConfig);
+
+            const payoutCycles = buildDriverPayoutCycles(orders, driverCycleNowMs, 8);
+            const selectedCycle =
+              selectedDriverCycleId === 'current'
+                ? payoutCycles[0]
+                : payoutCycles.find(c => c.id === selectedDriverCycleId) || payoutCycles[0];
+            const selectedCycleIdx = payoutCycles.findIndex(c => c.id === selectedCycle.id);
+            const canGoOlderCycle = selectedCycleIdx >= 0 && selectedCycleIdx < payoutCycles.length - 1;
+            const canGoNewerCycle = selectedCycleIdx > 0;
+
+            const driverKeys = drivers.map(d => d.uid || d.id || d.email || '').filter(Boolean);
+            const ordersByCycleId = new Map<string, Order[]>();
+            orders.forEach(o => {
+              if (!o.driverId || !isRealPlatformDeliveredOrder(o)) return;
+              const ts = getOrderDeliveryTimestampMs(o);
+              if (ts < Date.UTC(2020, 0, 1)) return;
+              const cid = getPayoutCycleForTimestamp(ts, driverCycleNowMs).id;
+              const list = ordersByCycleId.get(cid);
+              if (list) list.push(o);
+              else ordersByCycleId.set(cid, [o]);
+            });
+
+            const cycleSummaryMap = new Map<
+              string,
+              { totalDue: number; totalCyclePayout: number; runsCount: number; ordersCount: number }
+            >();
+            payoutCycles.forEach(c => {
+              const cOrders = ordersByCycleId.get(c.id) || [];
+              if (cOrders.length === 0) {
+                cycleSummaryMap.set(c.id, { totalDue: 0, totalCyclePayout: 0, runsCount: 0, ordersCount: 0 });
+                return;
+              }
+              let cDue = 0;
+              let cCyclePayout = 0;
+              let cRuns = 0;
+              let cOrdersCount = 0;
+              driverKeys.forEach(key => {
+                const info = calculateDriverDue(cOrders, key, deliveryPricingConfig);
+                cDue += info.totalDue;
+                cCyclePayout += info.totalCyclePayout;
+                cRuns += info.totalCycleRunsCount;
+                cOrdersCount += info.totalCycleOrdersCount;
+              });
+              cycleSummaryMap.set(c.id, {
+                totalDue: Math.round(cDue * 100) / 100,
+                totalCyclePayout: Math.round(cCyclePayout * 100) / 100,
+                runsCount: cRuns,
+                ordersCount: cOrdersCount
+              });
+            });
+
+            const selectedCycleOrders = ordersByCycleId.get(selectedCycle.id) || [];
             
-            // Calculate global stats across Thursday ERP / CSV drivers
+            // Calculate global stats across Thursday ERP / CSV drivers for the selected Friday-to-Thursday CAT cycle
             let totalDueAll = 0;
+            let totalSettledInCycleAll = 0;
+            let totalCyclePayoutAll = 0;
             let totalUnpaidRunsAll = 0;
             let totalUnpaidOrdersAll = 0;
+            let totalCycleRunsAll = 0;
+            let totalCycleOrdersAll = 0;
             let totalCodDeductionAll = 0;
+            let activeDriversInCycleCount = 0;
             
-            const driverPayoutData = drivers.map(d => {
-              const dueInfo = calculateDriverDue(orders, d.uid || d.id || d.email || '', deliveryPricingConfig);
-              totalDueAll += dueInfo.totalDue;
-              totalUnpaidRunsAll += dueInfo.unpaidRunsCount;
-              totalUnpaidOrdersAll += dueInfo.unpaidOrdersCount;
-              totalCodDeductionAll += dueInfo.totalCodDeductionDue;
+            const driverPayoutData = drivers
+              .map(d => {
+                const dueInfo = calculateDriverDue(
+                  selectedCycleOrders,
+                  d.uid || d.id || d.email || '',
+                  deliveryPricingConfig
+                );
+                totalDueAll += dueInfo.totalDue;
+                totalSettledInCycleAll += Math.max(0, dueInfo.totalPaidInScope);
+                totalCyclePayoutAll += dueInfo.totalCyclePayout;
+                totalUnpaidRunsAll += dueInfo.unpaidRunsCount;
+                totalUnpaidOrdersAll += dueInfo.unpaidOrdersCount;
+                totalCycleRunsAll += dueInfo.totalCycleRunsCount;
+                totalCycleOrdersAll += dueInfo.totalCycleOrdersCount;
+                totalCodDeductionAll += dueInfo.totalCodDeductionDue;
+                if (dueInfo.totalCycleRunsCount > 0) activeDriversInCycleCount += 1;
 
-              return {
-                driver: d,
-                dueInfo
-              };
-            });
+                return {
+                  driver: d,
+                  dueInfo
+                };
+              })
+              .sort((a, b) => {
+                if (b.dueInfo.totalCyclePayout !== a.dueInfo.totalCyclePayout) {
+                  return b.dueInfo.totalCyclePayout - a.dueInfo.totalCyclePayout;
+                }
+                if (b.dueInfo.totalCycleRunsCount !== a.dueInfo.totalCycleRunsCount) {
+                  return b.dueInfo.totalCycleRunsCount - a.dueInfo.totalCycleRunsCount;
+                }
+                return (a.driver.displayName || '').localeCompare(b.driver.displayName || '');
+              });
+
+            const recentVisibleCycles = payoutCycles.slice(0, 6);
 
             return (
               <>
+                {/* Weekly Friday 00:00 - Thursday 23:59 CAT Cycle Selector */}
+                <div className="bg-[#1c1917]/60 border border-white/10 rounded-[2rem] p-5 sm:p-6 space-y-4">
+                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2 mb-1.5">
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[10px] font-black uppercase tracking-wider">
+                          <Calendar size={12} /> Weekly Payout Cycle (Fri 00:00 → Thu 23:59 CAT)
+                        </span>
+                        {selectedCycle.isCurrent ? (
+                          <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[10px] font-black uppercase tracking-wider">
+                            Active Cycle · Rolls Over Fri 00:00 CAT
+                          </span>
+                        ) : (
+                          <span className="px-2.5 py-1 rounded-lg bg-white/10 border border-white/15 text-white/70 text-[10px] font-black uppercase tracking-wider">
+                            Previous Cycle History
+                          </span>
+                        )}
+                      </div>
+                      <h3 className="text-xl sm:text-2xl font-black text-white italic uppercase tracking-tight">
+                        {selectedCycle.label}
+                      </h3>
+                      <p className="text-[11px] font-semibold text-white/45 mt-0.5">
+                        {selectedCycle.shortRangeLabel} · Cutoff: Automated Payment Dispatch Every Thursday at 23:59 CAT
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={!canGoOlderCycle}
+                        onClick={() => canGoOlderCycle && setSelectedDriverCycleId(payoutCycles[selectedCycleIdx + 1].id)}
+                        className="p-2.5 rounded-xl bg-white/5 border border-white/10 text-white hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed transition-all cursor-pointer"
+                        title="Previous Week Cycle"
+                      >
+                        <ChevronLeft size={16} />
+                      </button>
+
+                      <select
+                        value={selectedCycle.id}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setSelectedDriverCycleId(val === payoutCycles[0]?.id ? 'current' : val);
+                        }}
+                        aria-label="Select payout cycle"
+                        className="px-3.5 py-2.5 rounded-xl bg-[#111] border border-white/15 text-white text-xs font-bold outline-none focus:border-amber-500/50 cursor-pointer min-w-[240px]"
+                      >
+                        {payoutCycles.map((cycle) => {
+                          const summary = cycleSummaryMap.get(cycle.id);
+                          const displayAmount = cycle.isCurrent
+                            ? (summary?.totalDue ?? 0)
+                            : (summary?.totalCyclePayout ?? 0);
+                          return (
+                            <option key={cycle.id} value={cycle.id}>
+                              {cycle.label}{cycle.isCurrent ? ' (Current)' : ''} — {formatCurrency(displayAmount)} ({summary?.ordersCount ?? 0} orders)
+                            </option>
+                          );
+                        })}
+                      </select>
+
+                      <button
+                        type="button"
+                        disabled={!canGoNewerCycle}
+                        onClick={() => {
+                          if (!canGoNewerCycle) return;
+                          const nextCycle = payoutCycles[selectedCycleIdx - 1];
+                          setSelectedDriverCycleId(nextCycle.isCurrent ? 'current' : nextCycle.id);
+                        }}
+                        className="p-2.5 rounded-xl bg-white/5 border border-white/10 text-white hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed transition-all cursor-pointer"
+                        title="Newer Week Cycle"
+                      >
+                        <ChevronRight size={16} />
+                      </button>
+
+                      {!selectedCycle.isCurrent && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedDriverCycleId('current')}
+                          className="px-3.5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-stone-950 font-black text-[11px] uppercase tracking-wider transition-all cursor-pointer"
+                        >
+                          Current Cycle
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Quick Recent Cycles Strip */}
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 pt-1">
+                    {recentVisibleCycles.map((cycle) => {
+                      const summary = cycleSummaryMap.get(cycle.id);
+                      const isSelected = cycle.id === selectedCycle.id;
+                      const amt = cycle.isCurrent ? (summary?.totalDue ?? 0) : (summary?.totalCyclePayout ?? 0);
+                      return (
+                        <button
+                          key={cycle.id}
+                          type="button"
+                          onClick={() => setSelectedDriverCycleId(cycle.isCurrent ? 'current' : cycle.id)}
+                          className={cn(
+                            'text-left p-3 rounded-2xl border transition-all cursor-pointer',
+                            isSelected
+                              ? 'bg-amber-500/15 border-amber-500/50 shadow-lg shadow-amber-950/20'
+                              : 'bg-[#111]/80 border-white/5 hover:border-white/20 hover:bg-white/5'
+                          )}
+                        >
+                          <div className="flex items-center justify-between gap-1 mb-1">
+                            <span className={cn(
+                              'text-[10px] font-black uppercase tracking-tight truncate',
+                              isSelected ? 'text-amber-300' : 'text-white/60'
+                            )}>
+                              {cycle.label}
+                            </span>
+                            {cycle.isCurrent && (
+                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" title="Current active cycle" />
+                            )}
+                          </div>
+                          <div className="text-sm font-black text-white">{formatCurrency(amt)}</div>
+                          <div className="text-[10px] font-semibold text-white/40 mt-0.5">
+                            {summary?.runsCount ?? 0} runs · {summary?.ordersCount ?? 0} orders
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 {/* Stats Summary Banner */}
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
                   <div className="bg-[#1c1917]/40 border border-amber-500/20 p-6 rounded-[2rem] relative overflow-hidden">
                     <div className="absolute top-0 right-0 w-32 h-32 bg-amber-500/5 rounded-full blur-2xl pointer-events-none" />
-                    <span className="text-[10px] font-black uppercase tracking-widest text-amber-500 block mb-2">Total Outstanding Due</span>
+                    <span className="text-[10px] font-black uppercase tracking-widest text-amber-500 block mb-2">
+                      {selectedCycle.isCurrent ? 'Total Owed This Cycle' : 'Cycle Payout Total'}
+                    </span>
                     <h2 className="text-4xl font-black italic tracking-tight text-white mb-1">
-                      {formatCurrency(totalDueAll)}
+                      {formatCurrency(selectedCycle.isCurrent ? totalDueAll : totalCyclePayoutAll)}
                     </h2>
-                    <p className="text-white/40 text-[10px] font-bold uppercase tracking-wider">
-                      Thursday ERP / CSV Batch · {totalUnpaidRunsAll} runs ({totalUnpaidOrdersAll} orders)
+                    <p className="text-white/55 text-[10px] font-bold uppercase tracking-wider">
+                      {selectedCycle.label} · {selectedCycle.isCurrent
+                        ? `${totalUnpaidRunsAll} unpaid runs (${totalUnpaidOrdersAll} orders)`
+                        : `${totalCycleRunsAll} runs (${totalCycleOrdersAll} orders)`}
                     </p>
+                    {selectedCycle.isCurrent && totalSettledInCycleAll > 0 && (
+                      <p className="text-emerald-400/90 text-[10px] font-bold mt-1">
+                        +{formatCurrency(totalSettledInCycleAll)} already marked paid in this cycle
+                      </p>
+                    )}
+                    {!selectedCycle.isCurrent && (
+                      <p className={cn(
+                        'text-[10px] font-bold mt-1',
+                        totalDueAll > 0 ? 'text-amber-300/90' : 'text-emerald-400/90'
+                      )}>
+                        {totalDueAll > 0
+                          ? `Unreset / Pending: ${formatCurrency(totalDueAll)}${totalSettledInCycleAll > 0 ? ` · Marked Paid: ${formatCurrency(totalSettledInCycleAll)}` : ''}`
+                          : totalCyclePayoutAll > 0
+                            ? 'All deliveries in this cycle marked paid'
+                            : 'No deliveries completed in this cycle'}
+                      </p>
+                    )}
                     {totalCodDeductionAll > 0 && (
                       <p className="text-amber-400/90 text-[10px] font-bold mt-1">
                         Includes -{formatCurrency(totalCodDeductionAll)} COD 5% platform deductions
@@ -6505,7 +7028,7 @@ export default function AdminDashboard() {
                       {drivers.length}
                     </h2>
                     <p className="text-white/40 text-[10px] font-bold uppercase tracking-wider">
-                      All paid via Thursday 23:59 CAT ERP / CSV
+                      {activeDriversInCycleCount} earned in {selectedCycle.label} · Dispatch Thu 23:59 CAT
                     </p>
                   </div>
 
@@ -6548,6 +7071,8 @@ export default function AdminDashboard() {
                     driverPayoutData.map(({ driver, dueInfo }) => {
                       const driverUid = driver.uid || driver.id || driver.email || '';
                       const isExpanded = expandedDriverId === driverUid;
+                      const hqBank = driver.driverHqId ? driverHqs.find(h => h.id === driver.driverHqId) : undefined;
+                      const primaryDriverAmount = selectedCycle.isCurrent ? dueInfo.totalDue : dueInfo.totalCyclePayout;
 
                       return (
                         <div key={driverUid} className="bg-white/5 border border-white/10 rounded-[2.5rem] p-6 sm:p-8 hover:border-white/15 transition-all">
@@ -6563,6 +7088,11 @@ export default function AdminDashboard() {
                                   <span className="px-2.5 py-0.5 rounded-full text-[9px] font-black uppercase bg-amber-500/15 border border-amber-500/30 text-amber-300">
                                     Thursday ERP / CSV
                                   </span>
+                                  {driver.driverHqId && (
+                                    <span className="px-2.5 py-0.5 rounded-full text-[9px] font-black uppercase bg-indigo-500/15 border border-indigo-500/30 text-indigo-300">
+                                      HQ Fleet: {hqBank?.name || driver.driverHqName || 'Registered Driver'}
+                                    </span>
+                                  )}
                                 </div>
                                 <p className="text-xs text-white/40 font-bold mt-0.5">{driver.email || 'No Email'} • {driver.phone || 'No Phone'}</p>
                               </div>
@@ -6570,11 +7100,26 @@ export default function AdminDashboard() {
 
                             <div className="flex flex-wrap items-center gap-6 w-full lg:w-auto justify-between lg:justify-end">
                               <div className="text-left lg:text-right">
-                                <span className="text-[10px] font-black uppercase tracking-widest text-white/40 block">Total Due</span>
-                                <span className="text-3xl font-black text-white">{formatCurrency(dueInfo.totalDue)}</span>
-                                <span className="text-[10px] text-white/40 font-bold uppercase block mt-0.5">
-                                  {dueInfo.unpaidRunsCount} runs ({dueInfo.unpaidOrdersCount} orders) unpaid
+                                <span className="text-[10px] font-black uppercase tracking-widest text-white/40 block">
+                                  {selectedCycle.isCurrent ? `Owed (${selectedCycle.label})` : `Payout (${selectedCycle.label})`}
                                 </span>
+                                <span className="text-3xl font-black text-white">{formatCurrency(primaryDriverAmount)}</span>
+                                <span className="text-[10px] text-white/40 font-bold uppercase block mt-0.5">
+                                  {selectedCycle.isCurrent
+                                    ? `${dueInfo.unpaidRunsCount} runs (${dueInfo.unpaidOrdersCount} orders) unpaid`
+                                    : `${dueInfo.totalCycleRunsCount} runs (${dueInfo.totalCycleOrdersCount} orders) · ${
+                                        dueInfo.totalDue > 0
+                                          ? `Unpaid: ${formatCurrency(dueInfo.totalDue)}`
+                                          : dueInfo.totalCyclePayout > 0
+                                            ? 'Settled'
+                                            : 'No runs'
+                                      }`}
+                                </span>
+                                {selectedCycle.isCurrent && dueInfo.totalPaidInScope > 0 && (
+                                  <span className="text-[10px] text-emerald-400 font-bold block mt-0.5">
+                                    Settled early: {formatCurrency(dueInfo.totalPaidInScope)}
+                                  </span>
+                                )}
                                 {dueInfo.totalCodDeductionDue > 0 && (
                                   <span className="text-[10px] text-amber-300 font-bold block mt-0.5">
                                     COD 5% Offset: -{formatCurrency(dueInfo.totalCodDeductionDue)}
@@ -6593,7 +7138,7 @@ export default function AdminDashboard() {
                                 
                                 <button
                                   disabled={dueInfo.totalDue === 0 || resettingDriverId === driverUid}
-                                  onClick={() => handleResetDriverPayout(driverUid, driver.displayName || 'Driver')}
+                                  onClick={() => handleResetDriverPayout(driverUid, driver.displayName || 'Driver', selectedCycle)}
                                   className="px-5 py-3 bg-red-600 disabled:opacity-40 text-white rounded-xl font-black text-xs uppercase tracking-widest hover:bg-red-500 disabled:hover:bg-red-600 transition-all flex items-center gap-2 shadow-lg shadow-red-900/20 cursor-pointer"
                                 >
                                   {resettingDriverId === driverUid ? (
@@ -6635,46 +7180,54 @@ export default function AdminDashboard() {
                               </div>
                             </div>
 
-                            <div className="bg-[#111] p-4 rounded-2xl border border-white/5 space-y-2">
-                              <div className="flex justify-between items-center">
-                                <span className="text-[10px] font-black uppercase tracking-widest text-emerald-400 block">
-                                  🏦 Banking details for Thursday ERP / CSV
-                                </span>
-                                {driver.bankName ? (
-                                  <span className="px-1.5 py-0.5 bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-[8px] font-black uppercase rounded">
-                                    Ready
-                                  </span>
-                                ) : (
-                                  <span className="px-1.5 py-0.5 bg-amber-500/10 border border-amber-500/20 text-amber-400 text-[8px] font-black uppercase rounded">
-                                    Missing
-                                  </span>
-                                )}
-                              </div>
-                              {driver.bankName ? (
-                                <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-white/70">
-                                  <div className="flex flex-col">
-                                    <span className="text-[9px] text-white/30 uppercase font-bold">Bank Name</span>
-                                    <span className="font-bold text-white text-[13px]">{driver.bankName}</span>
+                            {(() => {
+                              const effectiveBankName = hqBank?.bankName || driver.bankName;
+                              const effectiveAccountHolder = hqBank?.accountHolder || driver.accountHolder;
+                              const effectiveAccountNumber = hqBank?.accountNumber || driver.accountNumber;
+                              const effectiveBranchCode = hqBank?.branchCode || driver.branchCode;
+                              return (
+                                <div className="bg-[#111] p-4 rounded-2xl border border-white/5 space-y-2">
+                                  <div className="flex justify-between items-center gap-2">
+                                    <span className="text-[10px] font-black uppercase tracking-widest text-emerald-400 block">
+                                      🏦 Banking details for Thursday ERP / CSV {hqBank ? '(Shared HQ Account)' : ''}
+                                    </span>
+                                    {effectiveBankName && effectiveAccountNumber ? (
+                                      <span className="px-1.5 py-0.5 bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-[8px] font-black uppercase rounded">
+                                        Ready
+                                      </span>
+                                    ) : (
+                                      <span className="px-1.5 py-0.5 bg-amber-500/10 border border-amber-500/20 text-amber-400 text-[8px] font-black uppercase rounded">
+                                        Missing
+                                      </span>
+                                    )}
                                   </div>
-                                  <div className="flex flex-col">
-                                    <span className="text-[9px] text-white/30 uppercase font-bold">Account Holder</span>
-                                    <span className="font-bold text-white text-[13px]">{driver.accountHolder}</span>
-                                  </div>
-                                  <div className="flex flex-col mt-1">
-                                    <span className="text-[9px] text-white/30 uppercase font-bold">Account Number</span>
-                                    <span className="font-mono font-bold text-white text-[13px]">{driver.accountNumber}</span>
-                                  </div>
-                                  <div className="flex flex-col mt-1">
-                                    <span className="text-[9px] text-white/30 uppercase font-bold">Branch Code</span>
-                                    <span className="font-mono font-bold text-white text-[13px]">{driver.branchCode || 'N/A'}</span>
-                                  </div>
+                                  {effectiveBankName && effectiveAccountNumber ? (
+                                    <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-white/70">
+                                      <div className="flex flex-col">
+                                        <span className="text-[9px] text-white/30 uppercase font-bold">Bank Name</span>
+                                        <span className="font-bold text-white text-[13px]">{effectiveBankName}</span>
+                                      </div>
+                                      <div className="flex flex-col">
+                                        <span className="text-[9px] text-white/30 uppercase font-bold">Account Holder</span>
+                                        <span className="font-bold text-white text-[13px]">{effectiveAccountHolder}</span>
+                                      </div>
+                                      <div className="flex flex-col mt-1">
+                                        <span className="text-[9px] text-white/30 uppercase font-bold">Account Number</span>
+                                        <span className="font-mono font-bold text-white text-[13px]">{effectiveAccountNumber}</span>
+                                      </div>
+                                      <div className="flex flex-col mt-1">
+                                        <span className="text-[9px] text-white/30 uppercase font-bold">Branch Code</span>
+                                        <span className="font-mono font-bold text-white text-[13px]">{effectiveBranchCode || 'N/A'}</span>
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <div className="text-white/40 italic text-center py-2 text-[11px] font-semibold">
+                                      {driver.driverHqId ? 'No shared banking details added on HQ portal yet.' : 'No banking details provided by driver yet.'}
+                                    </div>
+                                  )}
                                 </div>
-                              ) : (
-                                <div className="text-white/40 italic text-center py-2 text-[11px] font-semibold">
-                                  No banking details provided by driver yet.
-                                </div>
-                              )}
-                            </div>
+                              );
+                            })()}
                           </div>
 
                           {/* Expanded Details Section */}
@@ -6683,11 +7236,11 @@ export default function AdminDashboard() {
                               {/* Unpaid Runs Details */}
                               <div>
                                 <h4 className="text-sm font-black text-white uppercase tracking-wider mb-4 flex items-center gap-2">
-                                  <Clock size={16} className="text-primary" /> Unpaid Deliveries ({dueInfo.unpaidRunsCount})
+                                  <Clock size={16} className="text-primary" /> Unpaid Deliveries in {selectedCycle.label} ({dueInfo.unpaidRunsCount})
                                 </h4>
                                 {dueInfo.unpaidRuns.length === 0 ? (
                                   <div className="p-6 bg-white/5 rounded-2xl text-center border border-dashed border-white/5 text-white/40 text-xs font-semibold">
-                                    No unpaid completed deliveries. Balance is clean!
+                                    No unpaid completed deliveries in {selectedCycle.label}. Balance is clean!
                                   </div>
                                 ) : (
                                   <div className="space-y-4">
@@ -6906,6 +7459,9 @@ export default function AdminDashboard() {
         const resolvedAdRefunds = adImages.filter(ad => ad.status === 'rejected' && ad.refundStatus === 'resolved');
         const pendingOrders = cancellationAlerts.filter(a => a.status === 'pending');
         const resolvedOrders = cancellationAlerts.filter(a => a.status === 'resolved');
+        const requestedDuplicateRefunds = duplicatePaymentAlerts.filter(d => d.status === 'refund_requested');
+        const awaitingCustomerDuplicateChecks = duplicatePaymentAlerts.filter(d => d.status === 'pending_customer_choice');
+        const resolvedDuplicateRefunds = duplicatePaymentAlerts.filter(d => d.status === 'refunded' || d.status === 'resolved_manually');
 
         return (
           <div className="space-y-8">
@@ -6930,7 +7486,7 @@ export default function AdminDashboard() {
               </div>
             )}
             <div className="space-y-4">
-              <div className="flex items-center gap-2 border-b border-stone-100 pb-1">
+              <div className="flex items-center gap-2 border-b border-stone-100 pb-1 flex-wrap">
                 <button 
                   onClick={() => setRefundHistoryTab('pending')}
                   className={cn(
@@ -6938,7 +7494,7 @@ export default function AdminDashboard() {
                     refundHistoryTab === 'pending' ? "border-red-500 text-red-600" : "border-transparent text-stone-400 hover:text-stone-600"
                   )}
                 >
-                  Pending Refunds ({pendingOrders.length + pendingAdRefunds.length})
+                  Pending Refunds ({pendingOrders.length + requestedDuplicateRefunds.length + pendingAdRefunds.length})
                 </button>
                 <button 
                   onClick={() => setRefundHistoryTab('resolved')}
@@ -6947,18 +7503,162 @@ export default function AdminDashboard() {
                     refundHistoryTab === 'resolved' ? "border-green-500 text-green-600" : "border-transparent text-stone-400 hover:text-stone-600"
                   )}
                 >
-                  Refund History ({resolvedOrders.length + resolvedAdRefunds.length})
+                  Refund History & Ledger ({resolvedOrders.length + resolvedDuplicateRefunds.length + resolvedAdRefunds.length})
                 </button>
               </div>
 
               {refundHistoryTab === 'pending' ? (
                 <>
-                  {pendingOrders.length === 0 && pendingAdRefunds.length === 0 ? (
+                  {pendingOrders.length === 0 && requestedDuplicateRefunds.length === 0 && awaitingCustomerDuplicateChecks.length === 0 && pendingAdRefunds.length === 0 ? (
                     <div className="text-center py-20 bg-stone-50 rounded-3xl border-2 border-dashed border-stone-200">
                       <p className="text-stone-400 font-bold">No pending refunds!</p>
                     </div>
                   ) : (
                     <div className="space-y-8">
+                      {requestedDuplicateRefunds.length > 0 && (
+                        <div className="space-y-4">
+                          <div className="bg-indigo-50 p-4 rounded-3xl border border-indigo-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                            <h2 className="text-xl font-extrabold text-indigo-900 flex items-center gap-2">
+                              <CreditCard size={20} className="text-indigo-600" />
+                              Duplicate / Multi-Charge Refunds Requested by Customers ({requestedDuplicateRefunds.length})
+                            </h2>
+                            <span className="text-[11px] font-bold text-indigo-700 bg-white px-3 py-1 rounded-full border border-indigo-200">
+                              Active order excluded · Restaurant split protected via Ledger
+                            </span>
+                          </div>
+
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                            {requestedDuplicateRefunds.map((dup) => {
+                              const restObj = restaurants.find(r => r.id === dup.restaurantId);
+                              const currentRestDebt = Number(restObj?.pendingRefundDebt || 0);
+                              return (
+                                <div key={dup.id} className="bg-white p-6 rounded-3xl border-2 border-indigo-200 shadow-sm relative overflow-hidden">
+                                  <div className="absolute top-0 right-0 px-3 py-1.5 bg-indigo-600 text-white rounded-bl-2xl text-[10px] font-black uppercase tracking-tight">
+                                    Customer Requested Refund
+                                  </div>
+                                  <div className="flex items-center gap-4 mb-4">
+                                    <div className="w-12 h-12 bg-indigo-100 text-indigo-700 rounded-2xl flex items-center justify-center shrink-0">
+                                      <RotateCcw size={22} />
+                                    </div>
+                                    <div>
+                                      <h3 className="font-bold text-text-main">
+                                        Refund Extra Charge • {formatCurrency(dup.extraAmount)}
+                                      </h3>
+                                      <p className="text-xs text-text-dim">
+                                        {dup.customerName} • {dup.restaurantName}
+                                      </p>
+                                    </div>
+                                  </div>
+
+                                  <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-3 mb-3 text-xs space-y-1">
+                                    <div className="text-[10px] font-black uppercase text-emerald-800">
+                                      Active Order Excluded (Keep Intact)
+                                    </div>
+                                    <div className="flex justify-between font-bold text-emerald-950">
+                                      <span>Order #{dup.activeOrderId.slice(-6).toUpperCase()}</span>
+                                      <span>{formatCurrency(dup.activeOrderAmount)}</span>
+                                    </div>
+                                    <div className="font-mono text-[10px] text-emerald-800 break-all">
+                                      Active Ref: {dup.activeOrderReference}
+                                    </div>
+                                  </div>
+
+                                  <div className="bg-stone-50 border border-stone-200 rounded-2xl p-3 mb-4 text-xs space-y-1.5">
+                                    <div className="flex justify-between">
+                                      <span className="text-text-dim">Exact Amount to Refund:</span>
+                                      <span className="font-black text-red-600">{formatCurrency(dup.extraAmount)}</span>
+                                    </div>
+                                    <div className="flex justify-between gap-2">
+                                      <span className="text-text-dim shrink-0">Extra Paystack Ref:</span>
+                                      <span className="font-mono text-[11px] font-bold bg-white border border-stone-200 px-2 py-0.5 rounded text-right break-all">
+                                        {dup.extraPaystackReference}
+                                      </span>
+                                    </div>
+                                    <div className="flex justify-between">
+                                      <span className="text-text-dim">Subaccount Split Recovery:</span>
+                                      <span className="font-bold text-indigo-800">
+                                        {dup.hasSubaccountSplit
+                                          ? `${formatCurrency(dup.estimatedRestaurantSubaccountShare)} → Restaurant Ledger`
+                                          : 'R0.00 (No subaccount split)'}
+                                      </span>
+                                    </div>
+                                    {currentRestDebt > 0 && (
+                                      <div className="flex justify-between text-[11px] text-indigo-700 pt-1 border-t border-stone-200">
+                                        <span>Current {dup.restaurantName} Recovery Debt:</span>
+                                        <span className="font-bold">{formatCurrency(currentRestDebt)}</span>
+                                      </div>
+                                    )}
+                                  </div>
+
+                                  <div className="flex flex-col sm:flex-row gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => openDuplicateRefundModal(dup, 'paystack')}
+                                      className="flex-1 bg-red-600 hover:bg-red-700 text-white py-3 px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer"
+                                    >
+                                      <RotateCcw size={14} /> Refund via Paystack & Protect Ledger
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => openDuplicateRefundModal(dup, 'manual_ledger_only')}
+                                      className="py-3 px-3 rounded-xl font-bold text-xs bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                                      title="Use if you already refunded this transaction inside Paystack Dashboard and only need to record the restaurant recovery ledger debt."
+                                    >
+                                      <Landmark size={14} /> Mark Manual + Ledger
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      {awaitingCustomerDuplicateChecks.length > 0 && (
+                        <div className="space-y-3">
+                          <div className="bg-amber-50 p-3.5 rounded-2xl border border-amber-200 flex items-center justify-between">
+                            <h3 className="text-sm font-extrabold text-amber-900 flex items-center gap-2">
+                              <Clock size={16} className="text-amber-600" />
+                              Extra Charges Awaiting Customer Confirmation ({awaitingCustomerDuplicateChecks.length})
+                            </h3>
+                            <span className="text-[11px] font-semibold text-amber-800">
+                              Customer asked via push & Order Tracker if intentional
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                            {awaitingCustomerDuplicateChecks.map((dup) => (
+                              <div key={dup.id} className="bg-white p-4 rounded-2xl border border-amber-200 text-xs space-y-2 shadow-sm">
+                                <div className="flex justify-between items-start gap-2">
+                                  <div>
+                                    <div className="font-bold text-text-main">
+                                      {dup.customerName} • Extra {formatCurrency(dup.extraAmount)}
+                                    </div>
+                                    <div className="text-text-dim">
+                                      Active Order #{dup.activeOrderId.slice(-6).toUpperCase()} ({formatCurrency(dup.activeOrderAmount)}) • {dup.restaurantName}
+                                    </div>
+                                  </div>
+                                  <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 font-bold text-[10px]">
+                                    Awaiting Reply
+                                  </span>
+                                </div>
+                                <div className="font-mono text-[10px] text-stone-600 bg-stone-50 p-2 rounded-xl border border-stone-100 break-all">
+                                  Extra Ref: {dup.extraPaystackReference} | Active Ref (excluded): {dup.activeOrderReference}
+                                </div>
+                                <div className="flex justify-end">
+                                  <button
+                                    type="button"
+                                    onClick={() => openDuplicateRefundModal(dup, 'paystack')}
+                                    className="px-3 py-1.5 rounded-xl bg-stone-900 hover:bg-stone-800 text-white font-bold text-[11px] cursor-pointer"
+                                  >
+                                    Issue Duplicate Refund Now
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
                       {pendingOrders.length > 0 && (
                         <div className="space-y-4">
                           <div className="bg-red-50 p-4 rounded-3xl border border-red-100 flex items-center justify-between">
@@ -7193,12 +7893,101 @@ export default function AdminDashboard() {
                 </>
               ) : (
                 <div className="space-y-8">
-                  {resolvedOrders.length === 0 && resolvedAdRefunds.length === 0 ? (
+                  {resolvedOrders.length === 0 && resolvedDuplicateRefunds.length === 0 && resolvedAdRefunds.length === 0 && refundLedgerEntries.length === 0 ? (
                     <div className="text-center py-20 bg-stone-50 rounded-3xl border-2 border-dashed border-stone-200">
                       <p className="text-stone-400 font-bold">No refund history yet.</p>
                     </div>
                   ) : (
                     <div className="space-y-8">
+                      {resolvedDuplicateRefunds.length > 0 && (
+                        <div className="space-y-4">
+                          <h3 className="text-lg font-bold text-text-dim">Resolved Duplicate Payment Refunds</h3>
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                            {resolvedDuplicateRefunds.map((dup) => (
+                              <div key={dup.id} className="bg-white p-6 rounded-3xl border border-indigo-200 shadow-sm relative">
+                                <div className="absolute top-0 right-0 p-3 bg-emerald-50 rounded-bl-2xl text-[10px] font-black text-emerald-700 uppercase tracking-tighter">
+                                  {dup.actionMode === 'manual_ledger_only' ? 'Manual + Ledger' : `Paystack: ${dup.refundStatus || 'refunded'}`}
+                                </div>
+                                <div className="flex items-center gap-4 mb-4">
+                                  <div className="w-12 h-12 bg-emerald-100 text-emerald-700 rounded-2xl flex items-center justify-center shrink-0">
+                                    <CheckCircle size={24} />
+                                  </div>
+                                  <div>
+                                    <h3 className="font-bold text-text-main">Extra Charge Refunded ({formatCurrency(dup.refundAmount ?? dup.extraAmount)})</h3>
+                                    <p className="text-xs text-text-dim">{dup.customerName} • Kept Order #{dup.activeOrderId.slice(-6).toUpperCase()}</p>
+                                  </div>
+                                </div>
+                                <div className="space-y-2 text-xs">
+                                  <div className="flex justify-between">
+                                    <span className="text-text-dim">Extra Ref Refunded:</span>
+                                    <span className="font-mono font-bold bg-stone-100 px-2 rounded">{dup.extraPaystackReference}</span>
+                                  </div>
+                                  <div className="flex justify-between">
+                                    <span className="text-text-dim">Active Ref Preserved:</span>
+                                    <span className="font-mono font-bold text-emerald-700">{dup.activeOrderReference}</span>
+                                  </div>
+                                  {typeof dup.refundRestaurantDebtCharged === 'number' && dup.refundRestaurantDebtCharged > 0 && (
+                                    <div className="flex justify-between pt-2 border-t border-stone-100 text-indigo-700 font-bold">
+                                      <span>Added to {dup.restaurantName} Ledger Debt:</span>
+                                      <span>{formatCurrency(dup.refundRestaurantDebtCharged)}</span>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {refundLedgerEntries.length > 0 && (
+                        <div className="space-y-4">
+                          <div className="flex items-center justify-between">
+                            <h3 className="text-lg font-bold text-indigo-950 flex items-center gap-2">
+                              <Landmark size={18} className="text-indigo-600" />
+                              Restaurant Subaccount Recovery Ledger
+                            </h3>
+                            <span className="text-[11px] font-bold text-indigo-700 bg-indigo-50 px-3 py-1 rounded-full border border-indigo-200">
+                              Auto-recovered via Paystack split on upcoming online orders
+                            </span>
+                          </div>
+                          <div className="bg-white rounded-3xl border border-indigo-100 shadow-sm overflow-hidden">
+                            <div className="divide-y divide-stone-100">
+                              {refundLedgerEntries.slice(0, 20).map((entry) => {
+                                const restLive = restaurants.find(r => r.id === entry.restaurantId);
+                                return (
+                                  <div key={entry.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                                    <div>
+                                      <div className="font-bold text-text-main">
+                                        {entry.restaurantName || entry.restaurantId} • Added {formatCurrency(entry.restaurantRecoveryAdded)}
+                                      </div>
+                                      <div className="text-text-dim font-mono text-[11px]">
+                                        Extra Ref: {entry.extraPaystackReference} | Customer Refunded: {formatCurrency(entry.refundAmount)}
+                                      </div>
+                                      <div className="text-[10px] text-stone-400 mt-0.5">
+                                        {toISODate(entry.createdAt)} • By {entry.processedByEmail}
+                                      </div>
+                                    </div>
+                                    <div className="text-right">
+                                      <div className="text-[10px] font-bold uppercase text-indigo-600">
+                                        Debt After Entry: {formatCurrency(entry.newPendingRefundDebt)}
+                                      </div>
+                                      {restLive && (
+                                        <div className={cn(
+                                          "text-[11px] font-extrabold",
+                                          (restLive.pendingRefundDebt || 0) > 0 ? "text-amber-700" : "text-emerald-600"
+                                        )}>
+                                          Live Remaining Balance: {formatCurrency(restLive.pendingRefundDebt || 0)}
+                                        </div>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
                       {resolvedOrders.length > 0 && (
                         <div className="space-y-4">
                           <h3 className="text-lg font-bold text-text-dim">Resolved Order Refunds</h3>
@@ -8230,17 +9019,17 @@ export default function AdminDashboard() {
                         <div className="absolute bottom-3 left-3 z-10 flex gap-2">
                           {isBronze && (
                             <span className="px-2 py-0.5 bg-amber-800 text-amber-100 border border-amber-600 font-black text-[9px] uppercase rounded-full shadow flex items-center gap-1">
-                              Basic Tier (R220+ Off)
+                              Basic Tier (7% Commission)
                             </span>
                           )}
                           {isSilver && (
                             <span className="px-2 py-0.5 bg-slate-200 text-slate-900 border border-slate-300 font-black text-[9px] uppercase rounded-full shadow flex items-center gap-1">
-                              Silver Tier (R160+ Off)
+                              Silver Tier (8% Commission)
                             </span>
                           )}
                           {isGold && (
                             <span className="px-2 py-0.5 bg-amber-400 text-amber-950 border border-amber-300 font-black text-[9px] uppercase rounded-full shadow flex items-center gap-1 animate-pulse">
-                              Gold Tier (R120+ Off)
+                              Gold Tier (9% Commission)
                             </span>
                           )}
                         </div>
@@ -9089,6 +9878,12 @@ export default function AdminDashboard() {
         <ERPBridgePanel 
           orders={orders} 
           customers={customers} 
+          driverHqs={driverHqs}
+          authorizedUsers={authorizedUsers}
+          authorizedUsersLoaded={authorizedUsersLoaded}
+          inHouseDrivers={inHouseDriversRoster}
+          restaurants={restaurants}
+          driverLocations={driverLocations}
           deliveryBaseFee={businessSettings?.deliveryBaseFee}
           deliveryPerKmRate={businessSettings?.deliveryPerKmRate}
           deliveryFee={businessSettings?.deliveryFee}
@@ -9127,6 +9922,12 @@ export default function AdminDashboard() {
         <AccountingDashboard
           orders={orders}
           customers={customers}
+          driverHqs={driverHqs}
+          authorizedUsers={authorizedUsers}
+          authorizedUsersLoaded={authorizedUsersLoaded}
+          inHouseDrivers={inHouseDriversRoster}
+          restaurants={restaurants}
+          driverLocations={driverLocations}
           deliveryPricing={{
             deliveryBaseFee: businessSettings?.deliveryBaseFee,
             deliveryPerKmRate: businessSettings?.deliveryPerKmRate,
@@ -9629,6 +10430,174 @@ export default function AdminDashboard() {
             </motion.div>
           </div>
         )}
+        {duplicateRefundModal && (
+          <div className="fixed inset-0 z-[3250] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm overflow-y-auto">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              className="bg-white rounded-3xl p-6 sm:p-8 max-w-lg w-full shadow-2xl border border-stone-200 space-y-5"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-11 h-11 rounded-2xl bg-indigo-50 text-indigo-600 border border-indigo-100 flex items-center justify-center shrink-0">
+                    <RotateCcw size={20} />
+                  </div>
+                  <div>
+                    <h3 className="text-lg font-extrabold text-text-main">
+                      {duplicateRefundModal.actionMode === 'manual_ledger_only'
+                        ? 'Record Manual Duplicate Refund + Ledger Recovery'
+                        : 'Refund Extra Charge & Protect via Ledger'}
+                    </h3>
+                    <p className="text-xs text-text-dim">
+                      {duplicateRefundModal.alert.customerName} • {duplicateRefundModal.alert.restaurantName}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={duplicateRefundModal.submitting}
+                  onClick={() => setDuplicateRefundModal(null)}
+                  className="p-2 hover:bg-stone-100 rounded-xl text-stone-400 hover:text-stone-700 cursor-pointer"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+
+              <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-3.5 text-xs space-y-1">
+                <div className="text-[10px] font-black uppercase text-emerald-800">
+                  Active Order Excluded (Untouched)
+                </div>
+                <div className="flex justify-between font-bold text-emerald-950">
+                  <span>Order #{duplicateRefundModal.alert.activeOrderId.slice(-6).toUpperCase()}</span>
+                  <span>{formatCurrency(duplicateRefundModal.alert.activeOrderAmount)}</span>
+                </div>
+                <div className="font-mono text-[10px] text-emerald-800 break-all">
+                  Active Ref: {duplicateRefundModal.alert.activeOrderReference}
+                </div>
+              </div>
+
+              <div className="bg-stone-50 rounded-2xl p-4 border border-stone-200 space-y-2 text-xs">
+                <div className="flex justify-between">
+                  <span className="text-text-dim">Extra Charge Available to Refund:</span>
+                  <span className="font-extrabold text-text-main">{formatCurrency(duplicateRefundModal.maxRefundable)}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-text-dim shrink-0">Extra Paystack Reference:</span>
+                  <span className="font-mono font-bold text-stone-800 break-all text-right">
+                    {duplicateRefundModal.alert.extraPaystackReference}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-text-dim">Subaccount Split Used:</span>
+                  <span className="font-bold text-stone-700">
+                    {duplicateRefundModal.alert.hasSubaccountSplit
+                      ? `Yes (${duplicateRefundModal.alert.paystackSubaccountCode || 'Restaurant Subaccount'})`
+                      : 'No (100% Platform Balance)'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="space-y-4">
+                <div>
+                  <label className="block text-[11px] font-bold text-text-dim uppercase mb-1">
+                    Refund Amount to Customer (R) — Extra Charge Only
+                  </label>
+                  <input
+                    type="number"
+                    min="0.01"
+                    max={duplicateRefundModal.maxRefundable}
+                    step="0.01"
+                    value={duplicateRefundModal.refundAmount}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setDuplicateRefundModal(prev => {
+                        if (!prev) return null;
+                        const num = Math.max(0, Number(val) || 0);
+                        const ratio = prev.maxRefundable > 0 ? Math.min(1, num / prev.maxRefundable) : 0;
+                        const nextRecovery = prev.recoveryEditedManually
+                          ? prev.restaurantRecoveryAmount
+                          : (Math.round(prev.estimatedRestaurantShare * ratio * 100) / 100).toFixed(2);
+                        return {
+                          ...prev,
+                          refundAmount: val,
+                          restaurantRecoveryAmount: nextRecovery,
+                          error: ''
+                        };
+                      });
+                    }}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-stone-200 focus:ring-2 focus:ring-primary/20 outline-none font-mono font-bold text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-text-dim uppercase mb-1">
+                    Add to Restaurant Payout Recovery Ledger (R)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    max={Number(duplicateRefundModal.refundAmount) || duplicateRefundModal.maxRefundable}
+                    step="0.01"
+                    value={duplicateRefundModal.restaurantRecoveryAmount}
+                    onChange={(e) => setDuplicateRefundModal(prev => prev ? {
+                      ...prev,
+                      restaurantRecoveryAmount: e.target.value,
+                      recoveryEditedManually: true,
+                      error: ''
+                    } : null)}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-indigo-200 bg-indigo-50/40 focus:ring-2 focus:ring-indigo-500/20 outline-none font-mono font-bold text-sm text-indigo-950"
+                  />
+                  <p className="text-[11px] text-text-dim mt-1.5 leading-relaxed">
+                    Because Paystack refunds come out of your Platform balance and cannot auto-debit what already settled to a restaurant subaccount, this recovery amount is added to <strong>{duplicateRefundModal.alert.restaurantName}&apos;s</strong> ledger debt and automatically clawed back from their upcoming online Paystack splits.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-text-dim uppercase mb-1">Refund Note</label>
+                  <input
+                    type="text"
+                    maxLength={250}
+                    value={duplicateRefundModal.reason}
+                    onChange={(e) => setDuplicateRefundModal(prev => prev ? { ...prev, reason: e.target.value } : null)}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-stone-200 focus:ring-2 focus:ring-primary/20 outline-none text-sm"
+                  />
+                </div>
+
+                {duplicateRefundModal.error && (
+                  <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs font-bold text-red-700 flex items-center gap-2">
+                    <TriangleAlert size={14} className="shrink-0" />
+                    <span>{duplicateRefundModal.error}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex gap-3 pt-2">
+                <button
+                  type="button"
+                  disabled={duplicateRefundModal.submitting}
+                  onClick={() => setDuplicateRefundModal(null)}
+                  className="flex-1 py-3 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-xl font-bold text-xs transition-all cursor-pointer disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={duplicateRefundModal.submitting}
+                  onClick={handleSubmitDuplicateRefund}
+                  className="flex-1 py-3 bg-red-600 hover:bg-red-700 text-white rounded-xl font-bold text-xs flex items-center justify-center gap-2 shadow-lg shadow-red-100 transition-all cursor-pointer disabled:opacity-50"
+                >
+                  {duplicateRefundModal.submitting ? <Loader2 size={15} className="animate-spin" /> : <RotateCcw size={15} />}
+                  {duplicateRefundModal.submitting
+                    ? 'Processing...'
+                    : duplicateRefundModal.actionMode === 'manual_ledger_only'
+                      ? 'Confirm & Add to Ledger'
+                      : 'Confirm Refund & Update Ledger'}
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
       </AnimatePresence>
     </div>
       </div>
@@ -9870,7 +10839,11 @@ function TeamMemberEditor({
         accessCode: initialMember.accessCode || Math.floor(100000 + Math.random() * 900000).toString(),
         restaurantId: initialMember.restaurantId || '',
         contractorId: initialMember.contractorId || '',
-        driverPayoutMode: initialMember.role === 'driver' ? 'thursday_erp_csv' : undefined
+        driverPayoutMode: initialMember.role === 'driver' ? 'thursday_erp_csv' : undefined,
+        isDriverHq: Boolean(initialMember.isDriverHq),
+        driverHqId: initialMember.driverHqId || '',
+        driverHqName: initialMember.driverHqName || '',
+        driverHqEmail: initialMember.driverHqEmail || ''
       };
     }
     const prefilledContractor = initialContractorId ? transportContractors.find(c => c.id === initialContractorId) : undefined;
@@ -9880,7 +10853,11 @@ function TeamMemberEditor({
       accessCode: Math.floor(100000 + Math.random() * 900000).toString(),
       restaurantId: '',
       contractorId: initialContractorId || '',
-      driverPayoutMode: initialContractorId ? undefined : 'thursday_erp_csv'
+      driverPayoutMode: initialContractorId ? undefined : 'thursday_erp_csv',
+      isDriverHq: false,
+      driverHqId: '',
+      driverHqName: '',
+      driverHqEmail: ''
     };
   };
 
@@ -9925,7 +10902,8 @@ function TeamMemberEditor({
                 role: nextRole,
                 restaurantId: '',
                 contractorId: '',
-                driverPayoutMode: nextRole === 'driver' ? 'thursday_erp_csv' : undefined
+                driverPayoutMode: nextRole === 'driver' ? 'thursday_erp_csv' : undefined,
+                isDriverHq: nextRole === 'driver' ? formData.isDriverHq : false
               });
             }}
             className="w-full px-3 py-2 rounded-lg border border-border-custom focus:ring-2 focus:ring-primary/20 outline-none bg-white font-bold"
@@ -10016,11 +10994,55 @@ function TeamMemberEditor({
       </div>
 
       {formData.role === 'driver' && (
-        <div className="bg-amber-50/80 border border-amber-200 rounded-xl px-4 py-3 text-xs font-semibold text-amber-900 flex items-center gap-2.5">
-          <Clock size={16} className="text-amber-600 shrink-0" />
-          <span>
-            All platform drivers are paid via the <strong>Thursday 23:59 CAT ERP CSV</strong> batch EFT process (95% of Delivery Pricing Configuration + 85% tips on online orders, less 5% platform fee on completed COD orders).
-          </span>
+        <div className="space-y-3">
+          <div className={cn(
+            "rounded-xl px-4 py-3 border transition-all flex flex-col md:flex-row md:items-center justify-between gap-4",
+            formData.isDriverHq
+              ? "bg-amber-50 border-amber-400"
+              : "bg-white border-stone-200"
+          )}>
+            <label className="flex items-center gap-3 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={Boolean(formData.isDriverHq)}
+                onChange={e => setFormData({ ...formData, isDriverHq: e.target.checked })}
+                className="w-5 h-5 rounded accent-amber-600 cursor-pointer"
+              />
+              <div>
+                <div className="text-xs font-black uppercase tracking-wider text-stone-900 flex items-center gap-2">
+                  <span>Activate HQ Driver Portal (Multi-Driver Transport Company)</span>
+                  {formData.isDriverHq && (
+                    <span className="px-2 py-0.5 rounded-full text-[9px] font-black uppercase bg-amber-500 text-white">
+                      HQ Active
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] font-medium text-stone-600 mt-0.5">
+                  Toggle ON to give this account an HQ Driver Portal where its admin can register fleet drivers, view live map status, set shared company bank details, and accept requests.
+                </p>
+              </div>
+            </label>
+
+            {formData.isDriverHq && (
+              <div className="min-w-[240px]">
+                <label className="block text-[10px] font-bold text-amber-900 uppercase mb-1">Transport Company / HQ Name</label>
+                <input
+                  type="text"
+                  placeholder="e.g. FastMove Couriers"
+                  value={formData.driverHqName || ''}
+                  onChange={e => setFormData({ ...formData, driverHqName: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-amber-300 focus:ring-2 focus:ring-amber-500/30 outline-none bg-white text-sm font-bold"
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="bg-amber-50/80 border border-amber-200 rounded-xl px-4 py-3 text-xs font-semibold text-amber-900 flex items-center gap-2.5">
+            <Clock size={16} className="text-amber-600 shrink-0" />
+            <span>
+              All platform drivers are paid via the <strong>Thursday 23:59 CAT ERP CSV</strong> batch EFT process (95% of Delivery Pricing Configuration + 85% tips on online orders, less 5% platform fee on completed COD orders).
+            </span>
+          </div>
         </div>
       )}
 
@@ -10804,7 +11826,7 @@ function RestaurantEditor({
             <p className="text-[9px] text-text-dim mt-0.5">Limits customer visibility distance, or choose Global to allow customers anywhere in the world to view and order for in-store collection.</p>
           </div>
           <div>
-            <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Customer Batch Countdown Window</label>
+            <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Background 5-Minute Batching Window</label>
             <button
               type="button"
               onClick={() => setFormData({ ...formData, isBatchingDisabled: !formData.isBatchingDisabled })}
@@ -10815,12 +11837,12 @@ function RestaurantEditor({
                   : "bg-emerald-50 text-emerald-800 border-emerald-300"
               )}
             >
-              <span>{formData.isBatchingDisabled ? "OFF (No Countdown Window)" : "ON (10m Countdown Window)"}</span>
+              <span>{formData.isBatchingDisabled ? "OFF (No Background Batching)" : "ON (5m Silent Background Window)"}</span>
               <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded bg-white border border-stone-200">
                 {formData.isBatchingDisabled ? "Disabled" : "Active"}
               </span>
             </button>
-            <p className="text-[9px] text-text-dim mt-0.5">Turn OFF for slow-cook menus (e.g. steaks). Portal batching stays active.</p>
+            <p className="text-[9px] text-text-dim mt-0.5">Turn OFF for slow-cook menus (e.g. steaks). Hidden from customers; portal batching stays active.</p>
           </div>
           {formData.pendingTakebackAmount !== undefined && formData.pendingTakebackAmount > 0 && (
             <div className="flex flex-col justify-center bg-amber-50 border border-amber-200 rounded-xl px-4 py-2">
@@ -10833,11 +11855,11 @@ function RestaurantEditor({
           )}
           {formData.penaltyDebt !== undefined && formData.penaltyDebt > 0 && (
             <div className="flex flex-col justify-center bg-red-50 border border-red-200 rounded-xl px-4 py-2">
-              <span className="text-[10px] font-bold text-red-800 uppercase">Outstanding Penalty & 3% Debt</span>
+              <span className="text-[10px] font-bold text-red-800 uppercase">Outstanding Penalty Debt</span>
               <span className="text-xs font-bold text-red-900 mt-0.5">
                 R {(formData.penaltyDebt ?? 0).toFixed(2)}
               </span>
-              <p className="text-[8px] text-red-700 mb-1.5">Locks future 10% batch discounts.</p>
+              <p className="text-[8px] text-red-700 mb-1.5">Outstanding platform settlement adjustment balance.</p>
               <button
                 type="button"
                 onClick={() => setFormData({ ...formData, penaltyDebt: 0 })}
@@ -11076,9 +12098,9 @@ function BankDetailsEditor({
 
         <div className="mt-5 p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 font-semibold leading-relaxed">
           <span className="font-black uppercase tracking-wide text-[10px] text-amber-800 block mb-0.5">
-            Delivery Fee Platform Cut (5% Platform / 95% Driver or Restaurant)
+            Delivery Fee Platform Cut (5% Platform / 95% Driver &bull; R20 Batched Base)
           </span>
-          Platform fleet drivers keep 95% of delivery fees (minus a <strong className="font-black">5% platform share</strong>) + 85% of customer tips. In-house drivers charging over R10 delivery fee also incur a <strong className="font-black">5% platform share</strong> collected automatically at checkout.
+          Platform fleet drivers keep 95% of single-order delivery fees (minus a <strong className="font-black">5% platform share</strong>) + 85% of customer tips. On batched runs, drivers earn a <strong className="font-black">R20.00 base fee cap per order</strong> (the R5.00 base difference goes to the platform alongside the 5% logistics cut), while customers pay full delivery fees with zero discounts. In-house drivers charging over R10 delivery fee also incur a <strong className="font-black">5% platform share</strong> collected automatically at checkout.
         </div>
       </div>
 
@@ -11483,7 +12505,7 @@ export function FranchiseOutletEditor({
         </div>
 
         <div>
-          <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Customer Batch Countdown Window</label>
+          <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Background 5-Minute Batching Window</label>
           <button
             type="button"
             onClick={() => setIsBatchingDisabled(!isBatchingDisabled)}
@@ -11494,12 +12516,12 @@ export function FranchiseOutletEditor({
                 : "bg-emerald-50 text-emerald-800 border-emerald-300"
             )}
           >
-            <span>{isBatchingDisabled ? "OFF (No Countdown Window)" : "ON (10m Countdown Window)"}</span>
+            <span>{isBatchingDisabled ? "OFF (No Background Batching)" : "ON (5m Silent Background Window)"}</span>
             <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded bg-white border border-stone-200">
               {isBatchingDisabled ? "Disabled" : "Active"}
             </span>
           </button>
-          <p className="text-[9px] text-text-dim mt-0.5">Turn OFF for slow-cook menus (e.g. steaks). Portal batching stays active.</p>
+          <p className="text-[9px] text-text-dim mt-0.5">Turn OFF for slow-cook menus (e.g. steaks). Hidden from customers; portal batching stays active.</p>
         </div>
 
         <div className="md:col-span-2">

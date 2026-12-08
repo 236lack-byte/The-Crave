@@ -111,6 +111,7 @@ function ActiveRouteTracker() {
 import Order from './components/Order';
 import AdminDashboard from './components/AdminDashboard';
 import DriverPortal from './components/DriverPortal';
+import DriverHqPortal from './components/DriverHqPortal';
 import RestaurantPortal from './components/RestaurantPortal';
 import FranchisePortal from './components/FranchisePortal';
 import TransportRentalPortal from './components/TransportRentalPortal';
@@ -181,7 +182,7 @@ const VerificationRequired = () => {
           <Key size={40} />
         </div>
         <h1 className="text-2xl font-extrabold text-text-main mb-2 text-center">Verification Required</h1>
-        <p className="text-text-dim mb-8 text-center text-sm">To access this portal, please enter the unique access code provided to you by the system administrator.</p>
+        <p className="text-text-dim mb-8 text-center text-sm">To access this portal for the first time, please enter the unique access code provided to you by the system administrator. Once verified, you will not be asked again on this account.</p>
         
         {success ? (
           <div className="text-center text-green-600 space-y-4">
@@ -256,8 +257,8 @@ const AppLoadingScreen = ({
   </div>
 );
 
-const ProtectedRoute = ({ children, role }: { children: React.ReactNode, role?: 'admin' | 'driver' | 'restaurant' | 'franchise' | 'rental_contractor' }) => {
-  const { user, loading, isAdmin, isAccountant, isDriver, isRestaurant, isFranchise, isRentalContractor, needsVerification } = useAuth();
+const ProtectedRoute = ({ children, role }: { children: React.ReactNode, role?: 'admin' | 'driver' | 'driver_hq' | 'restaurant' | 'franchise' | 'rental_contractor' }) => {
+  const { user, loading, isAdmin, isAccountant, isDriver, isDriverHq, isRestaurant, isFranchise, isRentalContractor, needsVerification } = useAuth();
   const navigate = useNavigate();
 
   useEffect(() => {
@@ -280,6 +281,7 @@ const ProtectedRoute = ({ children, role }: { children: React.ReactNode, role?: 
   
   if (role === 'admin' && !isAdmin && !isAccountant) return <AccessDenied />;
   if (role === 'driver' && !isDriver) return <AccessDenied />;
+  if (role === 'driver_hq' && !isDriverHq) return <AccessDenied />;
   if (role === 'restaurant' && !isRestaurant) return <AccessDenied />;
   if (role === 'franchise' && !isFranchise) return <AccessDenied />;
   if (role === 'rental_contractor' && !isRentalContractor) return <AccessDenied />;
@@ -530,6 +532,7 @@ const AppShell = () => {
             <Route path="/admin" element={<ProtectedRoute role="admin"><AdminDashboard /></ProtectedRoute>} />
             <Route path="/calculator" element={<ProtectedRoute role="admin"><FormulaCalculator /></ProtectedRoute>} />
             <Route path="/driver" element={<ProtectedRoute role="driver"><DriverPortal /></ProtectedRoute>} />
+            <Route path="/driver-hq" element={<ProtectedRoute role="driver_hq"><DriverHqPortal /></ProtectedRoute>} />
             <Route path="/restaurant" element={<ProtectedRoute role="restaurant"><RestaurantPortal /></ProtectedRoute>} />
             <Route path="/franchise" element={<ProtectedRoute role="franchise"><FranchisePortal /></ProtectedRoute>} />
             <Route path="/rental-portal" element={<ProtectedRoute role="rental_contractor"><TransportRentalPortal /></ProtectedRoute>} />

@@ -26,10 +26,13 @@ import {
   AlertCircle,
   Store,
   Send,
-  CloudRain
+  CloudRain,
+  CreditCard,
+  RotateCcw,
+  Check
 } from 'lucide-react';
 import { cn, getDistance, formatCurrency } from '../lib/utils';
-import { Order, OrderMessage, OrderStatus, Restaurant } from '../types';
+import { Order, OrderMessage, OrderStatus, Restaurant, DuplicatePaymentAlert } from '../types';
 import { motion, AnimatePresence } from 'motion/react';
 import { MapContainer, TileLayer, Marker, Popup, Polyline, useMap } from 'react-leaflet';
 import L from 'leaflet';
@@ -105,6 +108,12 @@ export default function TrackOrder() {
   const [sendingReply, setSendingReply] = useState(false);
   const [replyFeedback, setReplyFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  // Duplicate / extra Paystack payment alerts for customer decision
+  const [duplicateAlerts, setDuplicateAlerts] = useState<DuplicatePaymentAlert[]>([]);
+  const [submittingDupAlertId, setSubmittingDupAlertId] = useState<string | null>(null);
+  const [dupDecisionError, setDupDecisionError] = useState<string | null>(null);
+  const scannedDuplicateOrderIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (openChatRequested) {
@@ -377,6 +386,96 @@ export default function TrackOrder() {
 
     return () => unsubRest();
   }, [activeOrder?.restaurantId]);
+
+  // Listen to duplicate_payment_alerts for this customer
+  useEffect(() => {
+    if (!user?.uid) {
+      setDuplicateAlerts([]);
+      return;
+    }
+
+    const qDup = query(
+      collection(db, 'duplicate_payment_alerts'),
+      where('customerId', '==', user.uid)
+    );
+
+    const unsubscribe = onSnapshot(
+      qDup,
+      (snapshot) => {
+        const list = snapshot.docs.map(d => ({ id: d.id, ...d.data() } as DuplicatePaymentAlert));
+        list.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+        setDuplicateAlerts(list);
+      },
+      (err) => {
+        console.warn('Could not listen to duplicate_payment_alerts:', err);
+      }
+    );
+
+    return () => unsubscribe();
+  }, [user?.uid]);
+
+  // Trigger server scan once per online order viewed so multi-charge Paystack attempts are surfaced immediately
+  useEffect(() => {
+    if (!user || !activeOrder?.id) return;
+    if (activeOrder.paymentMethod !== 'online' || !activeOrder.paystackReference) return;
+    if (activeOrder.status === 'cancelled') return;
+    if (scannedDuplicateOrderIdsRef.current.has(activeOrder.id)) return;
+
+    scannedDuplicateOrderIdsRef.current.add(activeOrder.id);
+    let cancelled = false;
+
+    (async () => {
+      try {
+        const idToken = await user.getIdToken();
+        if (!idToken || cancelled) return;
+        await fetch('/api/paystack/check-duplicates', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`
+          },
+          body: JSON.stringify({ orderId: activeOrder.id })
+        });
+      } catch (err) {
+        console.warn('Duplicate Paystack scan skipped:', err);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user, activeOrder?.id, activeOrder?.paymentMethod, activeOrder?.paystackReference, activeOrder?.status]);
+
+  const handleDuplicatePaymentDecision = async (
+    alertId: string,
+    decision: 'refund_requested' | 'intentional'
+  ) => {
+    if (!user || submittingDupAlertId) return;
+    setSubmittingDupAlertId(alertId);
+    setDupDecisionError(null);
+    try {
+      const idToken = await user.getIdToken();
+      if (!idToken) {
+        throw new Error('Please sign in again to confirm.');
+      }
+      const res = await fetch('/api/paystack/duplicate-decision', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`
+        },
+        body: JSON.stringify({ alertId, decision })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.status !== 'ok') {
+        throw new Error(data.message || 'Could not record your response.');
+      }
+    } catch (err: any) {
+      setDupDecisionError(err?.message || 'Could not submit your response. Please try again.');
+    } finally {
+      setSubmittingDupAlertId(null);
+    }
+  };
 
   // Listen to restaurant <-> customer messages for the selected activeOrder
   useEffect(() => {
@@ -712,6 +811,153 @@ export default function TrackOrder() {
 
           {/* Right Side: Visual Display panel for the currently selected order */}
           <div className="flex-1">
+            {(() => {
+              const relevantDuplicateAlerts = duplicateAlerts.filter((a) => {
+                if (a.status === 'intentional_confirmed') return false;
+                if (activeOrder && a.activeOrderId === activeOrder.id) return true;
+                return a.status === 'pending_customer_choice';
+              });
+              if (relevantDuplicateAlerts.length === 0) return null;
+
+              return (
+                <div className="space-y-4 mb-6">
+                  {relevantDuplicateAlerts.map((dup) => {
+                    const isPendingChoice = dup.status === 'pending_customer_choice';
+                    const isRefundRequested = dup.status === 'refund_requested';
+                    const isRefunded = dup.status === 'refunded' || dup.status === 'resolved_manually';
+                    const isBusy = submittingDupAlertId === dup.id;
+
+                    return (
+                      <div
+                        key={dup.id}
+                        className={cn(
+                          "rounded-[1.75rem] p-5 sm:p-6 border-2 shadow-2xl transition-all",
+                          isPendingChoice
+                            ? "bg-amber-950/50 border-amber-400/60"
+                            : isRefundRequested
+                              ? "bg-indigo-950/50 border-indigo-400/50"
+                              : "bg-emerald-950/50 border-emerald-400/50"
+                        )}
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 mb-4">
+                          <div className="flex items-start gap-3">
+                            <div className={cn(
+                              "w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 border",
+                              isPendingChoice
+                                ? "bg-amber-500/20 border-amber-400/40 text-amber-300"
+                                : isRefundRequested
+                                  ? "bg-indigo-500/20 border-indigo-400/40 text-indigo-300"
+                                  : "bg-emerald-500/20 border-emerald-400/40 text-emerald-300"
+                            )}>
+                              {isRefunded ? <CheckCircle size={22} /> : isRefundRequested ? <RotateCcw size={22} /> : <CreditCard size={22} />}
+                            </div>
+                            <div>
+                              <span className={cn(
+                                "text-[10px] font-black uppercase tracking-widest",
+                                isPendingChoice ? "text-amber-300" : isRefundRequested ? "text-indigo-300" : "text-emerald-300"
+                              )}>
+                                {isPendingChoice
+                                  ? "Extra Payment Detected"
+                                  : isRefundRequested
+                                    ? "Refund Request Submitted"
+                                    : "Extra Payment Refunded"}
+                              </span>
+                              <h3 className="text-base sm:text-lg font-black text-white mt-0.5">
+                                {isPendingChoice
+                                  ? "Was this extra payment intentional?"
+                                  : isRefundRequested
+                                    ? `Refund requested for ${formatCurrency(dup.extraAmount)}`
+                                    : `${formatCurrency(dup.refundAmount ?? dup.extraAmount)} Refunded`}
+                              </h3>
+                            </div>
+                          </div>
+                          <span className="font-black text-lg text-white shrink-0">
+                            {formatCurrency(dup.extraAmount)}
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4 text-xs">
+                          <div className="bg-black/40 border border-white/10 rounded-xl p-3 space-y-1">
+                            <span className="text-[10px] font-black uppercase tracking-wider text-emerald-400 block">
+                              Active Order (Kept Safe)
+                            </span>
+                            <div className="font-bold text-white">
+                              Order #{dup.activeOrderId.slice(-6).toUpperCase()} • {dup.restaurantName}
+                            </div>
+                            <div className="text-white/60">
+                              Amount: <span className="font-bold text-white">{formatCurrency(dup.activeOrderAmount)}</span>
+                            </div>
+                            <div className="text-[10px] font-mono text-white/40 truncate">
+                              Ref: {dup.activeOrderReference}
+                            </div>
+                          </div>
+
+                          <div className="bg-black/40 border border-amber-500/25 rounded-xl p-3 space-y-1">
+                            <span className="text-[10px] font-black uppercase tracking-wider text-amber-300 block">
+                              Extra Paystack Charge
+                            </span>
+                            <div className="font-bold text-white">
+                              {formatCurrency(dup.extraAmount)} ({String(dup.channel || 'card').toUpperCase()})
+                            </div>
+                            <div className="text-white/60">
+                              Paid: <span className="font-semibold text-white/90">{formatSafely(dup.paidAt, true)}</span>
+                            </div>
+                            <div className="text-[10px] font-mono text-amber-200/80 break-all">
+                              Ref: {dup.extraPaystackReference}
+                            </div>
+                          </div>
+                        </div>
+
+                        {isPendingChoice && (
+                          <>
+                            <p className="text-xs text-white/80 leading-relaxed mb-4">
+                              We detected an extra successful payment alongside your order (for example if a retry succeeded late after switching payment methods). Your active order <strong>#{dup.activeOrderId.slice(-6).toUpperCase()}</strong> stays active either way.
+                            </p>
+                            {dupDecisionError && (
+                              <div className="mb-3 p-2.5 rounded-xl bg-red-500/20 border border-red-400/40 text-xs font-bold text-red-200">
+                                {dupDecisionError}
+                              </div>
+                            )}
+                            <div className="flex flex-col sm:flex-row gap-2.5">
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleDuplicatePaymentDecision(dup.id, 'refund_requested')}
+                                className="flex-1 py-3 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2 shadow-lg transition-all cursor-pointer disabled:opacity-50"
+                              >
+                                {isBusy ? <Loader2 size={14} className="animate-spin" /> : <RotateCcw size={14} />}
+                                No, Not Intended — Request Refund
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleDuplicatePaymentDecision(dup.id, 'intentional')}
+                                className="flex-1 py-3 px-4 rounded-xl bg-white/10 hover:bg-white/20 text-white border border-white/15 font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50"
+                              >
+                                <Check size={14} />
+                                Yes, It Was Intentional
+                              </button>
+                            </div>
+                          </>
+                        )}
+
+                        {isRefundRequested && (
+                          <p className="text-xs text-indigo-100/90 leading-relaxed">
+                            Your refund request for <strong>{formatCurrency(dup.extraAmount)}</strong> (Paystack Ref: <span className="font-mono">{dup.extraPaystackReference}</span>) has been sent to our support team. Your active order <strong>#{dup.activeOrderId.slice(-6).toUpperCase()}</strong> will continue normally without any interruption.
+                          </p>
+                        )}
+
+                        {isRefunded && (
+                          <p className="text-xs text-emerald-100/90 leading-relaxed">
+                            Your extra payment of <strong>{formatCurrency(dup.refundAmount ?? dup.extraAmount)}</strong> (Paystack Ref: <span className="font-mono">{dup.extraPaystackReference}</span>) has been refunded ({dup.refundStatus || 'processed'}). Banks usually reflect refunds within 3–10 business days.
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })()}
             {activeOrder ? (
               <div className="space-y-6">
                 {/* Core Active Tracking Card */}

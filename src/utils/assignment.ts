@@ -105,15 +105,76 @@ interface DriverCandidate {
   driverId: string;
   driverName: string;
   driverEmail?: string;
+  driverPhone?: string;
+  hqId?: string;
+  hqName?: string;
+  hqEmail?: string;
   vehicleType: NormalizedVehicleType;
   lat: number;
   lng: number;
   distance: number;
+  durationSeconds?: number;
+  isBusyDelivering?: boolean;
   inHouseDriverId?: string;
   isInHouse?: boolean;
 }
 
 const escalatingOrderIds = new Set<string>();
+const hqOneMinuteCheckKeys = new Set<string>();
+
+export async function escalateHqOfferAtOneMinute(
+  db: any,
+  order: Order
+): Promise<{ checked: boolean; reminderSent?: boolean; shouldTimeoutNow?: boolean }> {
+  if (
+    !order?.id ||
+    !order.assignmentCandidateHqId ||
+    order.assignmentStatus !== 'offered' ||
+    order.driverId ||
+    order.assignmentHqReminderSent ||
+    order.assignmentHqReminderCheckedNoPeer
+  ) {
+    return { checked: false };
+  }
+
+  const offerKey = `${order.id}:${order.assignmentOfferTime || ''}`;
+  if (hqOneMinuteCheckKeys.has(offerKey)) {
+    return { checked: false };
+  }
+  hqOneMinuteCheckKeys.add(offerKey);
+
+  try {
+    const user = auth.currentUser;
+    const idToken = user ? await user.getIdToken() : '';
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (idToken) headers['X-Firebase-Auth'] = idToken;
+
+    const resp = await fetch('/api/hq-driver-offer-escalation', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        orderId: order.id,
+        ...(idToken ? { firebaseIdToken: idToken } : {})
+      })
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (resp.ok && data?.success) {
+      if (data.shouldTimeoutNow) {
+        await moveToNextDriver(db, order, { reason: 'timeout' });
+      }
+      return {
+        checked: true,
+        reminderSent: Boolean(data.reminderSent),
+        shouldTimeoutNow: Boolean(data.shouldTimeoutNow)
+      };
+    }
+    return { checked: true };
+  } catch (err) {
+    console.warn('[HQ 60s Escalation] Failed to call backend escalation endpoint:', err);
+    hqOneMinuteCheckKeys.delete(offerKey);
+    return { checked: false };
+  }
+}
 
 interface EligibleDriverScanResult {
   eligibleCandidates: DriverCandidate[];
@@ -275,10 +336,15 @@ async function resolveEligibleDriverQueue(
         driverId: dId,
         driverName: d.driverName || 'Courier',
         driverEmail: typeof d.driverEmail === 'string' ? d.driverEmail.toLowerCase() : undefined,
+        driverPhone: typeof d.driverPhone === 'string' ? d.driverPhone : undefined,
+        hqId: typeof d.hqId === 'string' ? d.hqId : undefined,
+        hqName: typeof d.hqName === 'string' ? d.hqName : undefined,
+        hqEmail: typeof d.hqEmail === 'string' ? d.hqEmail : undefined,
         vehicleType: normalizeVehicleType(d.vehicleType),
         lat: d.lat,
         lng: d.lng,
         distance: dist,
+        durationSeconds: (dist / 30) * 3600,
         inHouseDriverId: typeof d.inHouseDriverId === 'string' ? d.inHouseDriverId : undefined,
         isInHouse: dIsInHouse,
       });
@@ -326,10 +392,22 @@ async function resolveEligibleDriverQueue(
             const data = await response.json();
             if (data.code === 'Ok' && data.routes && data.routes.length > 0) {
               c.distance = data.routes[0].distance / 1000;
+              if (typeof data.routes[0].duration === 'number' && Number.isFinite(data.routes[0].duration)) {
+                c.durationSeconds = data.routes[0].duration;
+              }
             }
           }
         } catch (err) {
           console.warn(`Failed to fetch OSM distance for driver ${c.driverId}:`, err);
+        }
+        if (c.durationSeconds === undefined) {
+          c.durationSeconds = (c.distance / 30) * 3600;
+        }
+      }
+    } else {
+      for (const c of pool) {
+        if (c.durationSeconds === undefined) {
+          c.durationSeconds = (c.distance / 30) * 3600;
         }
       }
     }
@@ -364,6 +442,22 @@ async function resolveEligibleDriverQueue(
         c.isInHouse = true;
       }
 
+      if (prof.firstName && (!c.driverName || c.driverName === 'Courier' || c.driverName === 'Platform Driver')) {
+        c.driverName = `${prof.firstName} ${prof.lastName || ''}`.trim();
+      }
+      if (!c.driverPhone && (prof.phone || matchedInHouse?.phone)) {
+        c.driverPhone = prof.phone || matchedInHouse?.phone;
+      }
+      if (!c.hqId && prof.driverHqId) {
+        c.hqId = prof.driverHqId;
+      }
+      if (!c.hqName && prof.driverHqName) {
+        c.hqName = prof.driverHqName;
+      }
+      if (!c.hqEmail && prof.driverHqEmail) {
+        c.hqEmail = prof.driverHqEmail;
+      }
+
       if (matchedInHouse?.vehicleType) {
         c.vehicleType = normalizeVehicleType(matchedInHouse.vehicleType);
       } else if (prof.vehicleType) {
@@ -380,6 +474,9 @@ async function resolveEligibleDriverQueue(
       if (!isCraveTestOrder && isOwnerAccount236(d.driverEmail || driverProfiles[d.driverId]?.email)) continue;
       if (routeToPlatformDrivers && d.isInHouse) continue;
 
+      const dProfile = driverProfiles[d.driverId] || {};
+      if (dProfile.isDriverHq || dProfile.driverHqSuspended) continue;
+
       if (isEmergencyCarsOnly) {
         if (d.vehicleType !== 'car') continue;
       } else if (!isShortDelivery && d.vehicleType === 'bicycle') {
@@ -391,7 +488,7 @@ async function resolveEligibleDriverQueue(
         (d.driverEmail && o.driverEmail?.toLowerCase() === d.driverEmail)
       );
       const activeDeliveriesCount = activeDeliveries.length;
-      const dProfile = driverProfiles[d.driverId] || {};
+      d.isBusyDelivering = activeDeliveriesCount > 0;
       const isCar = d.vehicleType === 'car';
 
       if (activeDeliveriesCount > 0) {
@@ -447,6 +544,61 @@ async function resolveEligibleDriverQueue(
   await hydrateCandidateProfilesAndDistances(candidatesWithinRange, true);
   let eligibleCandidates = filterEligibleFromPool(candidatesWithinRange);
 
+  // If the only eligible nearby driver(s) are already delivering an order, look up to ~8 km (~10 min drive)
+  // for an available idle driver who can reach the pickup spot within 10 minutes and skip the busy driver.
+  const hasNearbyIdleWithin10MinAlready = eligibleCandidates.some(
+    c => !c.isBusyDelivering && (c.durationSeconds ?? ((c.distance / 30) * 3600)) <= 600
+  );
+  if (
+    eligibleCandidates.length > 0 &&
+    eligibleCandidates.every(c => c.isBusyDelivering) &&
+    !hasNearbyIdleWithin10MinAlready
+  ) {
+    const seenNearbyIds = new Set(candidatesWithinRange.map(c => c.driverId));
+    const midRangeIdlePool: DriverCandidate[] = [];
+    for (const d of onlineDrivers) {
+      const dId = String(d.driverId || d.id || '');
+      if (!dId || seenNearbyIds.has(dId) || declinedSet.has(dId)) continue;
+      if (!isCraveTestOrder && isOwnerAccount236(d.driverEmail)) continue;
+      if (isDocOtherRestaurantInHouse(d)) continue;
+      const dIsInHouse = isDocMarkedInHouse(d);
+      if (routeToPlatformDrivers && dIsInHouse) continue;
+      if (!isValidCoordinates(d.lat, d.lng)) continue;
+      const effectiveTimestampMs = resolveTimestampsMs(d);
+      if (d.trackingActive === false) continue;
+      if (effectiveTimestampMs > 0 && Date.now() - effectiveTimestampMs > 1800000) continue;
+
+      const dist = getHaversineDistance(restaurantLoc, { lat: d.lat, lng: d.lng });
+      if (dist > 5 && dist <= 8) {
+        midRangeIdlePool.push({
+          driverId: dId,
+          driverName: d.driverName || 'Courier',
+          driverEmail: typeof d.driverEmail === 'string' ? d.driverEmail.toLowerCase() : undefined,
+          driverPhone: typeof d.driverPhone === 'string' ? d.driverPhone : undefined,
+          hqId: typeof d.hqId === 'string' ? d.hqId : undefined,
+          hqName: typeof d.hqName === 'string' ? d.hqName : undefined,
+          hqEmail: typeof d.hqEmail === 'string' ? d.hqEmail : undefined,
+          vehicleType: normalizeVehicleType(d.vehicleType),
+          lat: d.lat,
+          lng: d.lng,
+          distance: dist,
+          durationSeconds: (dist / 30) * 3600,
+          inHouseDriverId: typeof d.inHouseDriverId === 'string' ? d.inHouseDriverId : undefined,
+          isInHouse: dIsInHouse,
+        });
+      }
+    }
+    if (midRangeIdlePool.length > 0) {
+      await hydrateCandidateProfilesAndDistances(midRangeIdlePool, true);
+      const midEligible = filterEligibleFromPool(midRangeIdlePool).filter(
+        c => !c.isBusyDelivering && (c.durationSeconds ?? ((c.distance / 30) * 3600)) <= 600
+      );
+      if (midEligible.length > 0) {
+        eligibleCandidates = [...eligibleCandidates, ...midEligible];
+      }
+    }
+  }
+
   if (routeToPlatformDrivers && eligibleCandidates.length === 0) {
     const seenIds = new Set(candidatesWithinRange.map(c => c.driverId));
     const extendedPlatformPool: DriverCandidate[] = [];
@@ -491,10 +643,15 @@ async function resolveEligibleDriverQueue(
         driverId: dId,
         driverName: d.driverName || (prof?.firstName ? `${prof.firstName} ${prof.lastName || ''}`.trim() : 'Platform Driver'),
         driverEmail: typeof (d.driverEmail || prof?.email) === 'string' ? String(d.driverEmail || prof?.email).toLowerCase() : undefined,
+        driverPhone: typeof (d.driverPhone || prof?.phone) === 'string' ? String(d.driverPhone || prof?.phone) : undefined,
+        hqId: typeof (prof?.driverHqId || d.hqId) === 'string' ? String(prof?.driverHqId || d.hqId) : undefined,
+        hqName: typeof (prof?.driverHqName || d.hqName) === 'string' ? String(prof?.driverHqName || d.hqName) : undefined,
+        hqEmail: typeof (prof?.driverHqEmail || d.hqEmail) === 'string' ? String(prof?.driverHqEmail || d.hqEmail) : undefined,
         vehicleType: normalizeVehicleType(prof?.vehicleType || d.vehicleType),
         lat,
         lng,
         distance: dist,
+        durationSeconds: (dist / 30) * 3600,
         isInHouse: false,
       });
     }
@@ -505,12 +662,20 @@ async function resolveEligibleDriverQueue(
     }
   }
 
+  const hasIdleDriverWithinTenMinutes = eligibleCandidates.some(
+    c => !c.isBusyDelivering && (c.durationSeconds ?? ((c.distance / 30) * 3600)) <= 600
+  );
+
+  // Equal driver treatment (HQ & normal portal): prioritize distance from pickup,
+  // skipping drivers currently on an active delivery when an idle driver is within 10 minutes of pickup.
   eligibleCandidates.sort((a, b) => {
-    if (isShortDelivery && !isEmergencyCarsOnly) {
-      const aIsBicycle = a.vehicleType === 'bicycle';
-      const bIsBicycle = b.vehicleType === 'bicycle';
-      if (aIsBicycle && !bIsBicycle) return -1;
-      if (!aIsBicycle && bIsBicycle) return 1;
+    if (hasIdleDriverWithinTenMinutes) {
+      const aIdleNearby = !a.isBusyDelivering && (a.durationSeconds ?? ((a.distance / 30) * 3600)) <= 600;
+      const bIdleNearby = !b.isBusyDelivering && (b.durationSeconds ?? ((b.distance / 30) * 3600)) <= 600;
+      if (aIdleNearby && !bIdleNearby) return -1;
+      if (!aIdleNearby && bIdleNearby) return 1;
+      if (!a.isBusyDelivering && b.isBusyDelivering) return -1;
+      if (a.isBusyDelivering && !b.isBusyDelivering) return 1;
     }
 
     if (isThreeOrderBatch) {
@@ -566,6 +731,20 @@ export async function findAndQueueDrivers(
         status: targetOrderStatus,
         assignmentCandidateId: null,
         assignmentCandidateEmail: null,
+        assignmentCandidateName: null,
+        assignmentCandidatePhone: null,
+        assignmentCandidateVehicleType: null,
+        assignmentCandidateHqId: null,
+        assignmentCandidateHqName: null,
+        assignmentCandidateHqEmail: null,
+        assignmentCandidateDistanceKm: null,
+        assignmentOfferDurationSeconds: null,
+        assignmentHqReminderSent: false,
+        assignmentHqReminderSentAt: null,
+        assignmentHqReminderTargetDriverId: null,
+        assignmentHqReminderTargetDriverName: null,
+        assignmentHqReminderCheckedNoPeer: false,
+        assignmentAcceptedByHq: false,
         assignmentStatus: 'no_drivers_available',
         candidateDriversQueue: [],
         candidateDriversIndex: 0,
@@ -589,6 +768,20 @@ export async function findAndQueueDrivers(
         status: targetOrderStatus,
         assignmentCandidateId: null,
         assignmentCandidateEmail: null,
+        assignmentCandidateName: null,
+        assignmentCandidatePhone: null,
+        assignmentCandidateVehicleType: null,
+        assignmentCandidateHqId: null,
+        assignmentCandidateHqName: null,
+        assignmentCandidateHqEmail: null,
+        assignmentCandidateDistanceKm: null,
+        assignmentOfferDurationSeconds: null,
+        assignmentHqReminderSent: false,
+        assignmentHqReminderSentAt: null,
+        assignmentHqReminderTargetDriverId: null,
+        assignmentHqReminderTargetDriverName: null,
+        assignmentHqReminderCheckedNoPeer: false,
+        assignmentAcceptedByHq: false,
         assignmentStatus: 'no_drivers_available',
         candidateDriversQueue: [],
         candidateDriversIndex: 0,
@@ -616,11 +809,26 @@ export async function findAndQueueDrivers(
     // 5. Establish queue and offer to the highest-priority candidate first
     const queue = eligibleCandidates.map(c => c.driverId);
     const primaryCandidate = eligibleCandidates[0];
+    const offerDurationSeconds = primaryCandidate.hqId ? 120 : 60;
 
     await updateDoc(doc(db, 'orders', order.id), {
       status: targetOrderStatus,
       assignmentCandidateId: primaryCandidate.driverId,
       assignmentCandidateEmail: primaryCandidate.driverEmail || null,
+      assignmentCandidateName: primaryCandidate.driverName || null,
+      assignmentCandidatePhone: primaryCandidate.driverPhone || null,
+      assignmentCandidateVehicleType: primaryCandidate.vehicleType || null,
+      assignmentCandidateHqId: primaryCandidate.hqId || null,
+      assignmentCandidateHqName: primaryCandidate.hqName || null,
+      assignmentCandidateHqEmail: primaryCandidate.hqEmail || null,
+      assignmentCandidateDistanceKm: Number(primaryCandidate.distance.toFixed(2)),
+      assignmentOfferDurationSeconds: offerDurationSeconds,
+      assignmentHqReminderSent: false,
+      assignmentHqReminderSentAt: null,
+      assignmentHqReminderTargetDriverId: null,
+      assignmentHqReminderTargetDriverName: null,
+      assignmentHqReminderCheckedNoPeer: false,
+      assignmentAcceptedByHq: false,
       assignmentStatus: 'offered',
       assignmentOfferTime: new Date().toISOString(),
       candidateDriversQueue: queue,
@@ -630,7 +838,7 @@ export async function findAndQueueDrivers(
       ...(routeToPlatformDrivers ? { dispatchedToPlatformDriver: true, driverType: 'platform_fleet' } : {})
     });
 
-    // Send high-priority Expo push notification to the candidate driver's lock screen
+    // Send high-priority Expo push notification to the candidate driver's lock screen (and HQ if applicable)
     await notifyOfferedDriver(order.id, primaryCandidate.driverId);
 
     return { 
@@ -716,6 +924,20 @@ export async function moveToNextDriver(
       await updateDoc(doc(db, 'orders', freshOrder.id), {
         assignmentCandidateId: nextCandidate.driverId,
         assignmentCandidateEmail: nextCandidate.driverEmail || null,
+        assignmentCandidateName: nextCandidate.driverName || null,
+        assignmentCandidatePhone: nextCandidate.driverPhone || null,
+        assignmentCandidateVehicleType: nextCandidate.vehicleType || null,
+        assignmentCandidateHqId: nextCandidate.hqId || null,
+        assignmentCandidateHqName: nextCandidate.hqName || null,
+        assignmentCandidateHqEmail: nextCandidate.hqEmail || null,
+        assignmentCandidateDistanceKm: Number(nextCandidate.distance.toFixed(2)),
+        assignmentOfferDurationSeconds: nextCandidate.hqId ? 120 : 60,
+        assignmentHqReminderSent: false,
+        assignmentHqReminderSentAt: null,
+        assignmentHqReminderTargetDriverId: null,
+        assignmentHqReminderTargetDriverName: null,
+        assignmentHqReminderCheckedNoPeer: false,
+        assignmentAcceptedByHq: false,
         assignmentStatus: 'offered',
         assignmentOfferTime: new Date().toISOString(),
         candidateDriversQueue: reorderedCandidates.map(c => c.driverId),
@@ -739,6 +961,20 @@ export async function moveToNextDriver(
       await updateDoc(doc(db, 'orders', freshOrder.id), {
         assignmentCandidateId: soleCandidate.driverId,
         assignmentCandidateEmail: soleCandidate.driverEmail || null,
+        assignmentCandidateName: soleCandidate.driverName || null,
+        assignmentCandidatePhone: soleCandidate.driverPhone || null,
+        assignmentCandidateVehicleType: soleCandidate.vehicleType || null,
+        assignmentCandidateHqId: soleCandidate.hqId || null,
+        assignmentCandidateHqName: soleCandidate.hqName || null,
+        assignmentCandidateHqEmail: soleCandidate.hqEmail || null,
+        assignmentCandidateDistanceKm: Number(soleCandidate.distance.toFixed(2)),
+        assignmentOfferDurationSeconds: soleCandidate.hqId ? 120 : 60,
+        assignmentHqReminderSent: false,
+        assignmentHqReminderSentAt: null,
+        assignmentHqReminderTargetDriverId: null,
+        assignmentHqReminderTargetDriverName: null,
+        assignmentHqReminderCheckedNoPeer: false,
+        assignmentAcceptedByHq: false,
         assignmentStatus: 'offered',
         assignmentOfferTime: new Date().toISOString(),
         candidateDriversQueue: [soleCandidate.driverId],
@@ -756,6 +992,20 @@ export async function moveToNextDriver(
     await updateDoc(doc(db, 'orders', freshOrder.id), {
       assignmentCandidateId: null,
       assignmentCandidateEmail: null,
+      assignmentCandidateName: null,
+      assignmentCandidatePhone: null,
+      assignmentCandidateVehicleType: null,
+      assignmentCandidateHqId: null,
+      assignmentCandidateHqName: null,
+      assignmentCandidateHqEmail: null,
+      assignmentCandidateDistanceKm: null,
+      assignmentOfferDurationSeconds: null,
+      assignmentHqReminderSent: false,
+      assignmentHqReminderSentAt: null,
+      assignmentHqReminderTargetDriverId: null,
+      assignmentHqReminderTargetDriverName: null,
+      assignmentHqReminderCheckedNoPeer: false,
+      assignmentAcceptedByHq: false,
       assignmentStatus: 'no_drivers_available',
       candidateDriversQueue: [],
       candidateDriversIndex: 0,

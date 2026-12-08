@@ -5,7 +5,7 @@ import { collection, addDoc, setDoc, serverTimestamp, query, orderBy, onSnapshot
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { FOOD_PRODUCTS } from '../constants';
 import { formatCurrency, isRestaurantOpen, getRestaurantOperatingStatus, cn, getDistance, getSaleInfo, formatRestaurantRating, getMenuPageAvailability, getExtraPricingWithTenPercentFee, getEffectiveCommissionPercentage, getNormalizedProductPricing } from '../lib/utils';
-import { ShoppingCart, Check, CreditCard, Banknote, Loader2, AlertCircle, Landmark, LogIn, UserPlus, UserCheck, ChevronDown, ChevronUp, Package, Lock, ArrowRight, ShieldCheck, Utensils, ArrowLeft, Plus, Minus, Trash2, Store, ShoppingBag, StoreIcon, Search, Coins, Sparkles, Gift, Wallet, X, Info, Star, MapPin, Sliders, ArrowDown, ArrowUp, Navigation, Compass, RefreshCw, CheckCircle2, Tag, Flame, Clock, Zap, Heart, Bell, Globe, CloudRain, Car } from 'lucide-react';
+import { ShoppingCart, Check, CreditCard, Banknote, Loader2, AlertCircle, Landmark, LogIn, UserPlus, UserCheck, ChevronDown, ChevronUp, Package, Lock, ArrowRight, ShieldCheck, Utensils, ArrowLeft, Plus, Minus, Trash2, Store, ShoppingBag, StoreIcon, Search, Coins, Sparkles, Wallet, X, Info, Star, MapPin, Sliders, ArrowDown, ArrowUp, Navigation, Compass, RefreshCw, CheckCircle2, Tag, Flame, Clock, Zap, Heart, Bell, Globe, CloudRain, Car } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { FoodProduct, BusinessSettings, Restaurant, RestaurantMenu, CartItem, CuisineOption, type Order as IOrder, MenuAddOnGroup, MenuExtraGroup, MenuPopUpExtra } from '../types';
 import { sendOrderReceipt } from '../services/emailService';
@@ -31,8 +31,7 @@ import {
   calculateRestaurantPaystackFeeShare,
   calculateDriverTipShare,
   calculatePlatformTipFee,
-  calculatePlatformDriverDeliveryFee,
-  calculateNetDriverDeliveryPayout,
+  calculateOrderDeliveryEarningsFromPricing,
   calculateInHousePlatformDeliveryFee,
   calculateNetInHouseDeliveryPayout
 } from '../lib/payouts';
@@ -49,6 +48,8 @@ L.Icon.Default.mergeOptions({
   iconUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-icon.png',
   shadowUrl: 'https://unpkg.com/leaflet@1.9.4/dist/images/marker-shadow.png',
 });
+
+const MINIMUM_ORDER_SUBTOTAL = 16;
 
 function RecenterOrderMap({ lat, lng }: { lat: number; lng: number }) {
   const map = useMap();
@@ -212,6 +213,117 @@ const CACHED_PRODUCTS_KEY = 'crave_cached_products_v1';
 const CACHED_SETTINGS_KEY = 'crave_cached_business_settings_v1';
 const RESTAURANTS_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const PRODUCTS_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const PENDING_PAYSTACK_DRAFT_STORAGE_KEY = 'crave_pending_paystack_checkout_v1';
+const PENDING_PAYSTACK_DRAFT_TTL_MS = 2 * 60 * 60 * 1000;
+const DISMISSED_LATE_WAIT_REFS_KEY = 'crave_dismissed_late_wait_refs_v1';
+
+interface PendingPaystackDraft {
+  reference: string;
+  attemptedReferences: string[];
+  customerId: string;
+  customerEmail: string;
+  restaurantId: string;
+  restaurantName: string;
+  cartSnapshot: CartItem[];
+  totalAmountValue: number;
+  deliveryFeeValue: number;
+  serviceFeeValue: number;
+  smallOrderFeeValue: number;
+  tipAmountValue: number;
+  osmDistanceValue: number | null;
+  isPickupValue: boolean;
+  isGlobalCollectionValue: boolean;
+  specialInstructionsValue: string;
+  deliveryLocationValue: { lat: number; lng: number; address: string; postalCode?: string } | null;
+  isBatchActiveValue: boolean;
+  isBatchDiscountEligibleValue: boolean;
+  candidateOrderValue: { id?: string; batchId?: string | null; customerId?: string; customerName?: string } | null;
+  plannedRefundDebtRepaid: number;
+  plannedCodDebtRepaid: number;
+  createdAtMs: number;
+  watchExpiresAtMs?: number;
+  isTestAccountOrRestaurant?: boolean;
+  preparedOrderData?: any;
+  confirmedVerifyData?: any;
+}
+
+function loadDismissedLateWaitRefs(): string[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(DISMISSED_LATE_WAIT_REFS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistDismissedLateWaitRef(ref: string) {
+  if (typeof window === 'undefined' || !ref) return;
+  try {
+    const existing = loadDismissedLateWaitRefs();
+    const updated = Array.from(new Set([ref, ...existing])).slice(0, 30);
+    localStorage.setItem(DISMISSED_LATE_WAIT_REFS_KEY, JSON.stringify(updated));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function stripUndefinedDeep<T>(value: T): T {
+  if (value === null || value === undefined) return value;
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => item !== undefined)
+      .map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (typeof value === 'object') {
+    if (value instanceof Date) return value;
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(value as Record<string, any>)) {
+      if (v !== undefined) {
+        out[k] = stripUndefinedDeep(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
+}
+
+function loadPendingPaystackDraft(): PendingPaystackDraft | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(PENDING_PAYSTACK_DRAFT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PendingPaystackDraft;
+    if (!parsed || !parsed.reference) return null;
+    if (typeof parsed.createdAtMs === 'number' && Date.now() - parsed.createdAtMs > PENDING_PAYSTACK_DRAFT_TTL_MS) {
+      localStorage.removeItem(PENDING_PAYSTACK_DRAFT_STORAGE_KEY);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function savePendingPaystackDraft(draft: PendingPaystackDraft) {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(PENDING_PAYSTACK_DRAFT_STORAGE_KEY, JSON.stringify(stripUndefinedDeep(draft)));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function clearPendingPaystackDraft() {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.removeItem(PENDING_PAYSTACK_DRAFT_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 function loadCachedRestaurants(): Restaurant[] {
   if (typeof window === 'undefined') return [];
@@ -333,24 +445,6 @@ export default function Order() {
   const [view, setView] = useState<'restaurants' | 'menu' | 'cart'>(
     searchParams.get('restaurantId') ? 'menu' : 'restaurants'
   );
-  const [showTutorialModal, setShowTutorialModal] = useState(false);
-  const [dontShowAgain, setDontShowAgain] = useState(false);
-
-  useEffect(() => {
-    const dontShow = localStorage.getItem('crave_benefits_dont_show_again') === 'true';
-    if (dontShow) {
-      setDontShowAgain(true);
-    }
-  }, []);
-
-  const handleCloseTutorial = () => {
-    if (dontShowAgain) {
-      localStorage.setItem('crave_benefits_dont_show_again', 'true');
-    } else {
-      localStorage.removeItem('crave_benefits_dont_show_again');
-    }
-    setShowTutorialModal(false);
-  };
 
   const [initialCachedRestaurants] = useState<Restaurant[]>(() => loadCachedRestaurants());
   const [initialCachedProducts] = useState<FoodProduct[]>(() => loadCachedProducts());
@@ -374,15 +468,22 @@ export default function Order() {
     setView('menu');
   };
   const [settings, setSettings] = useState<BusinessSettings | null>(() => loadCachedBusinessSettings());
-  const hideCustomerBenefits = Boolean(settings?.hideCustomerBenefits);
-
-  useEffect(() => {
-    if (hideCustomerBenefits && showTutorialModal) {
-      setShowTutorialModal(false);
-    }
-  }, [hideCustomerBenefits, showTutorialModal]);
   const [paymentMethod, setPaymentMethod] = useState<'online' | 'cod'>('online');
   const [paymentErrorNotice, setPaymentErrorNotice] = useState<string | null>(null);
+  const [paymentStatusMessage, setPaymentStatusMessage] = useState<string | null>(null);
+  const [pendingRecoveryRef, setPendingRecoveryRef] = useState<string | null>(() => loadPendingPaystackDraft()?.reference || null);
+  const [activeLateWatchRef, setActiveLateWatchRef] = useState<string | null>(null);
+  const [latePaymentWaitModal, setLatePaymentWaitModal] = useState<{
+    reference: string;
+    restaurantName: string;
+    totalAmount: number;
+    expiresAtMs: number;
+  } | null>(null);
+  const [lateWatchSecondsLeft, setLateWatchSecondsLeft] = useState<number>(60);
+  const dismissedLateWaitRefsRef = useRef<Set<string>>(new Set(loadDismissedLateWaitRefs()));
+  const paystackOpenedAtRef = useRef<{ reference: string; openedAtMs: number } | null>(null);
+  const recoveryCheckedOnMountRef = useRef<string | null>(null);
+  const fulfillingRefSet = useRef<Set<string>>(new Set());
   const [loading, setLoading] = useState(false);
   const [initialLoading, setInitialLoading] = useState<boolean>(() => Boolean(productIdParam || restaurantIdParam) && initialCachedRestaurants.length === 0);
   const [hasLoadedRestaurants, setHasLoadedRestaurants] = useState<boolean>(() => initialCachedRestaurants.length > 0);
@@ -430,7 +531,10 @@ export default function Order() {
   useEffect(() => {
     const profileDismissed = (profile as any)?.dismissedAdNotificationIds || (profile as any)?.dismissedAdBannerIds;
     if (profileDismissed && Array.isArray(profileDismissed)) {
-      setDismissedNotificationAdIds(prev => Array.from(new Set([...prev, ...profileDismissed])));
+      setDismissedNotificationAdIds(prev => {
+        const merged = Array.from(new Set([...prev, ...profileDismissed]));
+        return merged.length === prev.length ? prev : merged;
+      });
     }
   }, [(profile as any)?.dismissedAdNotificationIds, (profile as any)?.dismissedAdBannerIds]);
 
@@ -2822,34 +2926,6 @@ export default function Order() {
     return true;
   }, [isPickupOrder, isBatchOptedOut, candidateOrder, timeRemainingSeconds]);
 
-  const isBatchDiscountEligible = useMemo(() => {
-    if (hideCustomerBenefits || !isBatchActive || !candidateOrder) return false;
-
-    // Big order batching discount rule:
-    // Even if the original/candidate order is small (like R25), if batched with a qualifying order
-    // (R80+ for 18% Gold, R90+ for 16% Silver, R100+ for 13% Basic, R120+ for Franchise),
-    // give the order a R5 discount for getting batched.
-    if (commissionRate >= 18) {
-      return cartTotal >= 80;
-    } else if (commissionRate >= 16) {
-      return cartTotal >= 90;
-    } else if (commissionRate >= 13) {
-      return cartTotal >= 100;
-    } else if (commissionRate >= 10) {
-      return cartTotal >= 120;
-    }
-
-    return false;
-  }, [hideCustomerBenefits, isBatchActive, candidateOrder, commissionRate, cartTotal]);
-
-  const shouldShowCountdown = useMemo(() => {
-    if (hideCustomerBenefits || !isBatchActive) return false;
-    if (commissionRate === 13 || commissionRate === 16 || commissionRate === 18) {
-      return isBatchDiscountEligible;
-    }
-    return true;
-  }, [hideCustomerBenefits, isBatchActive, commissionRate, isBatchDiscountEligible]);
-
   const estimatedDeliveryFee = useMemo(() => {
     const activeRest = targetRestaurantForOrder;
     const isKotaOrInformal = Boolean(activeRest?.isInformalSpot || activeRest?.spotType === 'kota_spot');
@@ -2915,42 +2991,8 @@ export default function Order() {
       }
     }
 
-    // Apply tier-based delivery discounts unless hidden via Owner Portal
-    if (!isKotaOrInformal && !hideCustomerBenefits && commissionRate >= 10 && !usesPlatformPricingForOver3Km) {
-      if (commissionRate >= 18) {
-        // Gold Tier (18% Commission): R15 discount on R120+ orders
-        if (cartTotal >= 120) {
-          fee -= 15;
-        } else if (cartTotal >= 80 || isBatchDiscountEligible) {
-          fee -= 5;
-        }
-      } else if (commissionRate >= 16) {
-        // Silver Tier (16% Commission): R15 discount on R160+ orders
-        if (cartTotal >= 160) {
-          fee -= 15;
-        } else if (cartTotal >= 100 || isBatchDiscountEligible) {
-          fee -= 5;
-        }
-      } else if (commissionRate >= 13) {
-        // Basic Tier (13% Commission): R15 discount on R220+ orders
-        if (cartTotal >= 220) {
-          fee -= 15;
-        } else if (cartTotal >= 100 || isBatchDiscountEligible) {
-          fee -= 5;
-        }
-      } else {
-        // Franchise Tier (10% - 12% Commission): R15 discount on R280+ orders
-        if (cartTotal >= 280) {
-          fee -= 15;
-        } else if (cartTotal >= 120 || isBatchDiscountEligible) {
-          fee -= 5;
-        }
-      }
-      if (fee < 0) fee = 0;
-    }
-
     return Math.round(fee * 100) / 100;
-  }, [targetRestaurantForOrder, osmDistance, straightDistanceToRestaurant, settings, hideCustomerBenefits, commissionRate, isBatchDiscountEligible, cartTotal]);
+  }, [targetRestaurantForOrder, osmDistance, straightDistanceToRestaurant, settings]);
 
   const deliveryFee = useMemo(() => {
     // Only add a delivery fee if customer explicitly chose delivery
@@ -2993,63 +3035,13 @@ export default function Order() {
     }, 0) * 100) / 100;
   }, [cart, activeCartRestaurant, selectedRestaurant, restaurants]);
 
-  const updateOriginalCustomerCredits = async (candOrder: any) => {
-    if (!candOrder) return;
-    
-    const isSim = candOrder.id?.startsWith('sim-') || isSimulated;
-    const targetBatchId = candOrder.batchId || candOrder.id;
-    const originalCustId = candOrder.customerId || candOrder.userId;
-    const originalCustName = candOrder.customerName || "Original Customer";
-
-    if (isSim) {
-      const simulatedCount = Number(sessionStorage.getItem('sim_batched_count') || '0');
-      const newSimCount = simulatedCount + 1;
-      sessionStorage.setItem('sim_batched_count', newSimCount.toString());
-
-      if (newSimCount === 1) {
-        alert(`🎁 [Simulation] 1st order batched with ${originalCustName}'s order. We have added 1 Crave Credit to their wallet!`);
-      } else if (newSimCount === 2) {
-        alert(`🎁 [Simulation] 2nd order batched with ${originalCustName}'s order. We have added another Crave Credit (making it 2 total) to their wallet!`);
-      } else {
-        alert(`🎁 [Simulation] Another order batched with ${originalCustName}'s order. Total batched: ${newSimCount}.`);
-      }
-      return;
-    }
-
-    if (!db || !originalCustId) return;
-
-    try {
-      const ordersRef = collection(db, 'orders');
-      const q = query(ordersRef, where('batchId', '==', targetBatchId));
-      const querySnapshot = await getDocs(q);
-      const existingBatchedCount = querySnapshot.size;
-
-      let creditsToAdd = 0;
-      if (existingBatchedCount === 0) {
-        creditsToAdd = 1;
-      } else if (existingBatchedCount === 1) {
-        creditsToAdd = 1; // 1 + 1 = 2 credits in total
-      } else {
-        creditsToAdd = 1;
-      }
-
-      const originalUserRef = doc(db, 'users', originalCustId);
-      const originalUserSnap = await getDoc(originalUserRef);
-      if (originalUserSnap.exists()) {
-        const originalUserData = originalUserSnap.data();
-        const currentCredits = originalUserData?.craveCredits ?? 0;
-        await updateDoc(originalUserRef, {
-          craveCredits: currentCredits + creditsToAdd
-        });
-        console.log(`Awarded ${creditsToAdd} credits to original customer ${originalCustName} (${originalCustId}). New balance: ${currentCredits + creditsToAdd}`);
-      }
-    } catch (error) {
-      console.error("Error updating original customer credits:", error);
-    }
-  };
-
   const handleOrder = async () => {
     if (cart.length === 0) return;
+
+    if (cartTotal < MINIMUM_ORDER_SUBTOTAL) {
+      setPickupDeliveryValidationError(`Minimum order is R${MINIMUM_ORDER_SUBTOTAL.toFixed(2)}. Please add R${(MINIMUM_ORDER_SUBTOTAL - cartTotal).toFixed(2)} to the cart to checkout.`);
+      return;
+    }
     
     if (!user) {
       navigate('/login');
@@ -3117,11 +3109,27 @@ export default function Order() {
             ? getDistance(activeRest.lat, activeRest.lng, activeDeliveryLoc.lat, activeDeliveryLoc.lng)
             : 0);
       const isPlatformFleet = !activeRest?.hasInHouseDrivers || (hasOnlyInHouseBicycleDrivers(activeRest) && effectiveOrderDistKm > 3);
+      const resolvedBatchId = !isPickupOrder && isBatchActive ? (candidateOrder?.batchId || candidateOrder?.id || null) : null;
+      const isOrderBatchedNow = Boolean(!isPickupOrder && isBatchActive && resolvedBatchId);
+      const platformDelCalc = !isPickupOrder && isPlatformFleet
+        ? calculateOrderDeliveryEarningsFromPricing(
+            {
+              osmDistance: effectiveOrderDistKm,
+              deliveryFee: finalDeliveryFee,
+              pickupLocation: { lat: activeRest?.lat || 0, lng: activeRest?.lng || 0, address: activeRest?.address || '', postalCode: '' },
+              location: { lat: activeDeliveryLoc?.lat || activeRest?.lat || 0, lng: activeDeliveryLoc?.lng || activeRest?.lng || 0, address: activeDeliveryLoc?.address || '', postalCode: activeDeliveryLoc?.postalCode || '' },
+              is_batched: isOrderBatchedNow,
+              batchId: resolvedBatchId,
+            },
+            settings || undefined,
+            { isBatched: isOrderBatchedNow }
+          )
+        : null;
       const platformDeliveryFeeShare = !isPickupOrder
-        ? (isPlatformFleet ? calculatePlatformDriverDeliveryFee(finalDeliveryFee) : calculateInHousePlatformDeliveryFee(finalDeliveryFee))
+        ? (isPlatformFleet ? (platformDelCalc?.totalPlatformDeliveryShare || 0) : calculateInHousePlatformDeliveryFee(finalDeliveryFee))
         : 0;
       const driverDeliveryNetShare = !isPickupOrder
-        ? (isPlatformFleet ? calculateNetDriverDeliveryPayout(finalDeliveryFee) : calculateNetInHouseDeliveryPayout(finalDeliveryFee))
+        ? (isPlatformFleet ? (platformDelCalc?.netDelivery || 0) : calculateNetInHouseDeliveryPayout(finalDeliveryFee))
         : 0;
       // Restaurant owes platform commission + service fee + small order fee + 15% tip fee + 5% in-house delivery fee (if > R10) upon COD delivery completion.
       const inHouseCodDeliveryPlatformDebt = (!isPickupOrder && !isPlatformFleet) ? platformDeliveryFeeShare : 0;
@@ -3152,6 +3160,9 @@ export default function Order() {
           quantity: item.quantity,
           price: item.price,
           ...(typeof item.originalPrice === 'number' && item.originalPrice > 0 ? { originalPrice: item.originalPrice } : {}),
+          ...(item.optionsText ? { optionsText: item.optionsText } : {}),
+          ...(Array.isArray(item.selectedAddOns) && item.selectedAddOns.length > 0 ? { selectedAddOns: item.selectedAddOns } : {}),
+          ...(Array.isArray(item.selectedExtras) && item.selectedExtras.length > 0 ? { selectedExtras: item.selectedExtras } : {}),
         })),
         totalAmount: totalPrice,
         deliveryFee: finalDeliveryFee,
@@ -3190,8 +3201,14 @@ export default function Order() {
           : specialInstructions.trim(),
         allergiesAndSpecialRequests: specialInstructions.trim(),
         deliveryPin: pin,
-        is_batched: isPickupOrder ? false : isBatchActive,
-        batchId: !isPickupOrder && isBatchActive ? (candidateOrder.batchId || candidateOrder.id) : null,
+        is_batched: isOrderBatchedNow,
+        batchId: resolvedBatchId,
+        ...(isOrderBatchedNow ? {
+          isFirstInBatch: false,
+          batchAddedOrder: true,
+          batchStatus: candidateOrder?.batchStatus || 'pending',
+          batchCreatedAt: candidateOrder?.batchCreatedAt || candidateOrder?.createdAt || now,
+        } : {}),
         isTestOrder: Boolean(isTargetTheCrave || profile?.isTestAccount || userEmailLower === 'appreview@thecrave.co.za'),
         isTestPayment: Boolean(isTargetTheCrave || profile?.isTestAccount || userEmailLower === 'appreview@thecrave.co.za'),
         paymentMode: (isTargetTheCrave || profile?.isTestAccount || userEmailLower === 'appreview@thecrave.co.za') ? 'test' : 'live',
@@ -3212,11 +3229,17 @@ export default function Order() {
         appliedCommissionPercentage: commPct
       };
 
-      if (!isPickupOrder && isBatchDiscountEligible && candidateOrder) {
-        await updateOriginalCustomerCredits(candidateOrder);
-      }
-
       const docRef = await addDoc(collection(db, 'orders'), orderData);
+      if (isOrderBatchedNow && candidateOrder?.id && !String(candidateOrder.id).startsWith('sim-') && (!candidateOrder.batchId || candidateOrder.is_batched !== true)) {
+        updateDoc(doc(db, 'orders', candidateOrder.id), {
+          batchId: resolvedBatchId,
+          is_batched: true,
+          isFirstInBatch: true,
+          batchAddedOrder: false,
+          batchStatus: candidateOrder.batchStatus || 'pending',
+          batchCreatedAt: candidateOrder.batchCreatedAt || candidateOrder.createdAt || now,
+        }).catch(() => {});
+      }
       // Await push dispatch (with keepalive + retries) so the WebView/navigation doesn't abort it
       await notifyRestaurantOfNewOrder(docRef.id, user).catch((error) =>
         console.error('[Order Push] Could not complete restaurant notification:', error)
@@ -3250,7 +3273,7 @@ export default function Order() {
     }
   };
 
-  const persistVerifiedOnlineOrder = async ({
+  const buildPreparedOnlineOrderPayload = ({
     reference,
     verifyData,
     cartSnapshot,
@@ -3266,13 +3289,12 @@ export default function Order() {
     specialInstructionsValue,
     deliveryLocationValue,
     isBatchActiveValue,
-    isBatchDiscountEligibleValue,
     candidateOrderValue,
-    plannedRefundDebtRepaid = 0,
-    plannedCodDebtRepaid = 0
+    debtRepaidInOrder = 0,
+    refundDebtRepaidInOrder = 0
   }: {
     reference: string;
-    verifyData: any;
+    verifyData?: any;
     cartSnapshot: CartItem[];
     activeRest: Restaurant | undefined | null;
     totalAmountValue: number;
@@ -3286,10 +3308,9 @@ export default function Order() {
     specialInstructionsValue: string;
     deliveryLocationValue: { lat: number; lng: number; address: string; postalCode?: string } | null | undefined;
     isBatchActiveValue: boolean;
-    isBatchDiscountEligibleValue: boolean;
     candidateOrderValue: any;
-    plannedRefundDebtRepaid?: number;
-    plannedCodDebtRepaid?: number;
+    debtRepaidInOrder?: number;
+    refundDebtRepaidInOrder?: number;
   }) => {
     const now = new Date().toISOString();
     const pin = Math.floor(1000 + Math.random() * 9000).toString();
@@ -3330,54 +3351,28 @@ export default function Order() {
           : 0);
     const isOver3KmBicycleFallbackOnline = Boolean(hasOnlyInHouseBicycleDrivers(activeRest) && effectiveOnlineDistKm > 3);
     const isPlatformFleetOnline = !activeRest?.hasInHouseDrivers || isOver3KmBicycleFallbackOnline;
+    const resolvedOnlineBatchId = !isPickupValue && isBatchActiveValue ? (candidateOrderValue?.batchId || candidateOrderValue?.id || null) : null;
+    const isOnlineOrderBatched = Boolean(!isPickupValue && isBatchActiveValue && resolvedOnlineBatchId);
+    const onlinePlatformDelCalc = !isPickupValue && isPlatformFleetOnline
+      ? calculateOrderDeliveryEarningsFromPricing(
+          {
+            osmDistance: effectiveOnlineDistKm,
+            deliveryFee: finalDeliveryFee,
+            pickupLocation: { lat: activeRest?.lat || 0, lng: activeRest?.lng || 0, address: activeRest?.address || '', postalCode: '' },
+            location: { lat: deliveryLocationValue?.lat || activeRest?.lat || 0, lng: deliveryLocationValue?.lng || activeRest?.lng || 0, address: deliveryLocationValue?.address || '', postalCode: deliveryLocationValue?.postalCode || '' },
+            is_batched: isOnlineOrderBatched,
+            batchId: resolvedOnlineBatchId,
+          },
+          settings || undefined,
+          { isBatched: isOnlineOrderBatched }
+        )
+      : null;
     const onlinePlatformDeliveryFeeShare = !isPickupValue
-      ? (isPlatformFleetOnline ? calculatePlatformDriverDeliveryFee(finalDeliveryFee) : calculateInHousePlatformDeliveryFee(finalDeliveryFee))
+      ? (isPlatformFleetOnline ? (onlinePlatformDelCalc?.totalPlatformDeliveryShare || 0) : calculateInHousePlatformDeliveryFee(finalDeliveryFee))
       : 0;
     const onlineDriverDeliveryNetShare = !isPickupValue
-      ? (isPlatformFleetOnline ? calculateNetDriverDeliveryPayout(finalDeliveryFee) : calculateNetInHouseDeliveryPayout(finalDeliveryFee))
+      ? (isPlatformFleetOnline ? (onlinePlatformDelCalc?.netDelivery || 0) : calculateNetInHouseDeliveryPayout(finalDeliveryFee))
       : 0;
-
-    let debtRepaidInOrder = 0;
-    let refundDebtRepaidInOrder = 0;
-
-    if (activeRest?.id && (plannedCodDebtRepaid > 0 || plannedRefundDebtRepaid > 0)) {
-      try {
-        const restRef = doc(db, 'restaurants', activeRest.id);
-        await runTransaction(db, async (tx) => {
-          const restSnap = await tx.get(restRef);
-          if (!restSnap.exists()) return;
-          const latestData = restSnap.data() as any;
-          const restaurantDebtUpdate: Record<string, number> = {};
-
-          const latestCodDebt = Math.max(0, Number(latestData?.pendingCodDebt || 0));
-          if (latestCodDebt > 0 && plannedCodDebtRepaid > 0) {
-            debtRepaidInOrder = Math.min(latestCodDebt, Math.round(plannedCodDebtRepaid * 100) / 100);
-            restaurantDebtUpdate.pendingCodDebt = Math.max(
-              0,
-              Math.round((latestCodDebt - debtRepaidInOrder) * 100) / 100
-            );
-          }
-
-          const latestRefundDebt = Math.max(0, Number(latestData?.pendingRefundDebt || 0));
-          if (latestRefundDebt > 0 && plannedRefundDebtRepaid > 0) {
-            refundDebtRepaidInOrder = Math.min(
-              latestRefundDebt,
-              Math.round(plannedRefundDebtRepaid * 100) / 100
-            );
-            restaurantDebtUpdate.pendingRefundDebt = Math.max(
-              0,
-              Math.round((latestRefundDebt - refundDebtRepaidInOrder) * 100) / 100
-            );
-          }
-
-          if (Object.keys(restaurantDebtUpdate).length > 0) {
-            tx.update(restRef, restaurantDebtUpdate);
-          }
-        });
-      } catch (repayErr) {
-        console.warn('Error updating restaurant debt repayment:', repayErr);
-      }
-    }
 
     const onlineDriverTipShare = calculateDriverTipShare(finalTipAmount);
     const onlineDriverPayShare = isPickupValue ? 0 : Math.round((onlineDriverDeliveryNetShare + onlineDriverTipShare) * 100) / 100;
@@ -3391,22 +3386,25 @@ export default function Order() {
         activeRest.name?.trim().toLowerCase() === 'the crave'
       )
     );
+    const isTestAccountOrRestaurant = Boolean(
+      restIsCrave ||
+      profile?.isTestAccount ||
+      userEmailLower === 'appreview@thecrave.co.za' ||
+      !paystackPublicKey?.trim().startsWith('pk_live_')
+    );
 
     const verifiedLiveGateway =
       verifyData?.isLiveGateway === true &&
       verifyData?.gatewayMode === 'live' &&
       verifyData?.data?.domain !== 'test' &&
-      Boolean(paystackPublicKey?.trim().startsWith('pk_live_')) &&
-      !restIsCrave &&
-      !profile?.isTestAccount &&
-      userEmailLower !== 'appreview@thecrave.co.za';
+      !isTestAccountOrRestaurant;
 
     const resolvedGatewayMode: 'live' | 'test' = verifiedLiveGateway ? 'live' : 'test';
     const resolvedDomain: 'live' | 'test' = verifyData?.data?.domain === 'live' ? 'live' : 'test';
-
     const trimmedInstructions = (specialInstructionsValue || '').trim();
-    const orderData: any = {
-      customerId: user?.uid,
+
+    const rawOrderData: any = {
+      customerId: user?.uid || '',
       customerName: `${profile?.firstName || ''} ${profile?.lastName || ''}`.trim() || user?.displayName || 'Customer',
       customerEmail: profile?.email || user?.email || '',
       customerPhone: profile?.phone || '',
@@ -3422,6 +3420,9 @@ export default function Order() {
         quantity: item.quantity,
         price: item.price,
         ...(typeof item.originalPrice === 'number' && item.originalPrice > 0 ? { originalPrice: item.originalPrice } : {}),
+        ...(item.optionsText ? { optionsText: item.optionsText } : {}),
+        ...(Array.isArray(item.selectedAddOns) && item.selectedAddOns.length > 0 ? { selectedAddOns: item.selectedAddOns } : {}),
+        ...(Array.isArray(item.selectedExtras) && item.selectedExtras.length > 0 ? { selectedExtras: item.selectedExtras } : {}),
       })),
       totalAmount: totalAmountValue,
       deliveryFee: finalDeliveryFee,
@@ -3470,8 +3471,14 @@ export default function Order() {
       allergiesAndSpecialRequests: trimmedInstructions,
       paystackReference: reference,
       deliveryPin: pin,
-      is_batched: isPickupValue ? false : isBatchActiveValue,
-      batchId: !isPickupValue && isBatchActiveValue ? (candidateOrderValue?.batchId || candidateOrderValue?.id || null) : null,
+      is_batched: isOnlineOrderBatched,
+      batchId: resolvedOnlineBatchId,
+      ...(isOnlineOrderBatched ? {
+        isFirstInBatch: false,
+        batchAddedOrder: true,
+        batchStatus: candidateOrderValue?.batchStatus || 'pending',
+        batchCreatedAt: candidateOrderValue?.batchCreatedAt || candidateOrderValue?.createdAt || now,
+      } : {}),
       isTestOrder: !verifiedLiveGateway,
       isTestPayment: !verifiedLiveGateway,
       paymentMode: resolvedGatewayMode,
@@ -3481,29 +3488,199 @@ export default function Order() {
       ...(customerPushToken ? { customerPushToken } : {}),
     };
 
-    if (!isPickupValue && isBatchDiscountEligibleValue && candidateOrderValue) {
-      await updateOriginalCustomerCredits(candidateOrderValue);
+    return {
+      sanitizedOrderData: stripUndefinedDeep(rawOrderData),
+      isTestAccountOrRestaurant,
+      customerPushToken,
+      trimmedInstructions,
+      now
+    };
+  };
+
+  const persistVerifiedOnlineOrder = async ({
+    reference,
+    verifyData,
+    cartSnapshot,
+    activeRest,
+    totalAmountValue,
+    deliveryFeeValue,
+    serviceFeeValue,
+    smallOrderFeeValue,
+    tipAmountValue,
+    osmDistanceValue,
+    isPickupValue,
+    isGlobalCollectionValue,
+    specialInstructionsValue,
+    deliveryLocationValue,
+    isBatchActiveValue,
+    isBatchDiscountEligibleValue,
+    candidateOrderValue,
+    plannedRefundDebtRepaid = 0,
+    plannedCodDebtRepaid = 0
+  }: {
+    reference: string;
+    verifyData: any;
+    cartSnapshot: CartItem[];
+    activeRest: Restaurant | undefined | null;
+    totalAmountValue: number;
+    deliveryFeeValue: number;
+    serviceFeeValue: number;
+    smallOrderFeeValue: number;
+    tipAmountValue: number;
+    osmDistanceValue: number | null;
+    isPickupValue: boolean;
+    isGlobalCollectionValue: boolean;
+    specialInstructionsValue: string;
+    deliveryLocationValue: { lat: number; lng: number; address: string; postalCode?: string } | null | undefined;
+    isBatchActiveValue: boolean;
+    isBatchDiscountEligibleValue: boolean;
+    candidateOrderValue: any;
+    plannedRefundDebtRepaid?: number;
+    plannedCodDebtRepaid?: number;
+  }) => {
+    let debtRepaidInOrder = 0;
+    let refundDebtRepaidInOrder = 0;
+
+    if (activeRest?.id && (plannedCodDebtRepaid > 0 || plannedRefundDebtRepaid > 0)) {
+      try {
+        const restRef = doc(db, 'restaurants', activeRest.id);
+        await runTransaction(db, async (tx) => {
+          const restSnap = await tx.get(restRef);
+          if (!restSnap.exists()) return;
+          const latestData = restSnap.data() as any;
+          const restaurantDebtUpdate: Record<string, number> = {};
+
+          const latestCodDebt = Math.max(0, Number(latestData?.pendingCodDebt || 0));
+          if (latestCodDebt > 0 && plannedCodDebtRepaid > 0) {
+            debtRepaidInOrder = Math.min(latestCodDebt, Math.round(plannedCodDebtRepaid * 100) / 100);
+            restaurantDebtUpdate.pendingCodDebt = Math.max(
+              0,
+              Math.round((latestCodDebt - debtRepaidInOrder) * 100) / 100
+            );
+          }
+
+          const latestRefundDebt = Math.max(0, Number(latestData?.pendingRefundDebt || 0));
+          if (latestRefundDebt > 0 && plannedRefundDebtRepaid > 0) {
+            refundDebtRepaidInOrder = Math.min(
+              latestRefundDebt,
+              Math.round(plannedRefundDebtRepaid * 100) / 100
+            );
+            restaurantDebtUpdate.pendingRefundDebt = Math.max(
+              0,
+              Math.round((latestRefundDebt - refundDebtRepaidInOrder) * 100) / 100
+            );
+          }
+
+          if (Object.keys(restaurantDebtUpdate).length > 0) {
+            tx.update(restRef, restaurantDebtUpdate);
+          }
+        });
+      } catch (repayErr) {
+        console.warn('Error updating restaurant debt repayment:', repayErr);
+      }
     }
 
-    const docRef = await addDoc(collection(db, 'orders'), orderData);
-    const completeOrder = { id: docRef.id, ...orderData } as IOrder;
+    const { sanitizedOrderData, trimmedInstructions, now } = buildPreparedOnlineOrderPayload({
+      reference,
+      verifyData,
+      cartSnapshot,
+      activeRest,
+      totalAmountValue,
+      deliveryFeeValue,
+      serviceFeeValue,
+      smallOrderFeeValue,
+      tipAmountValue,
+      osmDistanceValue,
+      isPickupValue,
+      isGlobalCollectionValue,
+      specialInstructionsValue,
+      deliveryLocationValue,
+      isBatchActiveValue,
+      candidateOrderValue,
+      debtRepaidInOrder,
+      refundDebtRepaidInOrder
+    });
 
-    // Dispatch as soon as the order is persisted, independent of receipt email.
-    await notifyRestaurantOfNewOrder(docRef.id, user).catch((error) =>
-      console.error('[Order Push] Could not complete restaurant notification:', error)
+    let createdOrderId = '';
+    let alreadyExisted = false;
+
+    const existingOrderSnap = await getDocs(
+      query(collection(db, 'orders'), where('paystackReference', '==', reference))
     );
-
-    await sendOrderReceipt(completeOrder);
-
-    if (user?.uid) {
-      const userRef = doc(db, 'users', user.uid);
-      await updateDoc(userRef, {
-        lastOrderDate: now,
-        isUnpaid: false
+    if (!existingOrderSnap.empty) {
+      createdOrderId = existingOrderSnap.docs[0].id;
+      alreadyExisted = true;
+    } else {
+      const txResult = await runTransaction(db, async (tx) => {
+        const lockRef = doc(db, 'paystack_fulfilled_refs', reference);
+        const lockSnap = await tx.get(lockRef);
+        if (lockSnap.exists()) {
+          return {
+            orderId: String(lockSnap.data()?.orderId || ''),
+            existed: true
+          };
+        }
+        const newOrderRef = doc(collection(db, 'orders'));
+        tx.set(newOrderRef, sanitizedOrderData);
+        tx.set(lockRef, {
+          orderId: newOrderRef.id,
+          reference,
+          customerId: user?.uid || sanitizedOrderData.customerId || '',
+          createdAt: now
+        });
+        return { orderId: newOrderRef.id, existed: false };
       });
+      createdOrderId = txResult.orderId;
+      alreadyExisted = txResult.existed;
     }
 
-    const createdOrderId = docRef.id;
+    if (!alreadyExisted && createdOrderId) {
+      if (!isPickupValue && isBatchActiveValue && candidateOrderValue?.id && !String(candidateOrderValue.id).startsWith('sim-')) {
+        const resolvedAnchorBatchId = candidateOrderValue.batchId || candidateOrderValue.id;
+        if (!candidateOrderValue.batchId || candidateOrderValue.is_batched !== true) {
+          updateDoc(doc(db, 'orders', candidateOrderValue.id), {
+            batchId: resolvedAnchorBatchId,
+            is_batched: true,
+            isFirstInBatch: true,
+            batchAddedOrder: false,
+            batchStatus: candidateOrderValue.batchStatus || 'pending',
+            batchCreatedAt: candidateOrderValue.batchCreatedAt || candidateOrderValue.createdAt || now,
+          }).catch(() => {});
+        }
+      }
+      const completeOrder = { id: createdOrderId, ...sanitizedOrderData } as IOrder;
+
+      await notifyRestaurantOfNewOrder(createdOrderId, user).catch((error) =>
+        console.error('[Order Push] Could not complete restaurant notification:', error)
+      );
+
+      await sendOrderReceipt(completeOrder);
+
+      if (user?.uid) {
+        const userRef = doc(db, 'users', user.uid);
+        await updateDoc(userRef, {
+          lastOrderDate: now,
+          isUnpaid: false
+        }).catch(() => {});
+      }
+    }
+
+    setDoc(
+      doc(db, 'pending_paystack_checkouts', reference),
+      {
+        status: 'completed',
+        orderId: createdOrderId,
+        completedAt: now,
+        lateWatchActive: false
+      },
+      { merge: true }
+    ).catch(() => {});
+
+    clearPendingPaystackDraft();
+    setPendingRecoveryRef(null);
+    setActiveLateWatchRef(null);
+    setLatePaymentWaitModal(null);
+
     const rName = cartSnapshot[0]?.restaurantName || activeRest?.name || 'the restaurant';
     clearCart();
     setFulfillmentChoice(null);
@@ -3515,6 +3692,419 @@ export default function Order() {
     });
   };
 
+  const verifyPaystackWithRetry = async (
+    reference: string,
+    { maxAttempts = 4, initialDelayMs = 1500 }: { maxAttempts?: number; initialDelayMs?: number } = {}
+  ): Promise<{ ok: boolean; pending?: boolean; paystackStatus?: string; message?: string; verifyData?: any }> => {
+    const cleanRef = reference.trim();
+    if (!cleanRef) {
+      return { ok: false, pending: false, message: 'Missing payment reference.' };
+    }
+
+    let lastPending = false;
+    let lastStatus = '';
+    let lastMessage = 'Verification failed';
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (attempt > 1) {
+        setPaymentStatusMessage(`Confirming payment with Paystack (attempt ${attempt}/${maxAttempts})...`);
+        const waitMs = initialDelayMs + (attempt - 2) * 1000;
+        await new Promise((r) => setTimeout(r, waitMs));
+      }
+
+      try {
+        const resp = await fetch(`/api/paystack/verify/${encodeURIComponent(cleanRef)}`);
+        const data = await resp.json().catch(() => ({}));
+
+        if (resp.ok && data?.status === 'success') {
+          return { ok: true, verifyData: data };
+        }
+
+        if (resp.status === 202 || data?.status === 'pending') {
+          lastPending = true;
+          lastStatus = data?.paystackStatus || 'pending';
+          lastMessage = data?.message || 'Payment is still confirming with Paystack.';
+          continue;
+        }
+
+        lastPending = false;
+        lastStatus = data?.paystackStatus || '';
+        lastMessage = data?.message || `Verification failed with status ${resp.status}`;
+
+        if (resp.status >= 500) {
+          continue;
+        }
+        break;
+      } catch (netErr: any) {
+        lastMessage = netErr?.message || 'Network error while verifying with Paystack';
+      }
+    }
+
+    return {
+      ok: false,
+      pending: lastPending,
+      paystackStatus: lastStatus,
+      message: lastMessage
+    };
+  };
+
+  const recoverFromPaystackServer = async (
+    candidateRefs: string[],
+    expectedAmountZar?: number
+  ): Promise<any[]> => {
+    if (!user) return [];
+    try {
+      const idToken = await user.getIdToken();
+      const resp = await fetch('/api/paystack/recover-recent', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`
+        },
+        body: JSON.stringify({
+          candidateReferences: candidateRefs.filter(Boolean),
+          expectedAmount: expectedAmountZar && expectedAmountZar > 0 ? expectedAmountZar : 0,
+          includeTest: Boolean(isTargetTheCrave && isAuthorizedTestUser)
+        })
+      });
+      if (!resp.ok) return [];
+      const data = await resp.json().catch(() => ({}));
+      return Array.isArray(data?.matches) ? data.matches : [];
+    } catch (err) {
+      console.warn('[Paystack Recovery] Server recovery check failed:', err);
+      return [];
+    }
+  };
+
+  const fulfillConfirmedPaystackPayment = async (
+    reference: string,
+    verifyData: any,
+    draftSnapshot?: PendingPaystackDraft | null,
+    plannedRefundDebtRepaid: number = 0,
+    plannedCodDebtRepaid: number = 0
+  ) => {
+    if (fulfillingRefSet.current.has(reference)) return;
+    fulfillingRefSet.current.add(reference);
+    try {
+      const existingDraft = draftSnapshot || loadPendingPaystackDraft();
+      if (existingDraft) {
+        savePendingPaystackDraft({
+          ...existingDraft,
+          reference,
+          confirmedVerifyData: verifyData
+        });
+      }
+
+      const useDraft = Boolean(draftSnapshot && draftSnapshot.cartSnapshot?.length > 0);
+      const restObj = useDraft
+        ? restaurants.find(r => r.id === draftSnapshot!.restaurantId) || selectedRestaurant
+        : (selectedRestaurant || restaurants.find(r => r.id === cart[0]?.restaurantId));
+
+      await persistVerifiedOnlineOrder({
+        reference,
+        verifyData,
+        cartSnapshot: useDraft ? draftSnapshot!.cartSnapshot : cart,
+        activeRest: restObj,
+        totalAmountValue: useDraft ? draftSnapshot!.totalAmountValue : totalPrice,
+        deliveryFeeValue: useDraft ? draftSnapshot!.deliveryFeeValue : deliveryFee,
+        serviceFeeValue: useDraft ? draftSnapshot!.serviceFeeValue : serviceFee,
+        smallOrderFeeValue: useDraft ? draftSnapshot!.smallOrderFeeValue : smallOrderFee,
+        tipAmountValue: useDraft ? draftSnapshot!.tipAmountValue : effectiveTipAmount,
+        osmDistanceValue: useDraft ? draftSnapshot!.osmDistanceValue : osmDistance,
+        isPickupValue: useDraft ? draftSnapshot!.isPickupValue : isPickupOrder,
+        isGlobalCollectionValue: useDraft ? draftSnapshot!.isGlobalCollectionValue : isGlobalCollectionOrder,
+        specialInstructionsValue: useDraft ? draftSnapshot!.specialInstructionsValue : specialInstructions,
+        deliveryLocationValue: useDraft
+          ? (draftSnapshot!.deliveryLocationValue || effectiveDeliveryLocation || profile?.location)
+          : (effectiveDeliveryLocation || profile?.location),
+        isBatchActiveValue: useDraft ? draftSnapshot!.isBatchActiveValue : isBatchActive,
+        isBatchDiscountEligibleValue: false,
+        candidateOrderValue: useDraft ? draftSnapshot!.candidateOrderValue : candidateOrder,
+        plannedRefundDebtRepaid: useDraft ? draftSnapshot!.plannedRefundDebtRepaid : plannedRefundDebtRepaid,
+        plannedCodDebtRepaid: useDraft ? draftSnapshot!.plannedCodDebtRepaid : plannedCodDebtRepaid
+      });
+
+      setPaymentErrorNotice(null);
+      setPaymentStatusMessage(null);
+    } catch (saveErr: any) {
+      console.error('Payment was confirmed by Paystack, but saving order encountered an error:', saveErr);
+      setPaymentStatusMessage(null);
+      setPendingRecoveryRef(reference);
+      setActiveLateWatchRef(reference);
+    } finally {
+      fulfillingRefSet.current.delete(reference);
+    }
+  };
+
+  const dismissLateWaitModalPermanently = (reference?: string) => {
+    if (reference) {
+      dismissedLateWaitRefsRef.current.add(reference);
+      persistDismissedLateWaitRef(reference);
+    }
+    setLatePaymentWaitModal(null);
+  };
+
+  const startLatePaymentWatchAndPopup = async (
+    reference: string,
+    draftSnapshot: PendingPaystackDraft | null,
+    triggerReason: string
+  ) => {
+    const fallbackExpMs = Date.now() + 60_000;
+    const effectiveExpiresAtMs = draftSnapshot?.watchExpiresAtMs && draftSnapshot.watchExpiresAtMs > Date.now()
+      ? draftSnapshot.watchExpiresAtMs
+      : fallbackExpMs;
+
+    const restName =
+      draftSnapshot?.restaurantName ||
+      selectedRestaurant?.name ||
+      restaurants.find(r => r.id === cart[0]?.restaurantId)?.name ||
+      'the restaurant';
+    const orderTotal = draftSnapshot?.totalAmountValue ?? totalPrice;
+
+    if (draftSnapshot) {
+      savePendingPaystackDraft({
+        ...draftSnapshot,
+        reference,
+        watchExpiresAtMs: effectiveExpiresAtMs
+      });
+    }
+
+    setPendingRecoveryRef(reference);
+    setActiveLateWatchRef(reference);
+    setLateWatchSecondsLeft(Math.max(1, Math.ceil((effectiveExpiresAtMs - Date.now()) / 1000)));
+
+    if (!dismissedLateWaitRefsRef.current.has(reference)) {
+      setLatePaymentWaitModal({
+        reference,
+        restaurantName: restName,
+        totalAmount: orderTotal,
+        expiresAtMs: effectiveExpiresAtMs
+      });
+    }
+
+    if (!user) return;
+    try {
+      const idToken = await user.getIdToken();
+      const customerPushToken = typeof window !== 'undefined'
+        ? ((window as any).NATIVE_PUSH_TOKEN || (window as any).expoPushToken || localStorage.getItem('crave_native_push_token') || undefined)
+        : undefined;
+
+      const resp = await fetch('/api/paystack/watch-attempt', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`
+        },
+        body: JSON.stringify({
+          reference,
+          restaurantId: draftSnapshot?.restaurantId || cart[0]?.restaurantId || selectedRestaurant?.id || '',
+          restaurantName: restName,
+          totalAmount: orderTotal,
+          customerPushToken,
+          isTestAccountOrRestaurant: draftSnapshot?.isTestAccountOrRestaurant,
+          plannedRefundDebtRepaid: draftSnapshot?.plannedRefundDebtRepaid || 0,
+          plannedCodDebtRepaid: draftSnapshot?.plannedCodDebtRepaid || 0,
+          preparedOrderData: draftSnapshot?.preparedOrderData,
+          triggerReason
+        })
+      });
+
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data?.status === 'completed' && data?.orderId) {
+        setLatePaymentWaitModal(null);
+        setActiveLateWatchRef(null);
+        clearPendingPaystackDraft();
+        clearCart();
+        setFulfillmentChoice(null);
+        setPickupDeliveryValidationError(null);
+        setPostOrderModal({
+          id: data.orderId,
+          restaurantName: restName,
+          text: draftSnapshot?.specialInstructionsValue || ''
+        });
+        return;
+      }
+
+      if (resp.ok && data?.status === 'confirmed_failed') {
+        setLatePaymentWaitModal(null);
+        setActiveLateWatchRef(null);
+        setPaymentErrorNotice(
+          `We checked with Paystack to see if your payment for ${restName} came through late, but unfortunately it failed. No order was placed.`
+        );
+        return;
+      }
+
+      if (resp.ok && typeof data?.expiresAtMs === 'number' && data.expiresAtMs > Date.now()) {
+        if (draftSnapshot) {
+          savePendingPaystackDraft({
+            ...draftSnapshot,
+            reference,
+            watchExpiresAtMs: data.expiresAtMs
+          });
+        }
+        if (!dismissedLateWaitRefsRef.current.has(reference)) {
+          setLatePaymentWaitModal((prev) =>
+            prev && prev.reference === reference ? { ...prev, expiresAtMs: data.expiresAtMs } : prev
+          );
+        }
+      }
+    } catch (watchErr) {
+      console.warn('[Paystack Late Watch] Could not register server watch:', watchErr);
+    }
+  };
+
+  const createPendingCheckoutSnapshot = async (
+    freshRef: string,
+    plannedRefundDebtRepaid: number,
+    plannedCodDebtRepaid: number
+  ): Promise<PendingPaystackDraft> => {
+    const activeRest = selectedRestaurant || restaurants.find(r => r.id === cart[0]?.restaurantId);
+    const prevDraft = loadPendingPaystackDraft();
+    const sameContext =
+      prevDraft &&
+      prevDraft.customerId === (user?.uid || '') &&
+      prevDraft.restaurantId === (cart[0]?.restaurantId || activeRest?.id || '');
+    const prevRefs = sameContext && Array.isArray(prevDraft.attemptedReferences) ? prevDraft.attemptedReferences : [];
+    const attemptedReferences = Array.from(new Set([freshRef, ...prevRefs])).slice(0, 8);
+
+    const { sanitizedOrderData, isTestAccountOrRestaurant, customerPushToken } = buildPreparedOnlineOrderPayload({
+      reference: freshRef,
+      verifyData: null,
+      cartSnapshot: cart,
+      activeRest,
+      totalAmountValue: totalPrice,
+      deliveryFeeValue: deliveryFee,
+      serviceFeeValue: serviceFee,
+      smallOrderFeeValue: smallOrderFee,
+      tipAmountValue: effectiveTipAmount,
+      osmDistanceValue: osmDistance,
+      isPickupValue: isPickupOrder,
+      isGlobalCollectionValue: isGlobalCollectionOrder,
+      specialInstructionsValue: specialInstructions,
+      deliveryLocationValue: effectiveDeliveryLocation || profile?.location || null,
+      isBatchActiveValue: isBatchActive,
+      candidateOrderValue: candidateOrder
+        ? {
+            id: candidateOrder.id,
+            batchId: candidateOrder.batchId || null,
+            customerId: candidateOrder.customerId,
+            customerName: candidateOrder.customerName
+          }
+        : null,
+      debtRepaidInOrder: 0,
+      refundDebtRepaidInOrder: 0
+    });
+
+    const draft: PendingPaystackDraft = stripUndefinedDeep({
+      reference: freshRef,
+      attemptedReferences,
+      customerId: user?.uid || '',
+      customerEmail: (profile?.email || user?.email || '').trim().toLowerCase(),
+      restaurantId: cart[0]?.restaurantId || activeRest?.id || '',
+      restaurantName: cart[0]?.restaurantName || activeRest?.name || '',
+      cartSnapshot: cart,
+      totalAmountValue: totalPrice,
+      deliveryFeeValue: deliveryFee,
+      serviceFeeValue: serviceFee,
+      smallOrderFeeValue: smallOrderFee,
+      tipAmountValue: effectiveTipAmount,
+      osmDistanceValue: osmDistance,
+      isPickupValue: isPickupOrder,
+      isGlobalCollectionValue: isGlobalCollectionOrder,
+      specialInstructionsValue: specialInstructions,
+      deliveryLocationValue: effectiveDeliveryLocation || profile?.location || null,
+      isBatchActiveValue: isBatchActive,
+      isBatchDiscountEligibleValue: false,
+      candidateOrderValue: candidateOrder
+        ? {
+            id: candidateOrder.id,
+            batchId: candidateOrder.batchId || null,
+            customerId: candidateOrder.customerId,
+            customerName: candidateOrder.customerName
+          }
+        : null,
+      plannedRefundDebtRepaid,
+      plannedCodDebtRepaid,
+      createdAtMs: Date.now(),
+      isTestAccountOrRestaurant,
+      preparedOrderData: sanitizedOrderData
+    });
+
+    savePendingPaystackDraft(draft);
+    setPendingRecoveryRef(freshRef);
+
+    // Non-blocking Firestore snapshot so server watch & webhook always have the complete sanitized order payload
+    try {
+      await Promise.race([
+        setDoc(doc(db, 'pending_paystack_checkouts', freshRef), stripUndefinedDeep({
+          reference: freshRef,
+          customerId: draft.customerId,
+          customerEmail: draft.customerEmail,
+          restaurantId: draft.restaurantId,
+          restaurantName: draft.restaurantName,
+          totalAmount: draft.totalAmountValue,
+          ...(customerPushToken ? { customerPushToken } : {}),
+          isTestAccountOrRestaurant,
+          plannedRefundDebtRepaid,
+          plannedCodDebtRepaid,
+          preparedOrderData: sanitizedOrderData,
+          status: 'pending',
+          createdAt: new Date().toISOString()
+        }), { merge: true }),
+        new Promise((r) => setTimeout(r, 900))
+      ]);
+    } catch {
+      // Non-blocking
+    }
+
+    return draft;
+  };
+
+  const handleBeforeOpenPaystack = async (
+    plannedRefundDebtRepaid: number = 0,
+    plannedCodDebtRepaid: number = 0
+  ): Promise<string | null> => {
+    setPaymentErrorNotice(null);
+
+    // Automatic duplicate-charge protection before opening a new checkout window
+    const existingDraft = loadPendingPaystackDraft();
+    const candidateRefs: string[] = [];
+    if (pendingRecoveryRef) candidateRefs.push(pendingRecoveryRef);
+    if (existingDraft?.reference) candidateRefs.push(existingDraft.reference);
+    if (Array.isArray(existingDraft?.attemptedReferences)) {
+      candidateRefs.push(...existingDraft.attemptedReferences);
+    }
+    const uniqueRefs = Array.from(new Set(candidateRefs.filter(Boolean))).slice(0, 6);
+
+    const sameCustomerDraft =
+      existingDraft &&
+      existingDraft.customerId === (user?.uid || '') &&
+      existingDraft.restaurantId === (cart[0]?.restaurantId || selectedRestaurant?.id || '');
+
+    if (uniqueRefs.length > 0 && sameCustomerDraft) {
+      setPaymentStatusMessage('Checking previous payment attempt with Paystack before charging...');
+      const matches = await recoverFromPaystackServer(uniqueRefs, totalPrice);
+      if (matches.length > 0) {
+        const bestMatch = matches[0];
+        setPaymentStatusMessage(`Confirmed your previous Paystack payment (Ref: ${bestMatch.reference}). Completing your order now...`);
+        await fulfillConfirmedPaystackPayment(
+          bestMatch.reference,
+          bestMatch,
+          existingDraft,
+          plannedRefundDebtRepaid,
+          plannedCodDebtRepaid
+        );
+        return null;
+      }
+      setPaymentStatusMessage(null);
+    }
+
+    const freshRef = `CRV-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+    await createPendingCheckoutSnapshot(freshRef, plannedRefundDebtRepaid, plannedCodDebtRepaid);
+    paystackOpenedAtRef.current = { reference: freshRef, openedAtMs: Date.now() };
+    return freshRef;
+  };
+
   const handlePaymentSuccess = async (
     reference: string,
     plannedRefundDebtRepaid: number = 0,
@@ -3522,120 +4112,230 @@ export default function Order() {
   ) => {
     setLoading(true);
     setPaymentErrorNotice(null);
+    setPaymentStatusMessage('Confirming payment with Paystack...');
     try {
-      const verifyResp = await fetch(`/api/paystack/verify/${reference}`);
-      if (!verifyResp.ok) {
-        throw new Error(`Verification failed with status ${verifyResp.status}`);
-      }
-      const verifyData = await verifyResp.json();
+      const verifyResult = await verifyPaystackWithRetry(reference, { maxAttempts: 4, initialDelayMs: 1500 });
 
-      if (verifyData.status !== "success") {
-        throw new Error(verifyData.message || "Payment verification failed");
+      if (verifyResult.ok && verifyResult.verifyData) {
+        const currentDraft = loadPendingPaystackDraft();
+        await fulfillConfirmedPaystackPayment(
+          reference,
+          verifyResult.verifyData,
+          currentDraft && currentDraft.reference === reference ? currentDraft : null,
+          plannedRefundDebtRepaid,
+          plannedCodDebtRepaid
+        );
+        return;
       }
 
-      const activeRest = selectedRestaurant || restaurants.find(r => r.id === cart[0]?.restaurantId);
-      await persistVerifiedOnlineOrder({
+      const currentDraft = loadPendingPaystackDraft();
+      const refs = Array.from(new Set([reference, ...(currentDraft?.attemptedReferences || [])]));
+      const recovered = await recoverFromPaystackServer(refs, totalPrice);
+      if (recovered.length > 0) {
+        const best = recovered[0];
+        await fulfillConfirmedPaystackPayment(
+          best.reference,
+          best,
+          currentDraft,
+          plannedRefundDebtRepaid,
+          plannedCodDebtRepaid
+        );
+        return;
+      }
+
+      setPaymentStatusMessage(null);
+      await startLatePaymentWatchAndPopup(
         reference,
-        verifyData,
-        cartSnapshot: cart,
-        activeRest,
-        totalAmountValue: totalPrice,
-        deliveryFeeValue: deliveryFee,
-        serviceFeeValue: serviceFee,
-        smallOrderFeeValue: smallOrderFee,
-        tipAmountValue: effectiveTipAmount,
-        osmDistanceValue: osmDistance,
-        isPickupValue: isPickupOrder,
-        isGlobalCollectionValue: isGlobalCollectionOrder,
-        specialInstructionsValue: specialInstructions,
-        deliveryLocationValue: effectiveDeliveryLocation || profile?.location,
-        isBatchActiveValue: isBatchActive,
-        isBatchDiscountEligibleValue: isBatchDiscountEligible,
-        candidateOrderValue: candidateOrder,
-        plannedRefundDebtRepaid,
-        plannedCodDebtRepaid
-      });
+        currentDraft,
+        verifyResult.paystackStatus || 'onSuccess_unconfirmed'
+      );
     } catch (err) {
       console.error('Failed to verify payment or save order:', err);
-      setPaymentErrorNotice('We could not verify your payment. Reference: ' + reference);
+      setPaymentStatusMessage(null);
+      const currentDraft = loadPendingPaystackDraft();
+      await startLatePaymentWatchAndPopup(reference, currentDraft, 'onSuccess_error');
     } finally {
       setLoading(false);
     }
   };
 
-  const renderBatchCountdownBanner = () => {
-    if (hideCustomerBenefits || isPickupOrder || isBatchOptedOut || !candidateOrder || timeRemainingSeconds <= 0) return null;
+  const handlePaystackModalClose = async (
+    attemptedReference: string,
+    plannedRefundDebtRepaid: number = 0,
+    plannedCodDebtRepaid: number = 0
+  ) => {
+    if (!attemptedReference || fulfillingRefSet.current.has(attemptedReference)) {
+      setLoading(false);
+      return;
+    }
 
-    const progressPercent = Math.min(100, Math.max(0, (timeRemainingSeconds / 300) * 100));
+    const openedInfo = paystackOpenedAtRef.current;
+    const elapsedMs = openedInfo && openedInfo.reference === attemptedReference
+      ? (Date.now() - openedInfo.openedAtMs)
+      : 5000;
 
-    return (
-      <motion.div 
-        initial={{ opacity: 0, y: -10 }}
-        animate={{ opacity: 1, y: 0 }}
-        className="mb-8 p-5 md:p-6 rounded-3xl bg-gradient-to-r from-amber-500/20 via-stone-900/90 to-emerald-500/20 border-2 border-amber-500/40 backdrop-blur-xl shadow-2xl overflow-hidden relative"
-      >
-        <button
-          onClick={() => setIsBatchOptedOut(true)}
-          className="absolute top-3.5 right-3.5 p-1.5 rounded-full bg-white/10 hover:bg-white/20 text-white/60 hover:text-white transition-all cursor-pointer z-20"
-          title="Close countdown to cancel batch delivery"
-        >
-          <X size={16} />
-        </button>
+    setLoading(true);
+    setPaymentStatusMessage('Checking with Paystack if your payment completed...');
+    try {
+      await new Promise((r) => setTimeout(r, 900));
+      const checkRes = await verifyPaystackWithRetry(attemptedReference, { maxAttempts: 2, initialDelayMs: 1000 });
+      const currentDraft = loadPendingPaystackDraft();
 
-        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 relative z-10 pr-6 sm:pr-0">
-          <div className="flex items-center gap-4 min-w-0">
-            <div className="w-12 h-12 rounded-2xl bg-amber-500/20 border border-amber-500/40 text-amber-400 flex items-center justify-center shrink-0 shadow-lg shadow-amber-500/10 animate-pulse">
-              <Zap size={24} className="fill-amber-400/30" />
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-xs md:text-sm font-black uppercase tracking-widest text-amber-400">
-                  ⚡ 5-Minute Batch Window Active
-                </span>
-                <span className="px-2.5 py-0.5 bg-amber-500/20 text-amber-300 border border-amber-500/40 text-[9px] font-black uppercase rounded-full tracking-wider">
-                  {candidateOrder.isOwnOrder ? "Your Recent Order" : "Batch Order Window"}
-                </span>
-              </div>
-              <p className="text-xs text-white/90 font-medium mt-1 leading-relaxed">
-                {candidateOrder.isOwnOrder
-                  ? `You recently placed an order at ${selectedRestaurant?.name || 'this restaurant'}! Order again within 5 minutes of your original order time to get a delivery discount or close count down to cancel batch delivery.`
-                  : `An active delivery run is open at ${selectedRestaurant?.name || 'this restaurant'}! Finish ordering within the 5-minute window of the original order time to get a delivery discount or close count down to cancel batch delivery.`}
-              </p>
-            </div>
-          </div>
+      if (checkRes.ok && checkRes.verifyData) {
+        await fulfillConfirmedPaystackPayment(
+          attemptedReference,
+          checkRes.verifyData,
+          currentDraft && currentDraft.reference === attemptedReference ? currentDraft : null,
+          plannedRefundDebtRepaid,
+          plannedCodDebtRepaid
+        );
+        return;
+      }
 
-          <div className="flex items-center gap-3 self-end sm:self-center shrink-0">
-            <div className="bg-stone-950/90 border border-amber-500/50 px-3.5 py-2 rounded-2xl flex items-center gap-2.5 shadow-inner">
-              <Clock size={18} className="text-amber-400 animate-spin" style={{ animationDuration: '6s' }} />
-              <div className="flex flex-col text-right">
-                <span className="text-[9px] font-black uppercase text-amber-400/70 tracking-widest leading-none">Time Left</span>
-                <span className="text-xl font-black font-mono text-amber-400 tracking-tight leading-none mt-1">
-                  {countdownText || "05:00"}
-                </span>
-              </div>
-            </div>
+      const refs = Array.from(new Set([attemptedReference, ...(currentDraft?.attemptedReferences || [])]));
+      const recovered = await recoverFromPaystackServer(refs, totalPrice);
+      if (recovered.length > 0) {
+        const best = recovered[0];
+        await fulfillConfirmedPaystackPayment(
+          best.reference,
+          best,
+          currentDraft,
+          plannedRefundDebtRepaid,
+          plannedCodDebtRepaid
+        );
+        return;
+      }
 
-            <button
-              onClick={() => setIsBatchOptedOut(true)}
-              className="px-3 py-2 bg-red-500/20 hover:bg-red-500/30 border border-red-500/40 text-red-300 hover:text-white text-xs font-bold uppercase tracking-wider rounded-xl transition-all flex items-center gap-1.5 cursor-pointer shrink-0"
-            >
-              <X size={14} />
-              <span>Cancel Batch</span>
-            </button>
-          </div>
-        </div>
+      setPaymentStatusMessage(null);
+      const gwStatus = String(checkRes.paystackStatus || '').toLowerCase();
+      const shouldStartLateCheck =
+        ['failed', 'pending', 'ongoing', 'queued', 'processing', 'reversed'].includes(gwStatus) ||
+        (gwStatus === 'abandoned' && elapsedMs >= 3000) ||
+        (elapsedMs >= 4500 && gwStatus !== 'invalid_reference');
 
-        {/* Animated Progress Bar */}
-        <div className="mt-4 w-full bg-white/10 h-2 rounded-full overflow-hidden p-0.5 border border-white/5">
-          <motion.div 
-            className="h-full bg-gradient-to-r from-amber-400 via-amber-300 to-emerald-400 rounded-full shadow-[0_0_12px_rgba(245,158,11,0.5)]"
-            style={{ width: `${progressPercent}%` }}
-            transition={{ duration: 0.5 }}
-          />
-        </div>
-      </motion.div>
-    );
+      if (shouldStartLateCheck) {
+        await startLatePaymentWatchAndPopup(
+          attemptedReference,
+          currentDraft,
+          gwStatus || 'popup_closed_after_attempt'
+        );
+      }
+    } catch (err) {
+      console.warn('[Paystack onClose] Verification check note:', err);
+      setPaymentStatusMessage(null);
+    } finally {
+      setLoading(false);
+    }
   };
+
+  // Real-time countdown inside the "Checking Your Payment..." wait popup
+  useEffect(() => {
+    if (!latePaymentWaitModal) return;
+    const updateTick = () => {
+      const secs = Math.max(1, Math.ceil((latePaymentWaitModal.expiresAtMs - Date.now()) / 1000));
+      setLateWatchSecondsLeft(secs);
+    };
+    updateTick();
+    const timer = setInterval(updateTick, 1000);
+    return () => clearInterval(timer);
+  }, [latePaymentWaitModal]);
+
+  // Real-time Firestore listener for server/webhook late payment resolution
+  useEffect(() => {
+    if (!activeLateWatchRef || !db) return;
+    const watchDocRef = doc(db, 'pending_paystack_checkouts', activeLateWatchRef);
+    const unsubscribe = onSnapshot(watchDocRef, (snap) => {
+      if (!snap.exists()) return;
+      const data = snap.data() as any;
+
+      if (data.status === 'completed' && data.orderId) {
+        setLatePaymentWaitModal(null);
+        setActiveLateWatchRef(null);
+        setPendingRecoveryRef(null);
+        setPaymentErrorNotice(null);
+        setPaymentStatusMessage(null);
+        clearPendingPaystackDraft();
+        clearCart();
+        setFulfillmentChoice(null);
+        setPickupDeliveryValidationError(null);
+        setPostOrderModal({
+          id: String(data.orderId),
+          restaurantName: String(data.restaurantName || selectedRestaurant?.name || 'the restaurant'),
+          text: String(data.preparedOrderData?.allergiesAndSpecialRequests || '')
+        });
+      } else if (data.status === 'confirmed_failed') {
+        setLatePaymentWaitModal(null);
+        setActiveLateWatchRef(null);
+        setPaymentStatusMessage(null);
+        clearPendingPaystackDraft();
+        const restLabel = String(data.restaurantName || selectedRestaurant?.name || 'the restaurant');
+        setPaymentErrorNotice(
+          `We checked if your payment for ${restLabel} came through late, but unfortunately it failed. No order was placed.`
+        );
+      }
+    });
+
+    return () => unsubscribe();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeLateWatchRef]);
+
+  // Auto-recover pending checkout after mobile bank / 3DS page reload or interrupted session
+  useEffect(() => {
+    if (!user?.uid || restaurants.length === 0) return;
+    const savedDraft = loadPendingPaystackDraft();
+    if (!savedDraft || savedDraft.customerId !== user.uid) return;
+    if (recoveryCheckedOnMountRef.current === savedDraft.reference) return;
+    recoveryCheckedOnMountRef.current = savedDraft.reference;
+
+    let cancelled = false;
+    (async () => {
+      if (savedDraft.confirmedVerifyData) {
+        if (!cancelled) {
+          await fulfillConfirmedPaystackPayment(
+            savedDraft.reference,
+            savedDraft.confirmedVerifyData,
+            savedDraft,
+            savedDraft.plannedRefundDebtRepaid || 0,
+            savedDraft.plannedCodDebtRepaid || 0
+          );
+        }
+        return;
+      }
+
+      const refs = Array.from(new Set([savedDraft.reference, ...(savedDraft.attemptedReferences || [])]));
+      const matches = await recoverFromPaystackServer(refs, savedDraft.totalAmountValue);
+      if (!cancelled && matches.length > 0) {
+        const best = matches[0];
+        await fulfillConfirmedPaystackPayment(
+          best.reference,
+          best,
+          savedDraft,
+          savedDraft.plannedRefundDebtRepaid || 0,
+          savedDraft.plannedCodDebtRepaid || 0
+        );
+        return;
+      }
+
+      if (!cancelled && savedDraft.watchExpiresAtMs && Date.now() < savedDraft.watchExpiresAtMs + 15_000) {
+        setActiveLateWatchRef(savedDraft.reference);
+        if (!dismissedLateWaitRefsRef.current.has(savedDraft.reference) && Date.now() < savedDraft.watchExpiresAtMs) {
+          setLatePaymentWaitModal({
+            reference: savedDraft.reference,
+            restaurantName: savedDraft.restaurantName || 'the restaurant',
+            totalAmount: savedDraft.totalAmountValue,
+            expiresAtMs: savedDraft.watchExpiresAtMs
+          });
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.uid, restaurants.length]);
+
+  // 5-minute batching runs silently in the background and is intentionally never shown to customers.
 
   if (authLoading) {
     return (
@@ -4107,132 +4807,6 @@ export default function Order() {
         )}
       </AnimatePresence>
 
-      {/* Crave Credits Tutorial Overlay Modal */}
-      <AnimatePresence>
-        {showTutorialModal && !hideCustomerBenefits && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-50 overflow-y-auto bg-black/80 backdrop-blur-md flex items-start sm:items-center justify-center p-4 py-8 md:py-12"
-            onClick={handleCloseTutorial}
-          >
-            <motion.div
-              initial={{ scale: 0.9, y: 20 }}
-              animate={{ scale: 1, y: 0 }}
-              exit={{ scale: 0.9, y: 20 }}
-              className="bg-[#121212] border border-white/10 rounded-[2.5rem] max-w-3xl w-full p-8 md:p-10 text-left shadow-2xl relative overflow-y-auto max-h-[85vh] sm:max-h-none scrollbar-thin"
-              onClick={(e) => e.stopPropagation()}
-            >
-              {/* Background accent glow */}
-              <div className="absolute -top-12 -right-12 w-48 h-48 bg-primary/20 rounded-full blur-3xl pointer-events-none" />
-              <div className="absolute -bottom-12 -left-12 w-48 h-48 bg-amber-500/10 rounded-full blur-3xl pointer-events-none" />
-
-              <div className="flex items-center justify-between mb-8">
-                <div className="flex items-center gap-4">
-                  <div className="w-14 h-14 rounded-2xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400">
-                    <Sparkles size={28} className="animate-pulse" />
-                  </div>
-                  <div>
-                    <h2 className="text-2xl md:text-3xl font-black text-white italic uppercase tracking-tight">Customer Benefits Guide</h2>
-                    <p className="text-xs md:text-sm text-amber-400 font-bold uppercase tracking-widest">Automatic Delivery Fee Discounts &amp; Perks</p>
-                  </div>
-                </div>
-                <button
-                  onClick={handleCloseTutorial}
-                  className="p-3 hover:bg-white/5 rounded-full text-white/40 hover:text-white transition-colors cursor-pointer"
-                >
-                  <X size={22} />
-                </button>
-              </div>
-
-              <div className="space-y-6">
-                <div className="p-4 rounded-2xl bg-gradient-to-r from-amber-500/10 to-orange-500/10 border border-amber-500/20 text-white font-semibold text-sm sm:text-base leading-relaxed">
-                  Spend <strong className="text-amber-400 font-extrabold underline">R160+</strong> on selected outlets and get <strong className="text-emerald-400 font-extrabold">FREE Delivery (or R15.00 OFF)</strong> applied automatically at checkout!
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  {/* Silver Tier Card */}
-                  <div className="p-5 rounded-3xl bg-slate-500/15 border border-slate-500/35 flex flex-col justify-between gap-3 shadow-xl">
-                    <div>
-                      <span className="px-3 py-1 bg-slate-100 text-slate-900 text-[10px] font-black uppercase rounded-full tracking-widest shadow-md inline-block mb-2">
-                        Silver Outlets (16% Silver)
-                      </span>
-                      <p className="text-sm md:text-base text-slate-100 font-bold leading-snug italic">
-                        "Spend R160+ and get R15.00 OFF your delivery fee!"
-                      </p>
-                    </div>
-                    <div className="text-xs text-white/70 font-semibold pt-3 border-t border-white/10">
-                      Unlocked automatically on food subtotal <span className="text-emerald-400 font-black">R160 or more</span>.
-                    </div>
-                  </div>
-
-                  {/* Gold Tier Card */}
-                  <div className="p-5 rounded-3xl bg-amber-500/15 border border-amber-500/35 flex flex-col justify-between gap-3 shadow-xl">
-                    <div>
-                      <span className="px-3 py-1 bg-amber-400 text-amber-950 text-[10px] font-black uppercase rounded-full tracking-widest shadow-md inline-block mb-2">
-                        Gold Outlets (18% Gold)
-                      </span>
-                      <p className="text-sm md:text-base text-amber-100 font-bold leading-snug italic">
-                        "Spend R120+ and get R15.00 OFF your delivery fee!"
-                      </p>
-                    </div>
-                    <div className="text-xs text-white/70 font-semibold pt-3 border-t border-white/10">
-                      Unlocked automatically on food subtotal <span className="text-emerald-400 font-black">R120 or more</span>.
-                    </div>
-                  </div>
-
-                  {/* Basic Tier Card */}
-                  <div className="p-5 rounded-3xl bg-amber-900/20 border border-amber-700/40 flex flex-col justify-between gap-3 shadow-xl">
-                    <div>
-                      <span className="px-3 py-1 bg-amber-800 text-amber-100 text-[10px] font-black uppercase rounded-full tracking-widest shadow-md border border-amber-600/50 inline-block mb-2">
-                        Basic Outlets (13% Basic)
-                      </span>
-                      <p className="text-sm md:text-base text-amber-100 font-bold leading-snug italic">
-                        "Spend R220+ and get R15.00 OFF your delivery fee!"
-                      </p>
-                    </div>
-                    <div className="text-xs text-white/70 font-semibold pt-3 border-t border-white/10">
-                      Unlocked automatically on food subtotal <span className="text-emerald-400 font-black">R220 or more</span>.
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <div className="mt-8 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-6 pt-6 border-t border-white/10">
-                <label className="flex items-center gap-3 cursor-pointer group select-none">
-                  <div className="relative flex items-center justify-center">
-                    <input
-                      type="checkbox"
-                      checked={dontShowAgain}
-                      onChange={(e) => setDontShowAgain(e.target.checked)}
-                      className="sr-only"
-                    />
-                    <div className={`w-6 h-6 rounded-lg border-2 flex items-center justify-center transition-all ${
-                      dontShowAgain 
-                        ? 'border-emerald-400 bg-emerald-400/20 text-emerald-400' 
-                        : 'border-white/20 hover:border-white/40 bg-white/5'
-                    }`}>
-                      {dontShowAgain && <Check size={14} className="stroke-[3]" />}
-                    </div>
-                  </div>
-                  <span className="text-sm text-white/60 group-hover:text-white/80 font-bold transition-colors">
-                    Don't show this again
-                  </span>
-                </label>
-
-                <button
-                  onClick={handleCloseTutorial}
-                  className="w-full sm:w-auto px-8 py-3.5 bg-primary hover:opacity-90 text-white rounded-xl font-black text-xs uppercase tracking-widest transition-all cursor-pointer shadow-lg shadow-primary/20 text-center"
-                >
-                  Got It, Let's Order!
-                </button>
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
       {/* Background Layer */}
       <div className="fixed inset-0 z-0 bg-[#0a0a0a] pointer-events-none">
         <div 
@@ -4310,14 +4884,6 @@ export default function Order() {
               </p>
             )}
           </div>
-
-          {!hideCustomerBenefits && (
-            <div className="flex flex-col items-end gap-2">
-              <CustomerBenefitsGuideBadge 
-                onOpenTutorial={() => setShowTutorialModal(true)}
-              />
-            </div>
-          )}
         </div>
 
         {view === 'restaurants' && (
@@ -5341,16 +5907,10 @@ export default function Order() {
                             {filteredRestaurants.map((restaurant) => {
                               const isOpen = isRestaurantOpen(restaurant);
                               const isKotaSpot = restaurant.isInformalSpot || restaurant.spotType === 'kota_spot';
-                              const commPercentage = getEffectiveVisibilityCommission(restaurant);
                               const activeLoc = effectiveDeliveryLocation || profile?.location;
                               const dist = (activeLoc?.lat && activeLoc?.lng && restaurant.lat && restaurant.lng)
                                 ? getDistance(activeLoc.lat, activeLoc.lng, restaurant.lat, restaurant.lng)
                                 : null;
-
-                              const meetsDistance = dist === null || dist <= 3;
-                              const isBronze = !isKotaSpot && commPercentage >= 13 && commPercentage < 16 && meetsDistance;
-                              const isSilver = !isKotaSpot && commPercentage >= 16 && commPercentage < 18 && meetsDistance;
-                              const isGold = !isKotaSpot && commPercentage >= 18 && meetsDistance;
 
                               return (
                                 <motion.div
@@ -5373,24 +5933,6 @@ export default function Order() {
                                       <div className="absolute top-4 left-4 z-10 px-3 py-1 bg-amber-500 text-stone-950 font-black text-[9px] uppercase rounded-full tracking-wider shadow-lg flex items-center gap-1">
                                         <span>🥪</span>
                                         Kota Spot • In-House Delivery
-                                      </div>
-                                    )}
-                                    {isOpen && !hideCustomerBenefits && isBronze && (
-                                      <div className="absolute top-4 left-4 z-10 px-3 py-1 bg-amber-800 text-amber-100 border border-amber-600 font-black text-[9px] uppercase rounded-full tracking-wider shadow-lg flex items-center gap-1">
-                                        <Sparkles size={10} className="text-amber-300 shrink-0" />
-                                        Bronze Tier • R15 Off / Free Delivery
-                                      </div>
-                                    )}
-                                    {isOpen && !hideCustomerBenefits && isSilver && (
-                                      <div className="absolute top-4 left-4 z-10 px-3 py-1 bg-slate-200 text-slate-900 border border-slate-300 font-black text-[9px] uppercase rounded-full tracking-wider shadow-lg flex items-center gap-1">
-                                        <Sparkles size={10} className="text-slate-700 shrink-0" />
-                                        Silver Tier • R15 Off / Free Delivery
-                                      </div>
-                                    )}
-                                    {isOpen && !hideCustomerBenefits && isGold && (
-                                      <div className="absolute top-4 left-4 z-10 px-3 py-1 bg-amber-400 text-amber-950 border border-amber-300 font-black text-[9px] uppercase rounded-full tracking-wider shadow-lg flex items-center gap-1 animate-pulse">
-                                        <Sparkles size={10} className="text-amber-950 shrink-0" />
-                                        Gold Tier • R15 Off / Free Delivery
                                       </div>
                                     )}
                                     {restaurant.imageUrl ? (
@@ -5440,46 +5982,6 @@ export default function Order() {
                                       </div>
                                     )}
                                     <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-transparent opacity-60 group-hover:opacity-40 transition-opacity" />
-                                    {isOpen && !hideCustomerBenefits && commPercentage >= 18 && (
-                                      <motion.div
-                                        initial={{ scale: 0.7, y: 12, opacity: 0 }}
-                                        animate={{ scale: [0.7, 1.2, 1], y: [12, -6, 0], opacity: 1 }}
-                                        transition={{ duration: 0.5, times: [0, 0.6, 1], ease: "easeOut" }}
-                                        className="absolute bottom-2.5 left-2 right-2 z-10 text-center font-black text-[10px] uppercase tracking-wider text-slate-950 [text-shadow:_0_0_6px_#fff,_0_0_12px_#fff,_0_0_18px_#fff,_0_0_24px_#fff] pointer-events-none"
-                                      >
-                                        R15.00 delivery discount on R120+ orders
-                                      </motion.div>
-                                    )}
-                                    {isOpen && !hideCustomerBenefits && commPercentage >= 16 && commPercentage < 18 && (
-                                      <motion.div
-                                        initial={{ scale: 0.7, y: 12, opacity: 0 }}
-                                        animate={{ scale: [0.7, 1.2, 1], y: [12, -6, 0], opacity: 1 }}
-                                        transition={{ duration: 0.5, times: [0, 0.6, 1], ease: "easeOut" }}
-                                        className="absolute bottom-2.5 left-2 right-2 z-10 text-center font-black text-[10px] uppercase tracking-wider text-slate-950 [text-shadow:_0_0_6px_#fff,_0_0_12px_#fff,_0_0_18px_#fff,_0_0_24px_#fff] pointer-events-none"
-                                      >
-                                        R15.00 delivery discount on R160+ orders
-                                      </motion.div>
-                                    )}
-                                    {isOpen && !hideCustomerBenefits && commPercentage >= 13 && commPercentage < 16 && (
-                                      <motion.div
-                                        initial={{ scale: 0.7, y: 12, opacity: 0 }}
-                                        animate={{ scale: [0.7, 1.2, 1], y: [12, -6, 0], opacity: 1 }}
-                                        transition={{ duration: 0.5, times: [0, 0.6, 1], ease: "easeOut" }}
-                                        className="absolute bottom-2.5 left-2 right-2 z-10 text-center font-black text-[10px] uppercase tracking-wider text-slate-950 [text-shadow:_0_0_6px_#fff,_0_0_12px_#fff,_0_0_18px_#fff,_0_0_24px_#fff] pointer-events-none"
-                                      >
-                                        R15.00 delivery discount on R220+ orders
-                                      </motion.div>
-                                    )}
-                                    {isOpen && !hideCustomerBenefits && commPercentage < 13 && commPercentage >= 10 && (
-                                      <motion.div
-                                        initial={{ scale: 0.7, y: 12, opacity: 0 }}
-                                        animate={{ scale: [0.7, 1.2, 1], y: [12, -6, 0], opacity: 1 }}
-                                        transition={{ duration: 0.5, times: [0, 0.6, 1], ease: "easeOut" }}
-                                        className="absolute bottom-2.5 left-2 right-2 z-10 text-center font-black text-[10px] uppercase tracking-wider text-slate-950 [text-shadow:_0_0_6px_#fff,_0_0_12px_#fff,_0_0_18px_#fff,_0_0_24px_#fff] pointer-events-none"
-                                      >
-                                        R15.00 delivery discount on R280+ orders
-                                      </motion.div>
-                                    )}
                                   </div>
                                   <div className="p-6 flex-1 flex flex-col justify-between">
                                     <div>
@@ -5521,55 +6023,6 @@ export default function Order() {
                                       <p className="text-white/40 text-[10px] font-medium leading-relaxed line-clamp-2">
                                         {restaurant.description || 'Exclusive gourmet experience delivered with absolute precision.'}
                                       </p>
-
-                                      {/* Benefits Dropdown */}
-                                      {isOpen && !hideCustomerBenefits && (isBronze || isSilver || isGold || commPercentage === 13 || commPercentage === 16 || commPercentage === 18) && (
-                                        <details className="mt-3 group cursor-pointer" onClick={(e) => e.stopPropagation()}>
-                                          <summary className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-400 hover:bg-amber-300 text-black font-black text-[10px] uppercase tracking-wider rounded-xl transition-all shadow-md list-none select-none">
-                                            <Gift size={12} className="text-black shrink-0" />
-                                            <span>Benefits!</span>
-                                            <ChevronDown size={12} className="text-black shrink-0 transition-transform group-open:rotate-180" />
-                                          </summary>
-                                          <div className="mt-2 p-3 bg-white text-black rounded-xl text-[10px] font-bold leading-relaxed space-y-2 shadow-xl border border-slate-200">
-                                            {isBronze && (
-                                              <div className="flex items-start gap-1.5 text-black">
-                                                <span className="w-1.5 h-1.5 rounded-full bg-amber-800 mt-1 shrink-0" />
-                                                <span>Order from R220+ worth of food to get a R15 discount or free delivery</span>
-                                              </div>
-                                            )}
-                                            {isSilver && (
-                                              <div className="flex items-start gap-1.5 text-black">
-                                                <span className="w-1.5 h-1.5 rounded-full bg-slate-900 mt-1 shrink-0" />
-                                                <span>Order from R160+ worth of food to get a R15 discount or free delivery</span>
-                                              </div>
-                                            )}
-                                            {isGold && (
-                                              <div className="flex items-start gap-1.5 text-black">
-                                                <span className="w-1.5 h-1.5 rounded-full bg-amber-600 mt-1 shrink-0" />
-                                                <span>Order from R120+ worth of food to get a R15 discount or free delivery</span>
-                                              </div>
-                                            )}
-                                            {commPercentage === 13 && (
-                                              <div className="flex items-start gap-1.5 text-black">
-                                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 mt-1 shrink-0" />
-                                                <span>R5.00 delivery discount if batched with another order (or R100+ subtotal)</span>
-                                              </div>
-                                            )}
-                                            {commPercentage === 16 && (
-                                              <div className="flex items-start gap-1.5 text-black">
-                                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 mt-1 shrink-0" />
-                                                <span>R5.00 delivery discount if batched with another order (or R90+ subtotal)</span>
-                                              </div>
-                                            )}
-                                            {commPercentage === 18 && (
-                                              <div className="flex items-start gap-1.5 text-black">
-                                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 mt-1 shrink-0" />
-                                                <span>spend R80+ and get a R5.00 delivery discount if your order gets batched with another order for delivery</span>
-                                              </div>
-                                            )}
-                                          </div>
-                                        </details>
-                                      )}
                                     </div>
                                     <div className="flex items-center justify-between pt-3">
                                       <span className={cn(
@@ -5679,15 +6132,15 @@ export default function Order() {
                             </div>
                             <button
                               onClick={() => {
-                                if (cartTotal >= 25) setView('cart');
+                                if (cartTotal >= MINIMUM_ORDER_SUBTOTAL) setView('cart');
                               }}
-                              disabled={cartTotal < 25}
+                              disabled={cartTotal < MINIMUM_ORDER_SUBTOTAL}
                               className={cn(
                                 "w-full py-3 text-white rounded-[1.2rem] font-bold text-[10px] uppercase tracking-[0.2em] transition-all flex items-center justify-center gap-1.5 shadow-lg",
-                                cartTotal < 25 ? "bg-stone-700 opacity-70 cursor-not-allowed shadow-none" : "bg-primary hover:opacity-90 shadow-primary/25 cursor-pointer"
+                                cartTotal < MINIMUM_ORDER_SUBTOTAL ? "bg-stone-700 opacity-70 cursor-not-allowed shadow-none" : "bg-primary hover:opacity-90 shadow-primary/25 cursor-pointer"
                               )}
                             >
-                              {cartTotal < 25 ? `add R${(25 - cartTotal).toFixed(2)} to the cart` : <>Review & Pay <ArrowRight size={14} /></>}
+                              {cartTotal < MINIMUM_ORDER_SUBTOTAL ? `add R${(MINIMUM_ORDER_SUBTOTAL - cartTotal).toFixed(2)} to the cart` : <>Review & Pay <ArrowRight size={14} /></>}
                             </button>
                           </div>
                         </div>
@@ -5894,8 +6347,6 @@ export default function Order() {
 
                     return null;
                   })()}
-
-                  {renderBatchCountdownBanner()}
 
                     <div className="space-y-6">
                       {restaurantMenus.length > 0 && !selectedMenuId ? (
@@ -6305,15 +6756,15 @@ export default function Order() {
                           </div>
                           <button
                             onClick={() => {
-                              if (cartTotal >= 25) setView('cart');
+                              if (cartTotal >= MINIMUM_ORDER_SUBTOTAL) setView('cart');
                             }}
-                            disabled={cartTotal < 25}
+                            disabled={cartTotal < MINIMUM_ORDER_SUBTOTAL}
                             className={cn(
                               "w-full py-4 text-white rounded-[1.5rem] font-black text-[11px] uppercase tracking-[0.2em] transition-all flex items-center justify-center gap-2 shadow-xl",
-                              cartTotal < 25 ? "bg-stone-700 opacity-70 cursor-not-allowed shadow-none" : "bg-primary hover:opacity-90 shadow-primary/20 cursor-pointer"
+                              cartTotal < MINIMUM_ORDER_SUBTOTAL ? "bg-stone-700 opacity-70 cursor-not-allowed shadow-none" : "bg-primary hover:opacity-90 shadow-primary/20 cursor-pointer"
                             )}
                           >
-                            {cartTotal < 25 ? `add R${(25 - cartTotal).toFixed(2)} to the cart` : <>Review & Pay <ArrowRight size={16} /></>}
+                            {cartTotal < MINIMUM_ORDER_SUBTOTAL ? `add R${(MINIMUM_ORDER_SUBTOTAL - cartTotal).toFixed(2)} to the cart` : <>Review & Pay <ArrowRight size={16} /></>}
                           </button>
                         </div>
                       </div>
@@ -6359,16 +6810,16 @@ export default function Order() {
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
-                          if (cartTotal >= 25) setView('cart');
+                          if (cartTotal >= MINIMUM_ORDER_SUBTOTAL) setView('cart');
                         }}
-                        disabled={cartTotal < 25}
+                        disabled={cartTotal < MINIMUM_ORDER_SUBTOTAL}
                         className={cn(
                           "px-5 py-3 text-white rounded-xl font-black text-[9px] uppercase tracking-widest flex items-center gap-1 transition-all shadow-lg",
-                          cartTotal < 25 ? "bg-stone-700 opacity-70 cursor-not-allowed shadow-none" : "bg-primary hover:bg-primary/90 shadow-primary/25 cursor-pointer"
+                          cartTotal < MINIMUM_ORDER_SUBTOTAL ? "bg-stone-700 opacity-70 cursor-not-allowed shadow-none" : "bg-primary hover:bg-primary/90 shadow-primary/25 cursor-pointer"
                         )}
                       >
-                        <span>{cartTotal < 25 ? `add R${(25 - cartTotal).toFixed(2)}` : 'Pay'}</span>
-                        {cartTotal >= 25 && <ArrowRight size={12} />}
+                        <span>{cartTotal < MINIMUM_ORDER_SUBTOTAL ? `add R${(MINIMUM_ORDER_SUBTOTAL - cartTotal).toFixed(2)}` : 'Pay'}</span>
+                        {cartTotal >= MINIMUM_ORDER_SUBTOTAL && <ArrowRight size={12} />}
                       </button>
                     </motion.div>
                   ) : (
@@ -6475,19 +6926,19 @@ export default function Order() {
 
                           <button
                             onClick={() => {
-                              if (cartTotal >= 25) {
+                              if (cartTotal >= MINIMUM_ORDER_SUBTOTAL) {
                                 setIsMobileCartExpanded(false);
                                 setView('cart');
                               }
                             }}
-                            disabled={cartTotal < 25}
+                            disabled={cartTotal < MINIMUM_ORDER_SUBTOTAL}
                             className={cn(
                               "w-full py-4 text-white rounded-[1.5rem] font-black text-[11px] uppercase tracking-[0.2em] transition-all flex items-center justify-center gap-2 shadow-xl",
-                              cartTotal < 25 ? "bg-stone-700 opacity-70 cursor-not-allowed shadow-none" : "bg-primary hover:opacity-90 shadow-primary/20 cursor-pointer"
+                              cartTotal < MINIMUM_ORDER_SUBTOTAL ? "bg-stone-700 opacity-70 cursor-not-allowed shadow-none" : "bg-primary hover:opacity-90 shadow-primary/20 cursor-pointer"
                             )}
                           >
-                            <span>{cartTotal < 25 ? `add R${(25 - cartTotal).toFixed(2)} to the cart` : 'Review & Pay'}</span>
-                            {cartTotal >= 25 && <ArrowRight size={14} />}
+                            <span>{cartTotal < MINIMUM_ORDER_SUBTOTAL ? `add R${(MINIMUM_ORDER_SUBTOTAL - cartTotal).toFixed(2)} to the cart` : 'Review & Pay'}</span>
+                            {cartTotal >= MINIMUM_ORDER_SUBTOTAL && <ArrowRight size={14} />}
                           </button>
                         </div>
                       </motion.div>
@@ -6500,7 +6951,6 @@ export default function Order() {
             {view === 'cart' && (
                <div className="grid grid-cols-1 lg:grid-cols-5 gap-12">
                 <div className="lg:col-span-3 space-y-10">
-                  {renderBatchCountdownBanner()}
                   <section>
                     <h2 className="text-white/30 font-black uppercase tracking-[0.3em] text-[10px] mb-6">1. Review Your Order</h2>
                     <div className="bg-white/5 border border-white/10 rounded-[2.5rem] overflow-hidden">
@@ -6730,61 +7180,14 @@ export default function Order() {
                       </div>
                     )}
 
-                    {cartTotal < 25 && (
+                    {cartTotal < MINIMUM_ORDER_SUBTOTAL && (
                       <div className="mb-6 p-4 bg-amber-500/15 border border-amber-500/30 rounded-2xl flex items-center gap-3 text-amber-300 text-left">
                         <AlertCircle size={20} className="shrink-0 text-amber-400" />
                         <div className="text-xs font-bold leading-relaxed">
-                          Minimum order is R25.00. Please add <strong className="text-white font-black underline">R{(25 - cartTotal).toFixed(2)}</strong> to the cart to checkout.
+                          Minimum order is R{MINIMUM_ORDER_SUBTOTAL.toFixed(2)}. Please add <strong className="text-white font-black underline">R{(MINIMUM_ORDER_SUBTOTAL - cartTotal).toFixed(2)}</strong> to the cart to checkout.
                         </div>
                       </div>
                     )}
-
-                    {/* Automatic Delivery Fee Discount Banner */}
-                    {!hideCustomerBenefits && fulfillmentChoice === 'delivery' && !isGlobalCollectionOrder && (() => {
-                      const commRate = commissionRate;
-                      const isKota = Boolean(selectedRestaurant?.isInformalSpot || selectedRestaurant?.spotType === 'kota_spot');
-                      if (isKota) return null;
-                      
-                      let threshold = 220;
-                      if (commRate >= 18) { threshold = 120; }
-                      else if (commRate >= 16) { threshold = 160; }
-                      else if (commRate >= 13) { threshold = 220; }
-                      else { threshold = 280; }
-
-                      const isUnlocked = cartTotal >= threshold;
-                      if (isUnlocked) {
-                        return (
-                          <div className="mb-6 text-left">
-                            <div className="p-3.5 bg-emerald-500/15 border border-emerald-500/30 rounded-2xl flex items-center justify-between text-emerald-400 font-extrabold text-xs uppercase tracking-wider shadow-sm">
-                              <div className="flex items-center gap-2">
-                                <Check size={16} className="text-emerald-400 shrink-0" />
-                                <span>R15.00 Delivery Discount Unlocked &amp; Applied!</span>
-                              </div>
-                              <Sparkles size={14} className="animate-pulse shrink-0" />
-                            </div>
-                          </div>
-                        );
-                      } else {
-                        const diff = threshold - cartTotal;
-                        return (
-                          <div className="mb-6 text-left">
-                            <div className="p-3.5 bg-amber-500/10 border border-amber-500/20 rounded-2xl flex items-center justify-between text-amber-300 font-bold text-xs leading-snug">
-                              <div className="flex items-center gap-2">
-                                <Sparkles size={16} className="text-amber-400 shrink-0" />
-                                <span>Add <strong className="text-white font-black underline">R{diff.toFixed(2)}</strong> more to get R15.00 OFF delivery!</span>
-                              </div>
-                              <button 
-                                type="button"
-                                onClick={() => setShowTutorialModal(true)}
-                                className="text-[10px] text-amber-400 hover:underline uppercase font-black shrink-0 cursor-pointer"
-                              >
-                                Details
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      }
-                    })()}
 
                     {/* Courier Tip Option (only for Delivery orders) */}
                     {fulfillmentChoice === 'delivery' && !isGlobalCollectionOrder && (
@@ -6933,37 +7336,6 @@ export default function Order() {
                                   </span>
                                 ) : null}
                               </div>
-                              <div className="flex flex-col gap-0.5 mt-1 font-mono text-[8px] uppercase tracking-wider">
-                                {!hideCustomerBenefits && commissionRate >= 10 && (
-                                  <>
-                                    {isBatchDiscountEligible && (
-                                      <span className="text-emerald-400 font-bold">
-                                        - R5.00 Batch discount applied
-                                      </span>
-                                    )}
-                                    {commissionRate < 13 && cartTotal >= 280 && (
-                                      <span className="text-emerald-400 font-bold">
-                                        - R15.00 Franchise delivery discount applied
-                                      </span>
-                                    )}
-                                    {commissionRate >= 13 && commissionRate < 16 && cartTotal >= 220 && (
-                                      <span className="text-emerald-400 font-bold">
-                                        - R15.00 Basic tier delivery discount applied
-                                      </span>
-                                    )}
-                                    {commissionRate >= 16 && commissionRate < 18 && cartTotal >= 160 && (
-                                      <span className="text-emerald-400 font-bold">
-                                        - R15.00 Silver tier delivery discount applied
-                                      </span>
-                                    )}
-                                    {commissionRate >= 18 && cartTotal >= 120 && (
-                                      <span className="text-emerald-400 font-bold">
-                                        - R15.00 Gold tier delivery discount applied
-                                      </span>
-                                    )}
-                                  </>
-                                )}
-                              </div>
                             </>
                           )}
                         </div>
@@ -6999,12 +7371,17 @@ export default function Order() {
                     </div>
 
                     <div className="space-y-6">
+                      {paymentStatusMessage && (
+                        <div className="p-4 rounded-2xl border bg-amber-500/15 border-amber-400/30 text-amber-200 flex items-center gap-3 text-xs">
+                          <Loader2 size={16} className="text-amber-300 shrink-0 animate-spin" />
+                          <p className="font-bold leading-relaxed">{paymentStatusMessage}</p>
+                        </div>
+                      )}
+
                       {paymentErrorNotice && (
                         <div className="p-4 rounded-2xl border bg-red-500/15 border-red-400/30 text-red-200 flex items-start gap-3 text-xs">
-                          <AlertCircle size={16} className="text-red-300 shrink-0 mt-0.5" />
-                          <div className="flex-1">
-                            <p className="font-bold leading-relaxed">{paymentErrorNotice}</p>
-                          </div>
+                          <AlertCircle size={16} className="shrink-0 mt-0.5 text-red-300" />
+                          <p className="flex-1 font-bold leading-relaxed">{paymentErrorNotice}</p>
                           <button
                             type="button"
                             onClick={() => setPaymentErrorNotice(null)}
@@ -7221,10 +7598,13 @@ export default function Order() {
                           restaurantPendingCodDebt={activeCartRestaurant?.pendingCodDebt || 0}
                           subaccountCode={restaurants.find(r => r.id === cart[0]?.restaurantId)?.paystackSubaccountCode}
                           publicKey={paystackPublicKey}
+                          onBeforeOpen={handleBeforeOpenPaystack}
                           onSuccess={(response: any, recoveredRefundDebt: number, recoveredCodDebt: number) =>
                             handlePaymentSuccess(response.reference, recoveredRefundDebt, recoveredCodDebt)
                           }
-                          onClose={() => setLoading(false)}
+                          onClose={(attemptedRef: string, recoveredRefundDebt: number, recoveredCodDebt: number) =>
+                            handlePaystackModalClose(attemptedRef, recoveredRefundDebt, recoveredCodDebt)
+                          }
                           loading={loading}
                         />
                       ) : (
@@ -7236,10 +7616,10 @@ export default function Order() {
                             }
                             handleOrder();
                           }}
-                          disabled={loading || cart.length === 0 || cartTotal < 25}
+                          disabled={loading || cart.length === 0 || cartTotal < MINIMUM_ORDER_SUBTOTAL}
                           className={cn(
                             "w-full py-5 text-white rounded-[2rem] font-black text-lg uppercase tracking-[0.15em] transition-all shadow-2xl flex items-center justify-center gap-3",
-                            cartTotal < 25
+                            cartTotal < MINIMUM_ORDER_SUBTOTAL
                               ? "bg-stone-700 opacity-70 cursor-not-allowed shadow-none"
                               : "bg-primary hover:opacity-90 shadow-primary/40 cursor-pointer"
                           )}
@@ -7247,8 +7627,8 @@ export default function Order() {
                           {loading ? <Loader2 className="animate-spin" /> : <Lock size={20} />}
                           {loading
                             ? 'Processing...'
-                            : cartTotal < 25
-                            ? `add R${(25 - cartTotal).toFixed(2)} to the cart`
+                            : cartTotal < MINIMUM_ORDER_SUBTOTAL
+                            ? `add R${(MINIMUM_ORDER_SUBTOTAL - cartTotal).toFixed(2)} to the cart`
                             : !user
                             ? 'Sign In'
                             : paymentMethod === 'online'
@@ -8152,6 +8532,67 @@ export default function Order() {
         </div>
       )}
 
+      {/* Automatic Late-Payment Verification Notice Popup */}
+      <AnimatePresence>
+        {latePaymentWaitModal && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-[110] bg-black/80 backdrop-blur-md flex items-center justify-center p-4"
+          >
+            <motion.div
+              initial={{ scale: 0.94, y: 16 }}
+              animate={{ scale: 1, y: 0 }}
+              exit={{ scale: 0.94, y: 16 }}
+              className="bg-[#121215] border border-amber-500/40 rounded-[2rem] max-w-md w-full p-6 sm:p-7 space-y-5 shadow-2xl relative overflow-hidden text-left"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="absolute -top-20 -right-20 w-44 h-44 bg-amber-500/15 rounded-full blur-3xl pointer-events-none" />
+
+              <div className="flex items-start gap-3.5 relative z-10">
+                <div className="w-12 h-12 rounded-2xl bg-amber-500/15 border border-amber-500/35 text-amber-400 flex items-center justify-center shrink-0">
+                  <Clock size={24} className="animate-pulse" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-black uppercase tracking-widest text-amber-400">
+                      Checking Payment
+                    </span>
+                    <span className="text-[11px] font-mono font-bold text-amber-200 bg-amber-500/15 border border-amber-500/30 px-2.5 py-0.5 rounded-full">
+                      ~{lateWatchSecondsLeft}s
+                    </span>
+                  </div>
+                  <h3 className="text-lg font-black text-white italic uppercase tracking-tight mt-0.5">
+                    Waiting on Bank Confirmation
+                  </h3>
+                </div>
+              </div>
+
+              <div className="space-y-3 text-xs text-stone-200 leading-relaxed relative z-10">
+                <p className="font-semibold">
+                  Paystack indicated that your payment for <strong className="text-white">{latePaymentWaitModal.restaurantName}</strong> ({formatCurrency(latePaymentWaitModal.totalAmount)}) did not go through immediately.
+                </p>
+                <p className="text-stone-300">
+                  Sometimes banks approve payments a bit late. Please wait about <strong className="text-amber-300">{lateWatchSecondsLeft} seconds</strong> (up to 60 seconds) while we quickly check with Paystack.
+                </p>
+                <p className="text-stone-300">
+                  Even if you close this message, we will send you a push notification to let you know whether your payment was successful late (and your order was placed) or if it really failed.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => dismissLateWaitModalPermanently(latePaymentWaitModal.reference)}
+                className="w-full py-3.5 bg-amber-400 hover:bg-amber-300 text-stone-950 font-black text-xs uppercase tracking-widest rounded-2xl transition-all shadow-lg shadow-amber-400/20 cursor-pointer relative z-10"
+              >
+                Okay
+              </button>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* Customer Lock Screen Phone Notification Popup for Active Ad Banners */}
       {/* Customer Lock Screen Phone Notification Popup for Active Ad Banners */}
       <AnimatePresence>
@@ -8310,6 +8751,7 @@ const PaystackGateway = memo(({
   restaurantPendingCodDebt = 0,
   subaccountCode,
   publicKey,
+  onBeforeOpen,
   onSuccess,
   onClose,
   loading
@@ -8327,13 +8769,16 @@ const PaystackGateway = memo(({
   restaurantPendingCodDebt?: number;
   subaccountCode?: string;
   publicKey: string;
+  onBeforeOpen?: (recoveredRefundDebt: number, recoveredCodDebt: number) => Promise<string | null>;
   onSuccess: (response: any, recoveredRefundDebt: number, recoveredCodDebt: number) => void;
-  onClose: () => void;
+  onClose: (attemptedReference: string, recoveredRefundDebt: number, recoveredCodDebt: number) => void;
   loading: boolean;
 }) => {
+  const [isPreparingAttempt, setIsPreparingAttempt] = useState(false);
+
   const { config, plannedRefundDebtRecovery, plannedCodDebtRecovery } = useMemo(() => {
     const baseConfig: any = {
-      reference: (new Date()).getTime().toString(),
+      reference: `CRV-${Date.now()}`,
       email: email || 'customer@thecrave.co.za',
       amount: Math.round(amount * 100),
       publicKey,
@@ -8403,6 +8848,35 @@ const PaystackGateway = memo(({
 
   const initializePayment = usePaystackPayment(config);
 
+  const handleCheckoutClick = async () => {
+    if (cartTotal < MINIMUM_ORDER_SUBTOTAL || isPreparingAttempt || loading) return;
+    setIsPreparingAttempt(true);
+    let freshRef = `CRV-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+    try {
+      if (onBeforeOpen) {
+        const resolvedRef = await onBeforeOpen(plannedRefundDebtRecovery, plannedCodDebtRecovery);
+        if (!resolvedRef) {
+          // Prior payment was recovered and order completed — do not open Paystack again
+          return;
+        }
+        freshRef = resolvedRef;
+      }
+    } finally {
+      setIsPreparingAttempt(false);
+    }
+
+    initializePayment({
+      config: { ...config, reference: freshRef },
+      onSuccess: (resp: any) =>
+        onSuccess(
+          { ...(resp || {}), reference: resp?.reference || freshRef },
+          plannedRefundDebtRecovery,
+          plannedCodDebtRecovery
+        ),
+      onClose: () => onClose(freshRef, plannedRefundDebtRecovery, plannedCodDebtRecovery),
+    });
+  };
+
   return (
     <div 
       className="p-6 bg-white border-2 border-primary/20 rounded-3xl shadow-xl mb-6 text-left relative overflow-hidden transition-all"
@@ -8439,17 +8913,23 @@ const PaystackGateway = memo(({
       </div>
 
       <button
-        onClick={() => {
-          initializePayment({
-            onSuccess: (resp: any) => onSuccess(resp, plannedRefundDebtRecovery, plannedCodDebtRecovery),
-            onClose,
-          });
-        }}
-        disabled={loading}
-        className="w-full py-4 bg-primary text-white rounded-xl font-bold text-lg hover:opacity-90 transition-all flex items-center justify-center gap-2 shadow-lg shadow-primary/20 disabled:opacity-50"
+        onClick={handleCheckoutClick}
+        disabled={loading || isPreparingAttempt || cartTotal < MINIMUM_ORDER_SUBTOTAL}
+        className={cn(
+          "w-full py-4 text-white rounded-xl font-bold text-lg transition-all flex items-center justify-center gap-2 shadow-lg disabled:opacity-50",
+          cartTotal < MINIMUM_ORDER_SUBTOTAL
+            ? "bg-stone-700 cursor-not-allowed shadow-none"
+            : "bg-primary hover:opacity-90 shadow-primary/20 cursor-pointer"
+        )}
       >
-        {loading ? <Loader2 className="animate-spin" /> : <Lock size={18} />}
-        {loading ? 'Processing...' : `Secure Checkout`}
+        {(loading || isPreparingAttempt) ? <Loader2 className="animate-spin" /> : <Lock size={18} />}
+        {isPreparingAttempt
+          ? 'Checking...'
+          : loading
+          ? 'Processing...'
+          : cartTotal < MINIMUM_ORDER_SUBTOTAL
+          ? `add R${(MINIMUM_ORDER_SUBTOTAL - cartTotal).toFixed(2)} to the cart`
+          : `Secure Checkout`}
       </button>
 
       <div className="mt-8 pt-8 border-t border-stone-100 text-center">
@@ -8466,36 +8946,3 @@ const PaystackGateway = memo(({
     </div>
   );
 });
-
-function CustomerBenefitsGuideBadge({ onOpenTutorial }: { onOpenTutorial?: () => void }) {
-  return (
-    <div 
-      id="customer-benefits-guide-badge" 
-      onClick={onOpenTutorial}
-      className="bg-white/5 border border-white/10 hover:border-amber-500/40 hover:bg-white/10 rounded-3xl p-4 px-5 flex items-center justify-between gap-4 self-start md:self-auto min-w-[280px] max-w-full transition-all cursor-pointer shadow-md group select-none"
-    >
-      <div className="flex items-center gap-3 min-w-0">
-        <div className="w-10 h-10 rounded-2xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400 shrink-0 group-hover:bg-amber-500/20 transition-colors">
-          <Sparkles size={18} className="animate-pulse" />
-        </div>
-        <div className="text-left min-w-0">
-          <span className="text-white/40 font-black text-[9px] uppercase tracking-widest block">Customer Perks</span>
-          <span className="text-white font-extrabold text-xs sm:text-sm truncate block">Get R15 OFF Delivery</span>
-        </div>
-      </div>
-      {onOpenTutorial && (
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            onOpenTutorial();
-          }}
-          className="px-3.5 py-2.5 bg-amber-500 hover:bg-amber-400 text-black font-black text-[10px] uppercase tracking-wider rounded-xl transition-all shadow-md shadow-amber-500/20 flex items-center gap-1.5 cursor-pointer shrink-0"
-        >
-          <Info size={12} className="stroke-[2.5]" />
-          Benefits
-        </button>
-      )}
-    </div>
-  );
-}

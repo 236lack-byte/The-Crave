@@ -17,8 +17,8 @@ export interface BusinessPlanData {
 export const COMPREHENSIVE_MASTER_BUSINESS_PLAN: BusinessPlanData = {
   companyName: "The Crave Logistics & Marketplace (Pty) Ltd",
   documentTitle: "FULL-LENGTH MASTER ENTERPRISE BUSINESS PLAN & INVESTMENT PROSPECTUS (40-PAGE EDITION)",
-  subtitle: "Comprehensive 5-Year Strategic Blueprint, Algorithmic Logistics Architecture, Tiered Unit Economics & Expansion Playbook",
-  version: "v2026.4 - Master Investor & Regulatory Edition",
+  subtitle: "Comprehensive 5-Year Strategic Blueprint, Algorithmic Logistics Architecture, Fee-Only Unit Economics & SARS Agency Framework",
+  version: "v2026.5 - Master Investor & Regulatory Edition",
   targetAudience: "Venture Capital Investors, Franchise Directors, Banking Institutions & Strategic Partners",
   date: "July 2026",
   sections: [
@@ -26,15 +26,15 @@ export const COMPREHENSIVE_MASTER_BUSINESS_PLAN: BusinessPlanData = {
       chapterNumber: "01",
       heading: "1. Executive Summary & Investment Opportunity",
       content: [
-        "The Crave Logistics & Marketplace (Pty) Ltd ('The Crave') is an advanced, algorithmically powered food delivery marketplace and hyper-local logistics infrastructure engineered specifically for the South African commercial food sector. Operating across primary metropolitan hubs and growing suburban nodes, The Crave bridges the critical gap between restaurant profitability and consumer affordability.",
-        "Traditional food delivery platforms in South Africa have historically imposed unsustainably high commission rates (25% to 35%) on restaurant partners while burdening couriers with opaque payouts and exposing consumers to inflated food prices and delivery friction. The Crave solves these structural inefficiencies through a proprietary 5-minute checkout batching engine, a fair merchant commission tier architecture (Franchises 10%-16%, Independent Outlets 13% Basic / 16% Silver / 18% Gold, Informal Kota Spots 8%-12%), 65% platform / 35% restaurant payment gateway fee sharing, 85% tip retention for couriers (15% platform tip fee), and driver protection protocols.",
-        "This Master Business Plan sets out the operational, technological, financial, and regulatory framework required to scale The Crave into a dominant multi-national platform handling over 150,000 monthly orders across South Africa within 36 months, delivering superior unit economics and sustainable capital returns."
+        "The Crave Logistics & Marketplace (Pty) Ltd ('The Crave') is an advanced, algorithmically powered food delivery marketplace and hyper-local logistics infrastructure engineered specifically for the South African commercial food sector. Operating across metropolitan hubs and growing township/suburban nodes, The Crave bridges restaurant profitability with consumer affordability.",
+        "Traditional food delivery platforms in South Africa have historically imposed unsustainably high commissions (25% to 35%) on restaurant partners while burdening couriers with opaque deductions. The Crave solves these structural inefficiencies through a unified fee-only agency model: transparent merchant commissions added on top of original menu prices (7% Basic, 8% Silver, 9% Gold, 5%–6.9% Owner Special, plus 10% on menu Extras/Add-ons), unified R2.70 (<R50) / R3.00 (>=R50) customer service fees, 65% platform / 35% restaurant Paystack fee sharing, 95% delivery fee retention (5% platform logistics fee) and 85% tip retention (15% platform tip fee) for independent contractor couriers.",
+        "Under strict Principal vs. Agency accounting, merchant subaccount settlements and independent contractor driver pass-throughs are excluded from Platform SARS Turnover, yielding exceptional capital efficiency and clean statutory tax governance as The Crave scales across South Africa."
       ],
       bullets: [
         "Core Market Opportunity: ZAR 18.5 Billion addressable food delivery market in South Africa with 18.4% projected CAGR through 2030.",
-        "Differentiated Value Proposition: Lower merchant commissions, 5-minute automated batch dispatching, 85% tip retention for couriers (15% platform fee), and zero hidden platform charges.",
-        "5-Year Revenue Target: Projected Gross Merchandise Value (GMV) of ZAR 480 Million with net platform earnings exceeding ZAR 52 Million by Year 5.",
-        "Capital Efficiency: Ultra-lean cloud infrastructure paired with automated Paystack payout settlements and real-time merchant portals."
+        "Differentiated Value Proposition: Merchants keep 100% of original menu food value (less 35% Paystack share); contractors keep 95% of delivery fees & 85% of tips with 0% Paystack fees.",
+        "5-Year Platform Fee Revenue Target: Projected Gross Merchandise Value (GMV) of ZAR 480 Million+ with high-margin net platform fee earnings exceeding ZAR 52 Million by Year 5.",
+        "Resilient FinTech Stack: Direct Paystack subaccount splits, automatic 60-second late payment webhook verification, and duplicate multi-charge merchant ledger reconciliation."
       ],
       table: {
         headers: ["Strategic Milestone", "Target Timeline", "Key Performance Indicator (KPI)", "Capital Allocated (ZAR)"],
@@ -51,54 +51,56 @@ export const COMPREHENSIVE_MASTER_BUSINESS_PLAN: BusinessPlanData = {
       heading: "2. Macroeconomic Context & South African Market Analysis",
       content: [
         "South Africa presents a unique macroeconomic landscape characterized by high urban density in key economic corridors (Gauteng, Cape Metropole, eThekwini), evolving consumer dining habits, and rapid smartphone adoption among middle-income households.",
-        "Despite macroeconomic headwinds, consumer demand for delivered meals and dark kitchen options has surged. However, traditional global platforms fail to adapt to local market realities such as load-shedding kitchen disruptions, fuel price volatility, high driver turnover, and complex municipal food safety regulations.",
-        "The Crave's infrastructure is built from the ground up to accommodate South African operating conditions: offline-resilient order queues, low-data mobile interfaces for drivers, multi-channel payment options (Paystack card, EFT, digital wallets), and localized radius protections."
+        "Despite macroeconomic headwinds, consumer demand for delivered meals and dark kitchen options has surged. Traditional global platforms fail to adapt to local market realities such as load-shedding kitchen disruptions, bank approval latency during mobile checkout, fuel price volatility, and complex food safety regulations.",
+        "The Crave's infrastructure is engineered for South African operating realities: offline-resilient order queues, automatic 60-second late Paystack webhook verification with Expo push alerts, localized radius protections, and hybrid online + Cash-on-Delivery (COD) settlement."
       ],
       bullets: [
         "Urban Population Concentration: 67.5% of South Africa's population resides in urban zones, generating concentrated demand clusters.",
-        "Mobile Penetration: Smartphone penetration exceeds 82% in urban centers, making mobile app ordering the primary discovery engine.",
+        "Mobile Penetration: Smartphone penetration exceeds 82% in urban centers, making mobile app ordering and instant EFT/Capitec Pay primary checkout drivers.",
         "Dark Kitchen Growth: Virtual kitchen brands and delivery-only formats have expanded by 34% YoY, requiring scalable platform dispatch.",
-        "Economic Empowerment Impact: Courier partnerships create direct flexible income opportunities for youth and independent logistics entrepreneurs."
+        "Contractor Empowerment Impact: Independent contractor courier partnerships (SARS Code 3616) create direct flexible income opportunities without employment friction."
       ]
     },
     {
       chapterNumber: "03",
       heading: "3. Competitive Intelligence & Market Positioning",
       content: [
-        "The South African quick-service food delivery sector is currently contested by international aggregators and legacy logistics operators. However, these incumbents exhibit significant vulnerabilities that create a prime entry opportunity for The Crave.",
-        "Uber Eats and Mr D Food impose legacy 25-30% commissions on merchants, squeezing restaurant net margins down to single digits or driving menu price inflation. Furthermore, courier dispatch algorithms on legacy platforms often send drivers on unoptimized, single-order long-distance trips, reducing courier hourly earnings and inflating carbon footprints.",
-        "The Crave positions itself as the 'Fair & Efficient Marketplace'—offering merchants commission structures starting as low as 8%-12% for Informal Spots, 10%-16% for Franchises, and 13%-18% for Independent Outlets with 65% platform / 35% restaurant payment gateway fee sharing, while protecting driver earnings through smart multi-order batching within a tight 1km store radius and 2.5km drop separation limit."
+        "The South African quick-service food delivery sector is currently contested by international aggregators and legacy logistics operators whose high commissions squeeze restaurant profitability.",
+        "Uber Eats and Mr D Food impose legacy 25–30% commissions deducted directly from merchant menu prices, forcing inflated menu markups. Legacy dispatch models also deduct hidden charges or delay settlements.",
+        "The Crave positions itself as the 'Transparent Fee-Only & Agency Marketplace'—adding unified 7% Basic, 8% Silver, 9% Gold, or 5%–6.9% Owner Special commissions (+10% Extras) on top of original menu prices, charging R2.70 (<R50) / R3.00 (>=R50) customer service fees, splitting Paystack costs 65% Platform / 35% Restaurant, and routing 95% of delivery fees & 85% of tips to independent contractor drivers."
       ],
       table: {
         headers: ["Platform Attribute", "The Crave Marketplace", "Uber Eats", "Mr D Food", "Bolt Food"],
         rows: [
-          ["Merchant Base Commission", "Franchise 10-16% / Ind. 13-18% / Kota 8-12%", "28% - 32%", "25% - 30%", "22% - 28%"],
-          ["Small Order Surcharge", "R0 (No Small Order Fee)", "R15 Flat Fee", "R12 Flat Fee", "R10 Flat Fee"],
-          ["Smart Batching Window", "Automated 5-Min Window", "Ad-hoc / Manual", "Limited Batching", "Ad-hoc Dispatch"],
-          ["Driver Tip Retention", "85% Direct Payout (15% Platform Fee)", "100%", "100%", "100%"],
+          ["Merchant Commission", "5.0%–9.0% Added On Top (+10% Extras)", "28% - 32% Deducted", "25% - 30% Deducted", "22% - 28% Deducted"],
+          ["Customer Service Fee", "R2.70 (<R50) / R3.00 (>=R50)", "10%–15% Variable", "Variable Service Fee", "Variable Service Fee"],
+          ["Smart Batching Window", "Silent 5-Min Background Window", "Ad-hoc / Manual", "Limited Batching", "Ad-hoc Dispatch"],
+          ["Driver Pay & Tips", "95% Delivery Fee & 85% Tips (0% Paystack)", "Algorithmic Variable", "Algorithmic Variable", "Algorithmic Variable"],
           ["Handover PIN Security", "Mandatory 4-Digit PIN", "Optional / Inconsistent", "Inconsistent", "Inconsistent"],
-          ["Franchise Master Portal", "Centralized HQ Management", "Restricted", "Restricted", "Basic Multi-Store"]
+          ["Paystack Settlement", "Direct Subaccounts (65/35 Split)", "Delayed Weekly Batch", "Delayed Weekly Batch", "Weekly Payout"]
         ]
       }
     },
     {
       chapterNumber: "04",
-      heading: "4. Marketplace Business Model & Revenue Mechanics",
+      heading: "4. Marketplace Fee-Only Business Model & Revenue Mechanics",
       content: [
-        "The Crave operates a robust 3-pillar monetization framework engineered to ensure platform profitability on every single order, regardless of ticket size or delivery distance.",
-        "By structuring fees transparently across all stakeholder touchpoints, The Crave eliminates volatile cash-flow dependency on ad revenue alone while maintaining competitive end-consumer prices."
+        "The Crave operates a clean, auditable 4-stream fee-only monetization model aligned with Principal vs. Agency accounting standards.",
+        "Food revenue settles directly to merchants via Paystack Subaccounts (or COD collection) and courier fees pass directly to independent contractors (#2010 / SARS 3616), leaving The Crave with pure, high-margin platform fee revenue:"
       ],
       bullets: [
-        "1. Merchant Operating Models & Commission Tiers: (a) Standard Independent Outlets (Platform Drivers): 13% (Basic), 16% (Silver), and 18% (Gold) commission with standard R10.00 customer service fees; (b) Independent Outlets with In-House Drivers: 5% (Basic equivalent), 7% (Silver equivalent), and 9% (Gold equivalent) commission with custom delivery fees and discounted R5.00 customer service fees; (c) Franchise Outlets: 10% - 16% corporate volume commission with R15 delivery discounts on R280+ baskets and R10.00 service fees; (d) Informal Kota Spots: 8% - 12% commission with in-house couriers and discounted R2.00 customer service fees (R5.00 for orders over 3km). Card payment gateway fees are split 65% platform and 35% restaurant across all tiers.",
-        "2. Customer Delivery Fees: Distance-calibrated delivery fees starting at an R15.00 base fee (covering up to 3.0km) with an extra distance rate of R6.00/km for orders beyond 3km.",
-        "3. Batch Cost Optimization Margin: Unbatched single orders pay driver payouts of R25.00 (small) or R30.00 (large), yielding positive platform net margins. By batching up to 3 orders onto a single driver run (R30 base + R15 per extra order = R45 for 2 orders, R60 for 3 orders), driver pay per order drops to R20.00 - R22.50, significantly expanding platform profit margins while rewarding batched customers with a R5.00 delivery fee discount."
+        "1. Unified Merchant Commission Tiers (Added On Top of Original Menu Prices): 7% Basic (2 free ad banners/mo), 8% Silver (4 banners/mo), 9% Gold (10 banners/mo), and 5.0%–6.9% Owner Special (2 banners/mo), plus 10% on menu Extras & Add-ons. Paystack fees (2.0% + VAT on Ozow/Capitec) are split 65% Platform / 35% Restaurant.",
+        "2. Unified Customer Service Fee & Full Delivery Pricing: R2.70 on baskets under R50.00 or R3.00 on baskets R50.00+ (plus any configured small-order fee), applied uniformly across all restaurants and collection orders, alongside full Owner-configured delivery fees with zero customer discounts.",
+        "3. Logistics Fee Cuts & Batched Base Share: 5% platform logistics fee on single-order platform-fleet delivery fees; on batched runs, drivers earn a R20.00 base fee per order (less 5%) while the R5.00 base difference goes directly to the platform (offset alongside the 5% fee on COD Thursday EFT payouts). In-house delivery fees carry a 5% platform fee only above R10.00 (0% if <= R10.00).",
+        "4. Tip Processing Fee (15%): 15% platform fee on digital customer tips, with 85% remitted directly to the independent contractor driver."
       ],
       table: {
-        headers: ["Revenue Stream", "Calculation Methodology", "Average Contribution / Order", "Target % Total Platform Revenue"],
+        headers: ["Platform Revenue Stream", "Rate / Calculation Mechanism", "Agency Pass-Through Excluded", "Target % Platform Revenue"],
         rows: [
-          ["Merchant Commission", "13% / 16% / 18% Choice Tiering", "R 24.50", "58.0%"],
-          ["Customer Delivery Fees", "R15.00 base + R6/km past 3km", "R 20.00", "34.0%"],
-          ["Featured Ad Placements", "Merchant sponsored banner slots", "R 3.50 (Weighted Avg)", "8.0%"]
+          ["Merchant Commission & Extras", "5%–9% On Top + 10% Extras", "100% Original Menu to Merchant Subaccount", "68.0%"],
+          ["Customer Service Fee", "R2.70 (<R50) / R3.00 (>=R50)", "None (100% Platform Earned)", "17.0%"],
+          ["Delivery & Tip Logistics Cuts", "5% Delivery + R5/order Batched Base + 15% Tips", "95% Delivery (R20 Base on Batched) + 85% Tips to Drivers (#2010)", "9.0%"],
+          ["Featured Ad Placements", "Merchant Sponsored Banner Slots", "None (100% Platform Earned)", "6.0%"]
         ]
       }
     },
@@ -106,132 +108,130 @@ export const COMPREHENSIVE_MASTER_BUSINESS_PLAN: BusinessPlanData = {
       chapterNumber: "05",
       heading: "5. Algorithmic Logistics & Batching Engine Architecture",
       content: [
-        "At the technological heart of The Crave is its proprietary Algorithmic Batch Dispatch Engine (ABDE). Traditional dispatch models evaluate order routing sequentially, leading to courier fragmentation and high fuel consumption.",
-        "The Crave ABDE introduces a synchronized 5-minute checkout window. When the first diner places an order from a restaurant, a 5-minute timer triggers in the background. Subsequent orders from nearby customers to the same kitchen are grouped into a batched delivery candidate pool.",
-        "The batching engine enforces five non-negotiable operational invariants to guarantee meal freshness, hot food delivery, and courier safety:"
+        "At the technological heart of The Crave is its Algorithmic Batch Dispatch Engine (ABDE). Traditional dispatch models evaluate order routing sequentially, leading to courier fragmentation and wasted kilometers.",
+        "When the first diner places an order from a restaurant, a silent 5-minute background batch timer runs (hidden from customers, zero discounts; disabled for slow-cooking kitchens). Subsequent orders from nearby customers to the same kitchen group automatically into a consolidated delivery run, capping the driver's batched base fee at R20.00 per order and routing the R5.00 base difference to the platform.",
+        "The batching engine enforces five non-negotiable operational invariants:"
       ],
       bullets: [
-        "1. 5-Minute Checkout Timer: Batch eligibility closes exactly 300 seconds after the anchor order is created.",
-        "2. 1.0 km Perimeter Limit: Only couriers located within 1.0 km of the pickup store are assigned batch add-ons, ensuring swift pickup without waiting delays.",
-        "3. 2.5 km Drop Separation Constraint: All customer drop-off locations within a batch must be within a 2.5 km radius of each other to avoid wide detour delays.",
-        "4. Vehicle Capacity Escalation: 2-order batches are assigned to Motorbikes and Scooters; 3-order batches automatically trigger Car courier dispatch to ensure bag space and temperature maintenance.",
-        "5. 4-Digit Handover PIN Verification: Handover completion requires the customer to provide a unique 4-digit PIN generated by the system, eliminating non-delivery fraud."
+        "1. Silent 5-Minute Background Timer: Batch eligibility closes silently in the background 300 seconds after the anchor order is created.",
+        "2. 1.0 km Perimeter Limit & Bicycle Escalation: Only couriers within 1.0 km of the pickup store qualify for add-ons; bicycle-only orders exceeding 3.0 km automatically escalate to motorized platform couriers.",
+        "3. 2.5 km Drop Separation Constraint: Customer drop-off locations within a batch must be within 2.5 km of each other.",
+        "4. Vehicle Capacity Escalation: 2-order batches assign to Motorbikes/Scooters; 3-order batches prioritize enclosed Car couriers.",
+        "5. 4-Digit Handover PIN Verification: Completion requires the customer's unique 4-digit PIN, eliminating non-delivery disputes."
       ]
     },
     {
       chapterNumber: "06",
       heading: "6. Merchant Value Proposition & Franchise Multi-Outlet Architecture",
       content: [
-        "Restaurants are the cornerstone of the food delivery ecosystem. The Crave delivers a merchant-first experience designed to restore restaurant profitability and eliminate administrative complexity.",
-        "For independent restaurants, The Crave provides an intuitive tablet-friendly order portal featuring real-time kitchen queue management, custom preparation time controls, menu item stock toggles, and direct weekly bank payouts.",
-        "For multi-outlet franchise groups and master brand owners, The Crave provides a specialized Multi-Outlet Franchise Architecture. Franchise headquarters retain total control over central menu templates, pricing, and brand assets, while individual store outlets operate autonomous kitchen portals."
+        "Restaurants are the cornerstone of the food delivery ecosystem. The Crave restores restaurant profitability by adding commissions transparently on top of original menu prices rather than eating into kitchen food margins.",
+        "Online food revenue routes directly to each kitchen's verified Paystack Subaccount, while weekly reconciliation handles any COD adjustments or duplicate refund offsets seamlessly.",
+        "Multi-outlet franchise groups gain a centralized Headquarters Master Portal paired with autonomous store-level portals and 1-click simulation inspection."
       ],
       bullets: [
-        "Central HQ Master Portal: Single dashboard for franchise directors to broadcast global menu updates, promotional pricing, and brand standards across 50+ stores simultaneously.",
-        "Autonomous Outlet Portals: Branch managers manage store-level kitchen preparation queues, local staff accounts, and daily store status.",
-        "Franchise Simulation Mode: Authorized franchise admins can switch into any outlet's portal in 1 click to inspect live metrics, order backlogs, and customer feedback.",
-        "Custom Corporate Rates: Negotiated enterprise commission tiers (10% - 16%) for multi-location brand partners based on aggregate chain volume."
+        "Central HQ Master Portal: Broadcast global menu updates, promotional pricing, and brand standards across 50+ stores simultaneously.",
+        "Direct Paystack Subaccounts: Each branch receives its original food value automatically upon online payment settlement.",
+        "Franchise Simulation Mode: Authorized franchise admins inspect live metrics, kitchen queues, and order compliance across any branch.",
+        "Unified Corporate Tiers: 5.0%–6.9% Owner Special or 7%–9% Standard Tiers (+10% Extras) paired with 65/35 Paystack fee sharing."
       ]
     },
     {
       chapterNumber: "07",
-      heading: "7. Courier Partner Onboarding, Safety & Welfare Framework",
+      heading: "7. Independent Contractor Courier Framework (SARS 3616)",
       content: [
-        "Couriers are essential logistics partners who represent The Crave brand on the doorstep. The Crave's driver model prioritizes financial security, operational flexibility, and physical safety.",
-        "Every driver candidate undergoes rigorous background screening prior to activation. Onboarding documents—including South African ID/Passport, Driver's License, PrDP permit, vehicle licensing, proof of bank account, and SARS tax numbers—are automatically archived in dedicated Google Drive partner folders.",
-        "Driver compensation is structured around absolute transparency: 85% of customer tips are passed directly to couriers (subject to a 15% platform fee), and payouts are automatically disbursed every week to any South African bank account."
+        "Couriers partner with The Crave strictly as independent logistics contractors (#2010 / SARS Code 3616)—never employees. No PAYE, UIF, or SDL payroll taxes are deducted from contractor payouts.",
+        "Onboarding documents—including South African ID/Passport, Driver's License, PrDP permit, vehicle license disc, proof of bank account, and SARS tax number—are archived securely in Google Drive partner repositories.",
+        "Drivers retain 95% of Owner-configured single-order delivery fees—or 95% of a R20.00/order base fee plus extra distance pay on batched runs (with the R5.00/order base difference retained by the platform)—and 85% of customer tips with 0% Paystack fee deductions, settled every Friday via Capitec EFT for trips finalized through the Thursday 23:59 CAT cutoff (net of COD platform fee offsets)."
       ],
       table: {
-        headers: ["Driver Compensation Element", "Payout Rate / Value", "Operational Purpose"],
+        headers: ["Driver Compensation Element", "Payout Rate / Value", "Tax & Settlement Rule"],
         rows: [
-          ["Base Trip Pay", "R 25.00 - R 35.00 / trip", "Guarantees floor earnings per delivery run"],
-          ["Kilometer Distance Rate", "R 5.00 - R 7.50 / km after 3km", "Fair fuel and vehicle wear-and-tear compensation"],
-          ["Batch Add-On Pay", "R 15.00 per extra order", "Maximizes driver earnings per hour (up to R120/hr)"],
-          ["Digital Customer Tips", "85% Direct Payout", "15% platform tip processing fee retained"],
-          ["Peak Demand Multiplier", "1.2x - 1.5x Base Surge", "Incentivizes driver availability during lunch & dinner peaks"]
+          ["Platform Delivery Fee Share", "95% Single / 95% of R20 Base on Batched", "Excluded from Platform SARS Turnover (#2010); R5 batched base diff to Platform"],
+          ["Extra Distance Rate", "Owner Base (<=3km) + Per-KM (>3km)", "95% passes directly to Contractor Driver"],
+          ["Cash-on-Delivery (COD) Trips", "100% Delivery Collected at Door", "5% Logistics Cut + R5/order Batched Base offset on Thursday CSV"],
+          ["Digital Customer Tips", "85% Direct Payout (15% Tip Fee)", "0% Paystack fee deducted from driver"],
+          ["Weekly Payout Schedule", "Thursday 23:59 CAT / Friday Capitec EFT", "Zero PAYE/UIF/SDL withholding (Independent Contractor)"]
         ]
       }
     },
     {
       chapterNumber: "08",
-      heading: "8. Technology Architecture, Data Security & Cloud Stack",
+      heading: "8. Technology Architecture, Payment Recovery & Duplicate Ledger Control",
       content: [
-        "The Crave platform is built on a resilient, modern multi-tier cloud infrastructure hosted across high-availability Cloud Run containers, Firebase Firestore real-time databases, and Paystack enterprise payment gateways.",
-        "The frontend is constructed using React 18, TypeScript, Tailwind CSS, and Framer Motion, delivering lightning-fast 60fps user interactions across web, mobile viewports, and PWA installations.",
-        "The backend server manages real-time order state machines, automated batch timers, distance calculations, Paystack subaccount split settlements, and Google Drive applicant document syncing."
+        "The Crave runs on high-availability Cloud Run Node/Express containers, Firebase Firestore real-time databases, Expo Push Notifications, and Paystack enterprise split gateways.",
+        "To eliminate bank-latency friction during checkout, The Crave implements an automated 60-second Paystack Webhook Recovery Pipeline and Multi-Charge Duplicate Refund Ledger.",
+        "If a payment popup reports failure due to delayed bank authorization, customers see a transparent 60-second wait confirmation ('Okay' permanent dismissal), while our webhook verifies late approvals, places qualifying orders automatically, and dispatches Expo push alerts."
       ],
       bullets: [
-        "Real-Time Document Database: Firebase Firestore with strict sub-second security rules governing data access by role (Customer, Merchant, Driver, Admin).",
-        "Automated Paystack Split Payments: Instant split accounting routes merchant funds, driver payouts, and platform commission automatically upon transaction completion.",
-        "Google Drive API Integration: Onboarding applicant documents are ingested and archived directly into structured Google Drive cloud repositories.",
-        "PWA & Mobile First: Offline-resilient client caching ensures order tickets remain visible to kitchen staff even during transient connectivity loss."
+        "Automatic 60s Late Webhook Recovery: Verifies delayed bank authorizations server-side (`charge.success`), prevents missed meals, and notifies customers via Expo push notifications.",
+        "Multi-Charge Duplicate Detection & `pendingRefundDebt`: Detects unintentional duplicate charges on the same checkout intent, prompts the customer to request a duplicate refund, and recovers merchant subaccount splits via ledger debt offsets so neither merchant nor platform loses funds.",
+        "Automated Paystack Split Payments: Routes original food value to merchant subaccounts while collecting platform fees cleanly.",
+        "Google Drive & Accounting/SARS Engine: Automated ledger exports, 8-tab Google Sheets sync, and live SARS VAT/Income Tax/EMP201 reconciliation."
       ]
     },
     {
       chapterNumber: "09",
-      heading: "9. Detailed Unit Economics & Order Margin Breakdown",
+      heading: "9. Fee-Only Unit Economics & Order Margin Breakdown (ZAR 150 Order)",
       content: [
-        "A rigorous analysis of unit economics demonstrates how The Crave achieves industry-leading gross margins per order through its algorithmic batching engine.",
-        "The following detailed schedule compares the unit financial performance of a standard single-order delivery run against a 2-order batched run based on a ZAR 150 average basket size:"
+        "Unlike legacy models that artificially inflate platform revenue by counting pass-through food GMV, The Crave evaluates exact fee-only unit economics across a representative ZAR 150.00 original menu order (8% Silver Tier, R25.00 delivery fee, R10.00 tip, Ozow/Capitec 2.0% + 15% VAT):"
       ],
       table: {
-        headers: ["Financial Line Item", "Single Order Run (ZAR)", "2-Order Batched Run (ZAR / order)", "3-Order Batched Run (ZAR / order)"],
+        headers: ["Financial Line Item", "Single Online Order (ZAR)", "2-Order Batched Run (ZAR / order)", "Accounting Classification"],
         rows: [
-          ["Gross Basket Value (GMV)", "R 150.00", "R 150.00", "R 150.00"],
-          ["Merchant Commission (16% Silver Tier)", "R 24.00", "R 24.00", "R 24.00"],
-          ["Customer Delivery Fee", "R 25.00", "R 20.00 (R5 Batch Discount)", "R 18.00 (R7 Batch Discount)"],
-          ["Platform Service Fee", "R 10.00", "R 10.00", "R 10.00"],
-          ["Total Gross Revenue Collected", "R 52.00", "R 47.00", "R 45.00"],
-          ["Driver Dispatch Pay", "R 35.00", "R 22.50 (R45 Total / 2)", "R 20.00 (R60 Total / 3)"],
-          ["Paystack Gateway Fee (2.5%)", "R 4.38", "R 4.25", "R 4.20"],
-          ["SMS / WhatsApp Notifications", "R 0.50", "R 0.50", "R 0.50"],
-          ["Net Platform Profit / Order", "R 12.12 (8.1% GMV)", "R 19.75 (13.2% GMV)", "R 20.30 (13.5% GMV)"]
+          ["Original Menu Food Value", "R 150.00", "R 150.00", "Pass-Through to Merchant Subaccount (Excluded)"],
+          ["Merchant Commission (8% Silver On Top)", "R 12.00", "R 12.00", "Platform Earned Revenue"],
+          ["Customer Service Fee (>= R50)", "R 3.00", "R 3.00", "Platform Earned Revenue"],
+          ["Platform Delivery Share (Full R25 Customer Fee)", "R 1.25 (5% cut; Driver R23.75)", "R 6.00 (R5 base diff + R1.00 5% cut; Driver R19.00)", "Platform Earned Revenue (Driver keeps 95% of R20 base)"],
+          ["15% Platform Cut on R10 Tip", "R 1.50", "R 1.50", "Platform Earned Revenue (85% to Driver)"],
+          ["Total Platform Earned Revenue", "R 17.75", "R 22.50", "100% Basis for SARS R1M VAT Threshold"],
+          ["Platform 65% Paystack Gateway Cost", "-R 2.99", "-R 2.99", "Deductible OpEx (35% borne by Merchant)"],
+          ["Net Platform Fee Profit / Order", "R 14.76 (83.2%)", "R 19.51 (86.7%)", "Clean Fee-Only Platform Contribution"]
         ]
       }
     },
     {
       chapterNumber: "10",
-      heading: "10. 5-Year Financial Projections & Cash Flow Model",
+      heading: "10. 5-Year Financial Projections (Platform Fee-Only Revenue Basis)",
       content: [
-        "Financial modeling for The Crave is built on conservative market penetration assumptions across South Africa's top 10 metropolitan municipalities.",
-        "The financial model assumes an initial 6-month ramp phase followed by steady compounding growth as network density increases merchant and driver liquidity."
+        "Financial modeling strictly reflects The Crave's Principal vs. Agency platform fee revenue (excluding merchant food pass-throughs and driver contractor settlements) across South Africa's top 10 metropolitan municipalities:"
       ],
       table: {
         headers: ["Financial Metric (ZAR)", "Year 1 (2026)", "Year 2 (2027)", "Year 3 (2028)", "Year 4 (2029)", "Year 5 (2030)"],
         rows: [
           ["Monthly Orders (Year-End)", "15,000", "45,000", "120,000", "250,000", "450,000"],
-          ["Annual Gross Merchandise Value (GMV)", "R 22,500,000", "R 74,250,000", "R 216,000,000", "R 480,000,000", "R 945,000,000"],
-          ["Gross Platform Revenue", "R 6,825,000", "R 22,500,000", "R 65,400,000", "R 145,200,000", "R 286,000,000"],
-          ["Driver & Gateway Direct Costs", "R 4,200,000", "R 13,800,000", "R 39,600,000", "R 86,400,000", "R 168,000,000"],
-          ["Gross Operating Profit", "R 2,625,000", "R 8,700,000", "R 25,800,000", "R 58,800,000", "R 118,000,000"],
-          ["Operating Expenses (OpEx)", "R 2,100,000", "R 5,400,000", "R 14,200,000", "R 28,500,000", "R 52,000,000"],
-          ["EBITDA Margin", "R 525,000 (7.7%)", "R 3,300,000 (14.6%)", "R 11,600,000 (17.7%)", "R 30,300,000 (20.8%)", "R 66,000,000 (23.0%)"]
+          ["Annual Gross GMV Facilitated", "R 22,500,000", "R 74,250,000", "R 216,000,000", "R 480,000,000", "R 945,000,000"],
+          ["Platform Earned Fee Revenue (~12%)", "R 2,700,000", "R 8,910,000", "R 25,920,000", "R 57,600,000", "R 113,400,000"],
+          ["Net Paystack Gateway Cost (65%)", "R 540,000", "R 1,710,000", "R 4,850,000", "R 10,600,000", "R 20,400,000"],
+          ["Gross Platform Fee Profit", "R 2,160,000", "R 7,200,000", "R 21,070,000", "R 47,000,000", "R 93,000,000"],
+          ["Operating Expenses & Salaried Staff (#2020)", "R 1,550,000", "R 4,100,000", "R 10,500,000", "R 21,200,000", "R 38,500,000"],
+          ["EBITDA Margin (on Fee Revenue)", "R 610,000 (22.6%)", "R 3,100,000 (34.8%)", "R 10,570,000 (40.8%)", "R 25,800,000 (44.8%)", "R 54,500,000 (48.1%)"]
         ]
       }
     },
     {
       chapterNumber: "11",
-      heading: "11. Risk Management & Regulatory Compliance Framework",
+      heading: "11. Risk Management, SARS & Regulatory Compliance Framework",
       content: [
-        "Operating a multi-sided marketplace in South Africa requires strict adherence to statutory, municipal, and financial regulations. The Crave maintains a dedicated risk management architecture across four primary domains:"
+        "Operating a multi-sided marketplace in South Africa requires strict alignment between live ledger accounting and SARS statutory reporting. The Crave enforces complete separation across five governance pillars:"
       ],
       bullets: [
-        "1. Municipal Health & Food Safety: Every merchant must submit a valid Certificate of Acceptability (COA) issued under Regulation R638 prior to store activation.",
-        "2. Protection of Personal Information Act (POPIA): Full compliance with South African data privacy legislation; customer delivery phone numbers are masked and delivery addresses deleted after 30 days.",
-        "3. Financial Sector Conduct Authority (FSCA) & Paystack Compliance: Merchant and driver settlements are processed strictly through Paystack's PCI-DSS Level 1 compliant gateway.",
-        "4. Transport & PrDP Driver Vetting: Mandatory verification of Professional Driving Permits (PrDP) and roadworthy vehicle discs for all motor vehicle couriers."
+        "1. SARS Principal vs. Agency Tax Separation: The Crave declares strictly Platform Earned Revenue (commissions, service fees, 5% delivery cuts + R5/order batched base retention, and 15% tip fees) for the R1,000,000 VAT registration threshold, Output VAT (15%), and Corporate Income Tax (27%). Restaurant food revenue and #2010 contractor driver payouts are strictly excluded.",
+        "2. EMP201 Payroll Segregation (#2020 vs. #2010): PAYE, UIF (1%+1%), and SDL (1%) apply exclusively to internal salaried platform employees (#2020), never independent contractor couriers (#2010 / SARS Code 3616).",
+        "3. Municipal Health & Food Safety: Every merchant submits a valid Certificate of Acceptability (COA) under Regulation R638 prior to store activation.",
+        "4. POPIA & Paystack PCI-DSS Compliance: Delivery addresses & contact records follow strict POPIA privacy controls; card/EFT flows execute via Paystack Level 1 infrastructure.",
+        "5. Transport & PrDP Driver Vetting: Mandatory verification of PrDP permits, licenses, and roadworthy vehicle discs for motorized couriers."
       ]
     },
     {
       chapterNumber: "12",
       heading: "12. Marketing, Growth & Hyper-Local Customer Acquisition",
       content: [
-        "Customer acquisition strategy is centered around high-converting hyper-local digital campaigns, localized radio/influencer partnerships, and direct co-marketing with restaurant partners.",
-        "Because The Crave offers restaurants lower commission rates, partner restaurants actively promote The Crave in-store via table talkers, QR code packaging stickers, and social media announcements to convert their existing customer base to online ordering."
+        "Customer acquisition is centered around high-converting hyper-local campaigns, direct co-marketing with restaurant partners, and transparent R2.70/R3.00 service fee positioning.",
+        "Because The Crave adds only 5%–9% commission on top of original menu prices instead of cutting 30% from kitchen margins, partner restaurants actively promote The Crave in-store via QR table talkers and packaging stickers without confusing discount rules."
       ],
       bullets: [
-        "In-Store QR Packaging Campaigns: Co-branded packaging stickers offering diners R30 off their first Crave order.",
-        "Hyper-Local Social Geo-Targeting: Meta and Google ads pinpointed within 5km radiuses of active restaurant clusters during 11:00-14:00 and 17:00-21:00 peak ordering windows.",
+        "Transparent Full-Fee Checkout: Customers see clean, predictable R2.70/R3.00 service fees and full Owner-configured delivery fees with zero discount gimmicks or checkout timers.",
+        "Hyper-Local Social Geo-Targeting: Meta and Google ads pinpointed within 5km radiuses of active restaurant clusters during peak lunch & dinner windows.",
         "Corporate Meal Account Programs: Dedicated corporate billing tools allowing offices to sponsor team lunch orders with consolidated monthly invoicing."
       ]
     },
@@ -239,7 +239,7 @@ export const COMPREHENSIVE_MASTER_BUSINESS_PLAN: BusinessPlanData = {
       chapterNumber: "13",
       heading: "13. Regional Expansion Playbook & Phased Rollout Schedule",
       content: [
-        "Expansion follows a disciplined hub-and-spoke geographic rollout model. Expansion into new municipal zones occurs only when restaurant density reaches a critical mass of 15 premium outlets within a 4km radius.",
+        "Expansion follows a disciplined hub-and-spoke geographic rollout model. Expansion into new municipal zones occurs only when restaurant density reaches a critical mass of 15 active outlets within a 4km radius.",
         "The rollout sequence targets high-density economic corridors in Gauteng first, followed by Western Cape coastal hubs and KwaZulu-Natal metropolitan areas."
       ],
       table: {
@@ -257,20 +257,20 @@ export const COMPREHENSIVE_MASTER_BUSINESS_PLAN: BusinessPlanData = {
       heading: "14. Environmental, Social & Governance (ESG) Impact",
       content: [
         "The Crave is committed to sustainable logistics practices and social upliftment across Southern Africa.",
-        "Key ESG initiatives include promoting electric scooter (e-bike) adoption among courier partners, implementing zero-single-use plastic packaging guidelines with merchants, and creating formal income pathways for underemployed youth."
+        "Key ESG initiatives include supporting bicycle & e-bike couriers on <= 3.0 km runs, automatic motorized escalation past 3.0 km, reducing redundant mileage via 5-minute batching, and creating dignified independent contractor income pathways."
       ]
     },
     {
       chapterNumber: "15",
       heading: "15. Exit Horizon & Investor Return Strategy",
       content: [
-        "The Crave provides strategic investors with a clear 5-year liquidity horizon. Given the rapid consolidation in global quick-commerce and logistics platforms, several high-value exit routes exist.",
-        "Target exit valuations are benchmarked at 3.5x to 5.0x annual platform revenue or 15x EBITDA by Year 5."
+        "The Crave provides strategic investors with a clear 5-year liquidity horizon. Given the platform's high-margin fee-only revenue base and zero balance-sheet inventory risk, benchmarked valuations reflect pure fintech-logistics SaaS multiples.",
+        "Target exit valuations are benchmarked at 5.0x to 8.0x annual Platform Fee Revenue or 15x EBITDA by Year 5."
       ],
       bullets: [
-        "Trade Sale to Global Delivery Group: Strategic acquisition by international platforms seeking South African footprint.",
+        "Trade Sale to Global Delivery Group: Strategic acquisition by international platforms seeking high-margin South African fee-only unit economics.",
         "Logistics & Quick-Commerce Consolidation: Acquisition by major retail or grocery chains seeking instant last-mile delivery infrastructure.",
-        "JSE / Secondary Market Public Listing: Initial Public Offering on the Johannesburg Stock Exchange main board upon reaching ZAR 500M+ GMV."
+        "JSE / Secondary Market Public Listing: Initial Public Offering upon reaching ZAR 500M+ GMV and ZAR 60M+ annualized Platform Fee Revenue."
       ]
     }
   ]

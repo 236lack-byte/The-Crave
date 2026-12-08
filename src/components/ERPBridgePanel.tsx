@@ -1,7 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useAuth, db } from '../firebase';
 import { collection, query, where, getDocs, doc, setDoc, getDoc } from 'firebase/firestore';
-import { UserProfile, Order } from '../types';
+import { UserProfile, Order, DriverHq, AuthorizedUser, Restaurant } from '../types';
 import { formatCurrency, cn } from '../lib/utils';
 import { calculateDriverDue, DeliveryPricingConfig } from '../lib/payouts';
 import { 
@@ -15,6 +15,8 @@ import TransactionClarificationModal from './TransactionClarificationModal';
 import { 
   calculateBankIdempotencyFingerprint, 
   BankTransactionRecord,
+  ExpenseRecord,
+  PayrollRecord,
   detectIfTransactionNeedsClarification,
   CLARIFICATION_REASON_PRESETS,
   isLivePaystackInvoiceOrder,
@@ -24,13 +26,19 @@ import {
 interface ERPBridgePanelProps {
   orders: Order[];
   customers: UserProfile[];
+  driverHqs?: DriverHq[];
+  authorizedUsers?: AuthorizedUser[];
+  authorizedUsersLoaded?: boolean;
+  inHouseDrivers?: any[];
+  restaurants?: Restaurant[];
+  driverLocations?: any[];
   deliveryBaseFee?: number;
   deliveryPerKmRate?: number;
   deliveryFee?: number;
   onNavigateToAccounting?: () => void;
 }
 
-export default function ERPBridgePanel({ orders, customers, deliveryBaseFee, deliveryPerKmRate, deliveryFee, onNavigateToAccounting }: ERPBridgePanelProps) {
+export default function ERPBridgePanel({ orders, customers, driverHqs = [], authorizedUsers = [], authorizedUsersLoaded = false, inHouseDrivers = [], restaurants = [], driverLocations = [], deliveryBaseFee, deliveryPerKmRate, deliveryFee, onNavigateToAccounting }: ERPBridgePanelProps) {
   const { user } = useAuth();
   const [apiKey, setApiKey] = useState<string>('');
   const [apiSecret, setApiSecret] = useState<string>('');
@@ -66,6 +74,9 @@ export default function ERPBridgePanel({ orders, customers, deliveryBaseFee, del
   const [clarificationModalOpen, setClarificationModalOpen] = useState<boolean>(false);
   const [clarifyList, setClarifyList] = useState<BankTransactionRecord[]>([]);
   const [clarifyInitialIndex, setClarifyInitialIndex] = useState<number>(0);
+  const [accountingExpenses, setAccountingExpenses] = useState<ExpenseRecord[]>([]);
+  const [accountingPayrolls, setAccountingPayrolls] = useState<PayrollRecord[]>([]);
+  const [accountingBankTxs, setAccountingBankTxs] = useState<BankTransactionRecord[]>([]);
 
   // Bank Statement Ingestion Helpers
   const parseStatementContent = (text: string): BankTransactionRecord[] => {
@@ -365,11 +376,14 @@ export default function ERPBridgePanel({ orders, customers, deliveryBaseFee, del
   const fetchCredentialsAndSchedule = async () => {
     setIsLoading(true);
     try {
-      const [resCred, resSched] = await Promise.all([
+      const [resCred, resSched, resExp, resPay, resBank] = await Promise.all([
         fetch('/api/erp/credentials', {
           headers: { 'x-admin-email': user?.email || '' }
         }),
-        fetch('/api/erp/schedule-status')
+        fetch('/api/erp/schedule-status'),
+        fetch('/api/accounting/expenses'),
+        fetch('/api/accounting/payrolls'),
+        fetch('/api/accounting/bank-statements')
       ]);
 
       if (resCred.ok) {
@@ -383,6 +397,10 @@ export default function ERPBridgePanel({ orders, customers, deliveryBaseFee, del
         const schedData = await resSched.json();
         setScheduleStatus(schedData);
       }
+
+      if (resExp.ok) setAccountingExpenses(await resExp.json());
+      if (resPay.ok) setAccountingPayrolls(await resPay.json());
+      if (resBank.ok) setAccountingBankTxs(await resBank.json());
     } catch (err) {
       console.error('Failed to fetch ERP credentials or schedule status:', err);
     } finally {
@@ -508,8 +526,64 @@ export default function ERPBridgePanel({ orders, customers, deliveryBaseFee, del
     return 'CRVEZAJJ';
   };
 
+  const liveErpSarsOrders = useMemo(
+    () => orders.filter(o => isLivePaystackInvoiceOrder(o) || isLiveCourierCodOrder(o)),
+    [orders]
+  );
+
   // Prepare driver invoices with structured, automated payment banking details (Thursday ERP / CSV payouts for all platform drivers)
-  const drivers = customers.filter(c => c.role === 'driver');
+  const hqMap = new Map<string, DriverHq>();
+  driverHqs.forEach((hq) => {
+    if (hq.id) hqMap.set(hq.id, hq);
+  });
+  const authorizedDriverEmails = new Set(
+    authorizedUsers
+      .filter(u => u.role === 'driver' && !u.isDriverHq && u.email)
+      .map(u => u.email.trim().toLowerCase())
+  );
+  const inHouseEmails = new Set<string>();
+  const inHouseUids = new Set<string>();
+  inHouseDrivers.forEach((d: any) => {
+    if (d?.status !== 'revoked') {
+      if (typeof d?.email === 'string' && d.email.trim()) inHouseEmails.add(d.email.trim().toLowerCase());
+      if (typeof d?.uid === 'string' && d.uid) inHouseUids.add(d.uid);
+    }
+  });
+  restaurants.forEach((r) => {
+    (r.inHouseDrivers || []).forEach((d) => {
+      const st = String(d?.status || '').toLowerCase();
+      if (st !== 'revoked' && st !== 'inactive' && typeof d?.email === 'string' && d.email.trim()) {
+        inHouseEmails.add(d.email.trim().toLowerCase());
+      }
+    });
+  });
+  driverLocations.forEach((loc: any) => {
+    const locId = loc.driverId || loc.id || '';
+    if (loc.isInHouseDriver || Boolean(loc.inHouseRestaurantId) || locId.startsWith('inhouse_')) {
+      if (locId) inHouseUids.add(locId);
+      if (typeof loc.driverEmail === 'string' && loc.driverEmail.trim()) {
+        inHouseEmails.add(loc.driverEmail.trim().toLowerCase());
+      }
+    }
+  });
+
+  const drivers = customers.filter(c => {
+    if (c.role !== 'driver' || c.isDriverHq) return false;
+    const cEmail = (c.email || '').trim().toLowerCase();
+    const cUid = c.uid || c.id || '';
+    if (
+      c.isInHouseDriver ||
+      Boolean(c.inHouseRestaurantId) ||
+      (cEmail && inHouseEmails.has(cEmail)) ||
+      (cUid && inHouseUids.has(cUid))
+    ) {
+      return false;
+    }
+    if (authorizedUsersLoaded && (!cEmail || !authorizedDriverEmails.has(cEmail))) {
+      return false;
+    }
+    return true;
+  });
   
   let globalTotalDue = 0;
   let globalUnpaidRunsCount = 0;
@@ -534,10 +608,11 @@ export default function ERPBridgePanel({ orders, customers, deliveryBaseFee, del
     globalUnpaidRunsCount += dueInfo.unpaidRunsCount;
 
     const invoiceNumber = `INV-CRV-DRV-${(driver.uid || driver.id || 'DRV').substring(0, 6).toUpperCase()}-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}`;
-    const bankName = driver.bankDetails?.bankName || driver.bankName || 'Not Provided';
-    const accountHolderName = driver.bankDetails?.accountHolderName || driver.accountHolder || driver.displayName || driver.name || 'N/A';
-    const accountNumber = driver.bankDetails?.accountNumber || driver.accountNumber || 'N/A';
-    const branchCode = driver.bankDetails?.branchCode || driver.branchCode || '051001';
+    const hqRec = driver.driverHqId ? hqMap.get(driver.driverHqId) : undefined;
+    const bankName = (hqRec?.bankName) || driver.bankDetails?.bankName || driver.bankName || 'Not Provided';
+    const accountHolderName = (hqRec?.accountHolder) || driver.bankDetails?.accountHolderName || driver.accountHolder || driver.displayName || driver.name || 'N/A';
+    const accountNumber = (hqRec?.accountNumber) || driver.bankDetails?.accountNumber || driver.accountNumber || 'N/A';
+    const branchCode = (hqRec?.branchCode) || driver.bankDetails?.branchCode || driver.branchCode || '051001';
     const accountType = driver.bankDetails?.accountType || 'Cheque / Current';
     const eftPaymentReference = `CRV-DRV-${(driver.uid || driver.id || 'DRV').substring(0, 6).toUpperCase()}`;
     const verificationStatus = (bankName !== 'Not Provided' && accountNumber !== 'N/A') 
@@ -551,6 +626,7 @@ export default function ERPBridgePanel({ orders, customers, deliveryBaseFee, del
       driverEmail: driver.email || 'N/A',
       driverPhone: driver.phoneNumber || driver.phone || 'N/A',
       vehicleType: driver.driverVehicleType || driver.vehicleType || 'car',
+      ...(driver.driverHqId ? { driverHqId: driver.driverHqId, driverHqName: hqRec?.name || driver.driverHqName || '' } : {}),
       bankingDetails: {
         bankName,
         accountHolderName,
@@ -1151,7 +1227,11 @@ export default function ERPBridgePanel({ orders, customers, deliveryBaseFee, del
       {/* Shared SARS Tax & Compliance AI Engine Panel */}
       <SarsTaxCompliancePanel
         isErpView={true}
-        orders={orders.filter(o => !o.isTestOrder && !o.isTestPayment && o.paymentMode === 'live' && o.paystackGatewayMode !== 'test' && o.status !== 'cancelled')}
+        orders={liveErpSarsOrders}
+        expenses={accountingExpenses}
+        payrollRecords={accountingPayrolls}
+        bankTxs={accountingBankTxs}
+        deliveryPricing={deliveryPricingConfig}
       />
 
       {/* API Key Value & Secret Credentials Card */}

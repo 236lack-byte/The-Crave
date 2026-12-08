@@ -1,9 +1,10 @@
-import { Order, UserProfile } from '../types';
+import { Order, UserProfile, DriverHq } from '../types';
 import {
   calculateDriverTipShare,
   calculatePlatformTipFee,
   calculatePaystackFee,
   calculateOrderDeliveryEarningsFromPricing,
+  isOrderBatched,
   DeliveryPricingConfig
 } from '../lib/payouts';
 
@@ -479,17 +480,25 @@ export interface AccountingSummary {
   periodLabel: string;
   ordersCount: number;
   
-  // Revenues (Inflows)
-  grossCustomerPayments: number;
+  // Revenues (Platform Earned Fees Only — Excludes Merchant Subaccount & Contractor Driver Pass-Throughs)
+  grossCustomerPayments: number; // Informational GMV checkout volume across live Paystack orders
   platformServiceFees: number;
-  deliveryFeesRevenue: number;
-  merchantCommissions: number;
-  platformTipFees: number;
-  totalRevenue: number;
+  deliveryFeesRevenue: number; // Strictly 5% Platform Logistics Cut (Online 5% + COD 5% + In-House >R10 5%)
+  merchantCommissions: number; // 7%-9% Standard / 5%-6.9% Owner Special + 10% Extras
+  platformTipFees: number; // Strictly 15% Platform Tip Fee
+  totalRevenue: number; // Taxable Platform Turnover (Service + Commissions + 5% Del + 15% Tip)
+
+  // Agency Pass-Through Funds (Excluded from Platform Revenue, Output VAT & Corporate Tax)
+  restaurantSubaccountPassThrough: number; // Merchant menu share + in-house delivery split via Paystack subaccounts
+  driverAgencyPassThrough: number; // Independent contractor 95% delivery + 85% tip less 5% COD offset (#2010 SARS 3616)
+  codDriverPlatformFeeRevenue: number; // 5% platform fee earned on completed COD platform-fleet deliveries
+  deliveryPromoSubsidies: number; // Platform-absorbed customer delivery discounts where driver payout > customer delivery fee
 
   // Cost of Sales & Operational Expenses
-  courierPayoutsExpense: number;
-  paystackProcessingFees: number;
+  courierPayoutsExpense: number; // Platform-borne delivery subsidies / direct manual driver expenses (excl. 95%/85% pass-through)
+  paystackProcessingFees: number; // Platform's 65% net share of Paystack fees (after 35% merchant recovery)
+  paystackGrossTotalFees: number; // Gross 2% + VAT across checkout volume before 35% merchant recovery
+  paystackRestaurantRecovery35Percent: number; // 35% Paystack fee recovered from merchant subaccount splits
   cloudRunHostingExpense: number;
   marketingExpense: number;
   salariesAndWages: number;
@@ -512,9 +521,10 @@ export interface AccountingSummary {
   netProfitAfterTax: number;
 
   // Paystack T+1 Settlement Pipeline & Cash Timing Gap
-  paystackGrossSales: number;
-  paystackEstimatedFees: number;
-  paystackNetExpected: number;
+  paystackGrossSales: number; // Gross customer checkout volume on Paystack
+  paystackPlatformGrossCollected: number; // Platform + Driver portion routed to Platform Paystack account (excl. merchant subaccounts)
+  paystackEstimatedFees: number; // Platform's net Paystack fee cost (65% share)
+  paystackNetExpected: number; // Net cash expected to settle into Platform Capitec account
   paystackDepositedInBank: number;
   paystackInTransitPipeline: number;
 
@@ -589,8 +599,164 @@ export function isLiveCourierCodOrder(o: Order): boolean {
   return o.paymentMode !== 'test' && o.paystackGatewayMode !== 'test' && o.paystackDomain !== 'test';
 }
 
+export interface PlatformOrderRevenueBreakdown {
+  grossCustomerPaid: number;
+  serviceFeeRevenue: number;
+  merchantCommissionRevenue: number;
+  platformDeliveryFeeRevenue: number;
+  platformTipFeeRevenue: number;
+  totalPlatformEarnedRevenue: number;
+  restaurantSubaccountPassThrough: number;
+  driverContractorPassThrough: number;
+  deliveryPromoSubsidyCost: number;
+  paystackTotalGatewayFee: number;
+  paystackRestaurantRecovery35: number;
+  paystackPlatformNetFee65: number;
+  platformPaystackGrossCollected: number;
+  platformNetExpectedBankSettlement: number;
+}
+
+/**
+ * Canonical single source of truth for splitting any live Paystack order into:
+ * 1) Platform Earned Taxable Revenue (Service Fees + Merchant Commissions + 5% Delivery Fees + 15% Tip Fees)
+ * 2) Restaurant Paystack Subaccount Pass-Through (Excluded from Platform Turnover & Output VAT)
+ * 3) Independent Contractor Driver Pass-Through (95% Delivery + 85% Tip -> #2010 SARS 3616, Excluded from Revenue & PAYE)
+ * 4) 65% Platform / 35% Restaurant Paystack Fee Split
+ */
+export function calculatePlatformOrderBreakdown(
+  o: Order,
+  deliveryPricing?: DeliveryPricingConfig
+): PlatformOrderRevenueBreakdown {
+  const total = Math.max(0, Number(o.totalAmount || (o as any).total || 0));
+  const delFee = Math.max(0, Number(o.deliveryFee || 0));
+  const tip = Math.max(0, Number(o.tipAmount || 0));
+  const smallOrderFee = Math.max(0, Number(o.smallOrderFee || 0));
+  const estimatedSubtotalBeforeService = Math.max(0, total - delFee - tip - smallOrderFee);
+  const serviceFeeBase =
+    o.serviceFee !== undefined
+      ? Math.max(0, Number(o.serviceFee))
+      : estimatedSubtotalBeforeService < 50
+      ? 2.70
+      : 3.00;
+  const serviceFeeRevenue = Math.round((serviceFeeBase + smallOrderFee) * 100) / 100;
+
+  const platformTipFeeRevenue = calculatePlatformTipFee(tip);
+  const driverTipShare = calculateDriverTipShare(tip);
+
+  const subtotalPaidByCustomer = Math.max(0, total - delFee - serviceFeeBase - smallOrderFee - tip);
+  const merchantCommissionRevenue =
+    o.platformCommissionFee !== undefined
+      ? Math.max(0, Math.round(Number(o.platformCommissionFee) * 100) / 100)
+      : Math.round((subtotalPaidByCustomer * (7 / 107)) * 100) / 100;
+  const restaurantOriginalFoodShare = Math.max(
+    0,
+    Math.round((subtotalPaidByCustomer - merchantCommissionRevenue) * 100) / 100
+  );
+
+  const isCollection = Boolean(o.isCollection || o.orderType === 'collection');
+  const isInHouse = o.driverType === 'in_house';
+
+  let platformDeliveryFeeRevenue = 0;
+  let driverDeliveryContractorShare = 0;
+  let restaurantInHouseDeliveryShare = 0;
+  let deliveryPromoSubsidyCost = 0;
+
+  if (!isCollection) {
+    if (isInHouse) {
+      const inHouseCut =
+        delFee > 10
+          ? Number(o.platformDeliveryFeeShare ?? Math.round(delFee * 0.05 * 100) / 100)
+          : 0;
+      platformDeliveryFeeRevenue = Math.max(0, Math.round(inHouseCut * 100) / 100);
+      restaurantInHouseDeliveryShare = Math.max(
+        0,
+        Math.round((delFee - platformDeliveryFeeRevenue) * 100) / 100
+      );
+    } else {
+      const batched = isOrderBatched(o);
+      const deliveryCalc = calculateOrderDeliveryEarningsFromPricing(o, deliveryPricing, { isBatched: batched });
+      const fivePercentCut = batched
+        ? deliveryCalc.platformFee
+        : o.platformDeliveryFeeShare !== undefined
+          ? Math.max(0, Number(o.platformDeliveryFeeShare))
+          : deliveryCalc.platformFee;
+      const netDriver95 = batched
+        ? deliveryCalc.netDelivery
+        : o.netDriverDeliveryShare !== undefined
+          ? Math.max(0, Number(o.netDriverDeliveryShare))
+          : deliveryCalc.netDelivery;
+
+      driverDeliveryContractorShare = Math.round(netDriver95 * 100) / 100;
+      const minExpectedPlatformDelShare = batched
+        ? deliveryCalc.totalPlatformDeliveryShare
+        : fivePercentCut;
+      const deliverySurplusOrCut = Math.max(
+        minExpectedPlatformDelShare,
+        Math.round((delFee - driverDeliveryContractorShare) * 100) / 100
+      );
+      platformDeliveryFeeRevenue = Math.round(deliverySurplusOrCut * 100) / 100;
+      const expectedTotalForDriverAndCut = driverDeliveryContractorShare + platformDeliveryFeeRevenue;
+      if (delFee < expectedTotalForDriverAndCut) {
+        deliveryPromoSubsidyCost = Math.round((expectedTotalForDriverAndCut - delFee) * 100) / 100;
+      }
+    }
+  }
+
+  const totalPlatformEarnedRevenue = Math.round(
+    (serviceFeeRevenue +
+      merchantCommissionRevenue +
+      platformDeliveryFeeRevenue +
+      platformTipFeeRevenue) *
+      100
+  ) / 100;
+
+  const paystackTotalGatewayFee = calculatePaystackFee(total);
+  const paystackRestaurantRecovery35 = Math.round(paystackTotalGatewayFee * 0.35 * 100) / 100;
+  const paystackPlatformNetFee65 = Math.max(
+    0,
+    Math.round((paystackTotalGatewayFee - paystackRestaurantRecovery35) * 100) / 100
+  );
+
+  const restaurantGrossShare = Math.round((restaurantOriginalFoodShare + restaurantInHouseDeliveryShare) * 100) / 100;
+  const restaurantSubaccountPassThrough = Math.max(
+    0,
+    Math.round((restaurantGrossShare - paystackRestaurantRecovery35) * 100) / 100
+  );
+
+  const driverContractorPassThrough = isCollection || isInHouse
+    ? 0
+    : Math.round((driverDeliveryContractorShare + driverTipShare) * 100) / 100;
+
+  const platformPaystackGrossCollected = Math.max(
+    0,
+    Math.round((total - restaurantSubaccountPassThrough - paystackRestaurantRecovery35) * 100) / 100
+  );
+  const platformNetExpectedBankSettlement = Math.max(
+    0,
+    Math.round((total - restaurantSubaccountPassThrough - paystackTotalGatewayFee) * 100) / 100
+  );
+
+  return {
+    grossCustomerPaid: total,
+    serviceFeeRevenue,
+    merchantCommissionRevenue,
+    platformDeliveryFeeRevenue,
+    platformTipFeeRevenue,
+    totalPlatformEarnedRevenue,
+    restaurantSubaccountPassThrough,
+    driverContractorPassThrough,
+    deliveryPromoSubsidyCost,
+    paystackTotalGatewayFee,
+    paystackRestaurantRecovery35,
+    paystackPlatformNetFee65,
+    platformPaystackGrossCollected,
+    platformNetExpectedBankSettlement,
+  };
+}
+
 /**
  * Calculates complete South African GAAP & SARS Accounting figures
+ * Unified strictly on Platform Fee Revenue (excluding Restaurant Subaccounts & Driver 95%/85% Pass-Throughs).
  */
 export function calculateAccountingData(
   orders: Order[],
@@ -614,55 +780,66 @@ export function calculateAccountingData(
   let deliveryFeesRevenue = 0;
   let merchantCommissions = 0;
   let platformTipFees = 0;
-  let onlineCourierPayoutsExpense = 0;
+  let restaurantSubaccountPassThrough = 0;
+  let onlineDriverContractorPassThrough = 0;
   let codDriverDeductions = 0;
+  let deliveryPromoSubsidies = 0;
+  let paystackGrossTotalFees = 0;
+  let paystackRestaurantRecovery35Percent = 0;
   let paystackProcessingFees = 0;
+  let paystackPlatformGrossCollected = 0;
+  let paystackNetExpected = 0;
 
   completedOrders.forEach(o => {
-    const total = Number(o.totalAmount || 0);
-    const delFee = Number(o.deliveryFee || 0);
-    const estimatedSubtotal = Math.max(0, total - delFee - Number(o.tipAmount || 0));
-    const serviceFee = o.serviceFee !== undefined ? Number(o.serviceFee) : (estimatedSubtotal < 50 ? 2.70 : 3.00);
-    const tip = Number(o.tipAmount || 0);
-    const driverTip = calculateDriverTipShare(tip);
-    const platformTipFee = calculatePlatformTipFee(tip);
-
-    grossCustomerPayments += total;
-    platformServiceFees += serviceFee;
-    if (o.driverType === 'in_house') {
-      const inHousePlatformCut = delFee > 10 ? (o.platformDeliveryFeeShare ?? Math.round(delFee * 0.05 * 100) / 100) : 0;
-      deliveryFeesRevenue += inHousePlatformCut;
-    } else {
-      deliveryFeesRevenue += delFee;
-    }
-    platformTipFees += platformTipFee;
-    
-    // Merchant commission
-    const subtotal = Math.max(0, total - delFee - serviceFee - tip);
-    const comm = o.platformCommissionFee !== undefined ? Number(o.platformCommissionFee) : (subtotal * 0.07);
-    merchantCommissions += comm;
-
-    // Platform driver earnings from Owner Portal pricing config less 5% platform fee + 85% tip
-    if (o.driverType !== 'in_house' && !o.isCollection && o.orderType !== 'collection') {
-      const deliveryCalc = calculateOrderDeliveryEarningsFromPricing(o, deliveryPricing);
-      onlineCourierPayoutsExpense += (deliveryCalc.netDelivery + driverTip);
-    }
-
-    // Paystack Ozow EFT / Capitec Pay fee (2% + R0 flat fee + 15% VAT on fee)
-    paystackProcessingFees += calculatePaystackFee(total);
+    const b = calculatePlatformOrderBreakdown(o, deliveryPricing);
+    grossCustomerPayments += b.grossCustomerPaid;
+    platformServiceFees += b.serviceFeeRevenue;
+    deliveryFeesRevenue += b.platformDeliveryFeeRevenue;
+    merchantCommissions += b.merchantCommissionRevenue;
+    platformTipFees += b.platformTipFeeRevenue;
+    restaurantSubaccountPassThrough += b.restaurantSubaccountPassThrough;
+    onlineDriverContractorPassThrough += b.driverContractorPassThrough;
+    deliveryPromoSubsidies += b.deliveryPromoSubsidyCost;
+    paystackGrossTotalFees += b.paystackTotalGatewayFee;
+    paystackRestaurantRecovery35Percent += b.paystackRestaurantRecovery35;
+    paystackProcessingFees += b.paystackPlatformNetFee65;
+    paystackPlatformGrossCollected += b.platformPaystackGrossCollected;
+    paystackNetExpected += b.platformNetExpectedBankSettlement;
   });
 
+  // Completed COD platform-fleet deliveries: driver collected full delivery cash and owes Platform 5% cut + any R5 batched base retention (deducted from Thursday EFT payout)
   completedCodFleetOrders.forEach(o => {
-    const deliveryCalc = calculateOrderDeliveryEarningsFromPricing(o, deliveryPricing);
-    codDriverDeductions += deliveryCalc.platformFee;
+    const deliveryCalc = calculateOrderDeliveryEarningsFromPricing(o, deliveryPricing, {
+      isBatched: isOrderBatched(o),
+    });
+    codDriverDeductions += deliveryCalc.totalPlatformDeliveryShare;
   });
 
-  let courierPayoutsExpense = Math.max(
+  codDriverDeductions = Math.round(codDriverDeductions * 100) / 100;
+  deliveryFeesRevenue = Math.round((deliveryFeesRevenue + codDriverDeductions) * 100) / 100;
+  platformServiceFees = Math.round(platformServiceFees * 100) / 100;
+  merchantCommissions = Math.round(merchantCommissions * 100) / 100;
+  platformTipFees = Math.round(platformTipFees * 100) / 100;
+  restaurantSubaccountPassThrough = Math.round(restaurantSubaccountPassThrough * 100) / 100;
+  deliveryPromoSubsidies = Math.round(deliveryPromoSubsidies * 100) / 100;
+  paystackGrossTotalFees = Math.round(paystackGrossTotalFees * 100) / 100;
+  paystackRestaurantRecovery35Percent = Math.round(paystackRestaurantRecovery35Percent * 100) / 100;
+  paystackProcessingFees = Math.round(paystackProcessingFees * 100) / 100;
+  paystackPlatformGrossCollected = Math.round(paystackPlatformGrossCollected * 100) / 100;
+  paystackNetExpected = Math.max(0, Math.round(paystackNetExpected * 100) / 100);
+
+  // Independent Contractor Driver Pass-Through liability (#2010 SARS 3616): 95% online delivery + 85% tips less 5% COD fees owed
+  const driverAgencyPassThrough = Math.max(
     0,
-    Math.round((onlineCourierPayoutsExpense - codDriverDeductions) * 100) / 100
+    Math.round((onlineDriverContractorPassThrough - codDriverDeductions) * 100) / 100
   );
 
-  const totalRevenue = platformServiceFees + deliveryFeesRevenue + merchantCommissions + platformTipFees;
+  // Courier expense in P&L ONLY reflects actual platform-borne subsidies or manual cash driver payouts (NEVER the 95%/85% contractor pass-through)
+  let courierPayoutsExpense = deliveryPromoSubsidies;
+
+  const totalRevenue = Math.round(
+    (platformServiceFees + deliveryFeesRevenue + merchantCommissions + platformTipFees) * 100
+  ) / 100;
 
   // Expenses Breakdown
   let cloudRunHostingExpense = 0;
@@ -723,10 +900,10 @@ export function calculateAccountingData(
   const netProfitAfterTax = netOperatingProfitBeforeTax - estimatedCorporateTax27Percent;
 
   // Paystack T+1 Settlement Pipeline & Cash Timing Gap
-  // When customers pay via Paystack, money is held in Clearing Account #1050 until the batch payout executes
-  const paystackGrossSales = grossCustomerPayments;
-  const paystackEstimatedFees = paystackProcessingFees;
-  const paystackNetExpected = Math.max(0, Number((paystackGrossSales - paystackEstimatedFees).toFixed(2)));
+  // Only Platform Fees + Driver Contractor Pass-Through route into Platform Clearing Account #1050/#1020.
+  // Restaurant food & in-house delivery shares settle directly to Merchant Paystack Subaccounts.
+  const paystackGrossSales = Math.round(grossCustomerPayments * 100) / 100;
+  const paystackEstimatedFees = paystackProcessingFees; // Platform's 65% net fee share after 35% merchant recovery
 
   let paystackDepositedInBank = 0;
   bankTxs.forEach(bt => {
@@ -775,7 +952,7 @@ export function calculateAccountingData(
   }
 
   const startingCash = overrideStartingCash || 0;
-  const fleetSubcontractorEFTOutflows = courierPayoutsExpense;
+  const fleetSubcontractorEFTOutflows = driverAgencyPassThrough;
   const salariedStaffPayrollLiability = Number((salariesAndWages - payeTaxWithheld - (uifTotalDeductions / 2)).toFixed(2));
   const staffPayrollOutflows = salariedStaffPayrollLiability;
 
@@ -788,13 +965,13 @@ export function calculateAccountingData(
 
   const bankBalance = actualStatementClosingBalance;
   const sarsTaxLiabilityTotal = vatNetPayable + payeTaxWithheld + uifTotalDeductions + sdlTaxLiability + estimatedCorporateTax27Percent;
-  const accruedDriverPayouts = courierPayoutsExpense;
+  const accruedDriverPayouts = driverAgencyPassThrough;
 
   // Chart of Accounts Breakdown
   const capitecSettledBankBalance = bankBalance;
   const capitecMinRequiredReserve = 150.00; // Capitec SME minimum required balance (Account Retention Hold)
   const capitecAvailableBalance = Math.max(0, Number((bankBalance - capitecMinRequiredReserve).toFixed(2)));
-  const driverFleetPayables = accruedDriverPayouts;
+  const driverFleetPayables = driverAgencyPassThrough;
 
   const reconciliationAudit = verifyBankReconciliationEquation(
     actualStatementClosingBalance,
@@ -816,8 +993,14 @@ export function calculateAccountingData(
     merchantCommissions,
     platformTipFees,
     totalRevenue,
+    restaurantSubaccountPassThrough,
+    driverAgencyPassThrough,
+    codDriverPlatformFeeRevenue: codDriverDeductions,
+    deliveryPromoSubsidies,
     courierPayoutsExpense,
     paystackProcessingFees,
+    paystackGrossTotalFees,
+    paystackRestaurantRecovery35Percent,
     cloudRunHostingExpense,
     marketingExpense,
     salariesAndWages,
@@ -834,6 +1017,7 @@ export function calculateAccountingData(
     vatInputBankFees,
     vatInputOperating,
     paystackGrossSales,
+    paystackPlatformGrossCollected,
     paystackEstimatedFees,
     paystackNetExpected,
     paystackDepositedInBank,
@@ -932,27 +1116,33 @@ export async function exportToGoogleSheets(
 
   // Tab 1: Source Documents
   const sourceDocRows = [
-    ['THE CRAVE SOUTH AFRICA - SOURCE DOCUMENTS LOG (LIVE PAYSTACK GATEWAY ONLY)'],
+    ['THE CRAVE SOUTH AFRICA - SOURCE DOCUMENTS LOG (LIVE PAYSTACK GATEWAY ONLY • PLATFORM FEE ACCOUNTING)'],
     ['Generated At', new Date().toLocaleString('en-ZA')],
+    ['Tax Basis', 'Platform Fee Revenue ONLY (Excludes Merchant Subaccounts & Independent Contractor Driver 95%/85% Pass-Throughs)'],
     [],
-    ['Doc Type', 'Ref Number', 'Date', 'Entity / Customer / Vendor', 'Description', 'Amount (ZAR)', 'VAT (15%)', 'Status'],
-    ...liveBookOrders.map(o => [
-      'Sales Invoice',
-      `INV-CRV-${o.id.substring(0, 8).toUpperCase()}`,
-      o.createdAt ? new Date(o.createdAt).toLocaleDateString('en-ZA') : new Date().toLocaleDateString('en-ZA'),
-      o.customerName || 'Customer',
-      `Order Food Delivery (${o.items?.length || 1} items)`,
-      o.totalAmount || 0,
-      ((o.totalAmount || 0) * 0.15 / 1.15).toFixed(2),
-      (o.status || 'PAID').toUpperCase()
-    ]),
+    ['Doc Type', 'Ref Number', 'Date', 'Entity / Customer / Vendor', 'Description', 'Gross Checkout (ZAR)', 'Platform Earned Fees (ZAR)', 'Platform Output VAT (15%)', 'Status'],
+    ...liveBookOrders.map(o => {
+      const b = calculatePlatformOrderBreakdown(o);
+      return [
+        'Sales Invoice (Platform Fees)',
+        `INV-CRV-${o.id.substring(0, 8).toUpperCase()}`,
+        o.createdAt ? new Date(o.createdAt).toLocaleDateString('en-ZA') : new Date().toLocaleDateString('en-ZA'),
+        o.customerName || 'Customer',
+        `Platform Fee Share (${o.items?.length || 1} items)`,
+        b.grossCustomerPaid.toFixed(2),
+        b.totalPlatformEarnedRevenue.toFixed(2),
+        ((b.totalPlatformEarnedRevenue * 0.15) / 1.15).toFixed(2),
+        (o.status || 'PAID').toUpperCase()
+      ];
+    }),
     ...summary.expenseRecords.map(e => [
       'Purchase Receipt',
       e.referenceDoc,
       e.date,
       e.vendor,
       e.description,
-      -e.amount,
+      (-e.amount).toFixed(2),
+      (-e.amount).toFixed(2),
       e.vatAmount,
       'PAID'
     ]),
@@ -962,7 +1152,8 @@ export async function exportToGoogleSheets(
       p.paymentDate,
       p.employeeName,
       `Salary Payment (${p.jobPosition})`,
-      -p.netPay,
+      (-p.netPay).toFixed(2),
+      (-p.netPay).toFixed(2),
       0,
       p.paymentStatus
     ])
@@ -975,24 +1166,25 @@ export async function exportToGoogleSheets(
 
   // Tab 2: General Journal
   const journalRows = [
-    ['THE CRAVE SOUTH AFRICA - GENERAL JOURNAL'],
-    ['Chronological raw transaction postings (Debit = Credit)'],
+    ['THE CRAVE SOUTH AFRICA - GENERAL JOURNAL (AGENCY & FEE-ONLY ACCOUNTING)'],
+    ['Chronological raw transaction postings (Debit = Credit) • Restaurant Subaccount Splits & Driver 95%/85% Pass-Throughs Excluded from Platform Turnover'],
     [],
     ['Date', 'Ref #', 'Account Name', 'Debit (ZAR)', 'Credit (ZAR)', 'Description / Particulars'],
-    [new Date().toLocaleDateString('en-ZA'), 'GJ-001', '1010 Capitec Settled Bank Account', summary.grossCustomerPayments.toFixed(2), '', 'Total Customer Cash & Card Inflows Received'],
-    [new Date().toLocaleDateString('en-ZA'), 'GJ-001', '4000 Sales & Commission Revenue', '', summary.totalRevenue.toFixed(2), 'Revenue Earned on Orders'],
-    [new Date().toLocaleDateString('en-ZA'), 'GJ-002', '5000 Courier Payouts Expense', summary.courierPayoutsExpense.toFixed(2), '', 'Driver Earnings & Base Fare Expense'],
-    [new Date().toLocaleDateString('en-ZA'), 'GJ-002', '2010 Driver & Fleet Payables (SARS 3616)', '', summary.courierPayoutsExpense.toFixed(2), 'Liability for Driver Thursday Weekly Batch'],
+    [new Date().toLocaleDateString('en-ZA'), 'GJ-001', '1020 Paystack Clearing / 1010 Capitec Bank', (summary.totalRevenue + summary.driverAgencyPassThrough).toFixed(2), '', 'Platform Fees + Contractor Driver Agency Cash Collected (Excludes Merchant Subaccount Splits)'],
+    [new Date().toLocaleDateString('en-ZA'), 'GJ-001', '4000 Platform Earned Fee Revenue', '', summary.totalRevenue.toFixed(2), 'Service Fees (R2.70/R3) + Commissions (7-9%/5-6.9% + 10% Extras) + 5% Delivery + 15% Tips'],
+    [new Date().toLocaleDateString('en-ZA'), 'GJ-001', '2010 Driver & Fleet Payables (SARS 3616)', '', summary.driverAgencyPassThrough.toFixed(2), 'Independent Contractor Pass-Through Held for Thursday EFT (95% Del + 85% Tip less 5% COD)'],
+    [new Date().toLocaleDateString('en-ZA'), 'GJ-002', '5000 Fleet & Delivery Adjustments', summary.courierPayoutsExpense.toFixed(2), '', 'Direct Cash Fleet & Delivery Settlement Adjustments (Zero Customer Discounts)'],
+    [new Date().toLocaleDateString('en-ZA'), 'GJ-002', '1010 Capitec Settled Bank Account', '', summary.courierPayoutsExpense.toFixed(2), 'Settlement of Direct Fleet Adjustments'],
     [new Date().toLocaleDateString('en-ZA'), 'GJ-003', '5100 Google Cloud Run Hosting Expense', summary.cloudRunHostingExpense.toFixed(2), '', 'Infrastructure & Cloud Hosting Fees'],
     [new Date().toLocaleDateString('en-ZA'), 'GJ-003', '1010 Capitec Settled Bank Account', '', summary.cloudRunHostingExpense.toFixed(2), 'Payment for Google Cloud Infrastructure'],
     [new Date().toLocaleDateString('en-ZA'), 'GJ-004', '5200 Marketing Expenditure', summary.marketingExpense.toFixed(2), '', 'Ad spend & Promo marketing expenses'],
     [new Date().toLocaleDateString('en-ZA'), 'GJ-004', '1010 Capitec Settled Bank Account', '', summary.marketingExpense.toFixed(2), 'Payment for Marketing campaigns'],
-    [new Date().toLocaleDateString('en-ZA'), 'GJ-005', '5300 Salaries & Wages', summary.salariesAndWages.toFixed(2), '', 'Gross Staff Salaries'],
+    [new Date().toLocaleDateString('en-ZA'), 'GJ-005', '5300 Salaries & Wages (EMP201 Employees Only)', summary.salariesAndWages.toFixed(2), '', 'Gross Salaried Staff Payroll (Excludes Independent Contractor Drivers)'],
     [new Date().toLocaleDateString('en-ZA'), 'GJ-005', '2020 Salaried Staff Payroll (SARS EMP201)', '', summary.salariedStaffPayrollLiability.toFixed(2), 'Net Staff Salary Liability'],
     [new Date().toLocaleDateString('en-ZA'), 'GJ-005', '2100 SARS PAYE Tax Payable', '', summary.payeTaxWithheld.toFixed(2), 'Employee Tax Withheld for SARS'],
     [new Date().toLocaleDateString('en-ZA'), 'GJ-005', '2150 SARS UIF Payable', '', summary.uifTotalDeductions.toFixed(2), 'UIF Employee & Employer Deductions'],
-    [new Date().toLocaleDateString('en-ZA'), 'GJ-006', '6010 Bank & Speedpoint Processing Fees', summary.bankSpeedpointFees.toFixed(2), '', 'Capitec Bank & Paystack Charges'],
-    [new Date().toLocaleDateString('en-ZA'), 'GJ-006', '1010 Capitec Settled Bank Account', '', summary.bankSpeedpointFees.toFixed(2), 'Bank Fees Deducted from Account']
+    [new Date().toLocaleDateString('en-ZA'), 'GJ-006', '6010 Bank & Paystack Processing Fees (65% Platform Net)', summary.bankSpeedpointFees.toFixed(2), '', 'Platform 65% Paystack Net Cost (after 35% Merchant Recovery) + Capitec Bank Fees'],
+    [new Date().toLocaleDateString('en-ZA'), 'GJ-006', '1010 Capitec Settled Bank Account', '', summary.bankSpeedpointFees.toFixed(2), 'Bank & Gateway Fees Deducted']
   ];
 
   valueRanges.push({
@@ -1005,16 +1197,20 @@ export async function exportToGoogleSheets(
     ['THE CRAVE SOUTH AFRICA - CASH RECEIPTS & PAYMENTS JOURNALS'],
     [],
     ['--- CASH RECEIPTS JOURNAL (INFLOWS) ---'],
-    ['Date', 'Ref #', 'Source', 'Gross Amount (ZAR)', 'Service Fee (ZAR)', 'Delivery Fee (ZAR)', 'Paystack Ref'],
-    ...liveBookOrders.map(o => [
-      o.createdAt ? new Date(o.createdAt).toLocaleDateString('en-ZA') : new Date().toLocaleDateString('en-ZA'),
-      `CRJ-${o.id.substring(0, 6)}`,
-      o.customerName || 'Customer',
-      o.totalAmount || 0,
-      o.serviceFee !== undefined ? o.serviceFee : (((o.totalAmount || 0) - (o.deliveryFee || 0)) < 50 ? 2.70 : 3.00),
-      o.deliveryFee || 0,
-      o.paystackReference || 'PS-LIVE'
-    ]),
+    ['Date', 'Ref #', 'Source', 'Gross Checkout (ZAR)', 'Platform Service Fee (ZAR)', 'Platform 5% Delivery Fee (ZAR)', 'Platform Earned Revenue (ZAR)', 'Paystack Ref'],
+    ...liveBookOrders.map(o => {
+      const b = calculatePlatformOrderBreakdown(o);
+      return [
+        o.createdAt ? new Date(o.createdAt).toLocaleDateString('en-ZA') : new Date().toLocaleDateString('en-ZA'),
+        `CRJ-${o.id.substring(0, 6)}`,
+        o.customerName || 'Customer',
+        b.grossCustomerPaid.toFixed(2),
+        b.serviceFeeRevenue.toFixed(2),
+        b.platformDeliveryFeeRevenue.toFixed(2),
+        b.totalPlatformEarnedRevenue.toFixed(2),
+        o.paystackReference || 'PS-LIVE'
+      ];
+    }),
     [],
     ['--- CASH PAYMENTS JOURNAL (OUTFLOWS) ---'],
     ['Date', 'Ref #', 'Payee / Vendor', 'Category', 'Description', 'Amount Paid (ZAR)', 'Payment Ref'],
@@ -1049,19 +1245,19 @@ export async function exportToGoogleSheets(
     [],
     ['Account Code', 'Account Title', 'Type', 'Debit Balance (ZAR)', 'Credit Balance (ZAR)', 'Net Balance (ZAR)'],
     ['1010', 'Capitec Settled Bank Account', 'Current Asset', summary.capitecSettledBankBalance > 0 ? summary.capitecSettledBankBalance.toFixed(2) : '0.00', summary.capitecSettledBankBalance < 0 ? Math.abs(summary.capitecSettledBankBalance).toFixed(2) : '0.00', summary.capitecSettledBankBalance.toFixed(2)],
-    ['1020', 'Paystack Undeposited Clearing Account', 'Current Asset', summary.paystackUndepositedClearing.toFixed(2), '0.00', summary.paystackUndepositedClearing.toFixed(2)],
-    ['2010', 'Driver & Fleet Payables (SARS 3616)', 'Current Liability', '0.00', summary.driverFleetPayables.toFixed(2), (-summary.driverFleetPayables).toFixed(2)],
+    ['1020', 'Paystack Undeposited Clearing Account (Platform + Driver)', 'Current Asset', summary.paystackUndepositedClearing.toFixed(2), '0.00', summary.paystackUndepositedClearing.toFixed(2)],
+    ['2010', 'Driver & Fleet Payables (SARS 3616 Contractor Pass-Through)', 'Current Liability', '0.00', summary.driverFleetPayables.toFixed(2), (-summary.driverFleetPayables).toFixed(2)],
     ['2020', 'Salaried Staff Payroll (SARS EMP201)', 'Current Liability', '0.00', summary.salariedStaffPayrollLiability.toFixed(2), (-summary.salariedStaffPayrollLiability).toFixed(2)],
-    ['2100', 'SARS PAYE Tax Payable', 'Current Liability', '0.00', summary.payeTaxWithheld.toFixed(2), (-summary.payeTaxWithheld).toFixed(2)],
-    ['2150', 'SARS UIF Payable (2%)', 'Current Liability', '0.00', summary.uifTotalDeductions.toFixed(2), (-summary.uifTotalDeductions).toFixed(2)],
-    ['2200', 'SARS VAT Net Payable (15%)', 'Current Liability', '0.00', summary.vatNetPayable.toFixed(2), (-summary.vatNetPayable).toFixed(2)],
+    ['2100', 'SARS PAYE Tax Payable (Salaried Staff Only)', 'Current Liability', '0.00', summary.payeTaxWithheld.toFixed(2), (-summary.payeTaxWithheld).toFixed(2)],
+    ['2150', 'SARS UIF Payable (2% Salaried Staff Only)', 'Current Liability', '0.00', summary.uifTotalDeductions.toFixed(2), (-summary.uifTotalDeductions).toFixed(2)],
+    ['2200', 'SARS VAT Net Payable (15% on Platform Fees Only)', 'Current Liability', '0.00', summary.vatNetPayable.toFixed(2), (-summary.vatNetPayable).toFixed(2)],
     ['3000', 'Owner Equity / Retained Earnings', 'Equity', '0.00', summary.retainedEarnings.toFixed(2), summary.retainedEarnings.toFixed(2)],
-    ['4000', 'Sales & Commission Revenue', 'Revenue', '0.00', summary.totalRevenue.toFixed(2), summary.totalRevenue.toFixed(2)],
-    ['5000', 'Courier Payouts Expense', 'Expense', summary.courierPayoutsExpense.toFixed(2), '0.00', summary.courierPayoutsExpense.toFixed(2)],
+    ['4000', 'Platform Earned Fee Revenue (Service, Comm, 5% Del, 15% Tip)', 'Revenue', '0.00', summary.totalRevenue.toFixed(2), summary.totalRevenue.toFixed(2)],
+    ['5000', 'Delivery Promo Subsidies & Direct Fleet Costs', 'Expense', summary.courierPayoutsExpense.toFixed(2), '0.00', summary.courierPayoutsExpense.toFixed(2)],
     ['5100', 'Google Cloud Run Hosting Expense', 'Expense', summary.cloudRunHostingExpense.toFixed(2), '0.00', summary.cloudRunHostingExpense.toFixed(2)],
     ['5200', 'Marketing & Promo Expenditure', 'Expense', summary.marketingExpense.toFixed(2), '0.00', summary.marketingExpense.toFixed(2)],
-    ['5300', 'Salaries & Staff Wages', 'Expense', summary.salariesAndWages.toFixed(2), '0.00', summary.salariesAndWages.toFixed(2)],
-    ['6010', 'Bank & Speedpoint Processing Fees', 'Operational Expense', summary.bankSpeedpointFees.toFixed(2), '0.00', summary.bankSpeedpointFees.toFixed(2)]
+    ['5300', 'Salaries & Staff Wages (Employees Only)', 'Expense', summary.salariesAndWages.toFixed(2), '0.00', summary.salariesAndWages.toFixed(2)],
+    ['6010', 'Bank & Paystack Processing Fees (65% Platform Net)', 'Operational Expense', summary.bankSpeedpointFees.toFixed(2), '0.00', summary.bankSpeedpointFees.toFixed(2)]
   ];
 
   valueRanges.push({
@@ -1086,12 +1282,12 @@ export async function exportToGoogleSheets(
     ['2150', 'SARS UIF Liability', '0.00', summary.uifTotalDeductions.toFixed(2)],
     ['2200', 'SARS Net VAT Liability', '0.00', summary.vatNetPayable.toFixed(2)],
     ['3000', 'Retained Earnings', '0.00', summary.retainedEarnings.toFixed(2)],
-    ['4000', 'Platform Revenue & Commissions', '0.00', summary.totalRevenue.toFixed(2)],
-    ['5000', 'Courier Expenses', summary.courierPayoutsExpense.toFixed(2), '0.00'],
+    ['4000', 'Platform Earned Fees & Commissions', '0.00', summary.totalRevenue.toFixed(2)],
+    ['5000', 'Delivery Promo Subsidies & Fleet Costs', summary.courierPayoutsExpense.toFixed(2), '0.00'],
     ['5100', 'Google Cloud Run Hosting', summary.cloudRunHostingExpense.toFixed(2), '0.00'],
     ['5200', 'Marketing Expenses', summary.marketingExpense.toFixed(2), '0.00'],
     ['5300', 'Salaries & Wages', summary.salariesAndWages.toFixed(2), '0.00'],
-    ['6010', 'Bank & Speedpoint Processing Fees', summary.bankSpeedpointFees.toFixed(2), '0.00'],
+    ['6010', 'Bank & Paystack Fees (65% Platform Net)', summary.bankSpeedpointFees.toFixed(2), '0.00'],
     [],
     ['TOTALS', 'ACCOUNTING BALANCE VERIFICATION', totalDebits.toFixed(2), totalCredits.toFixed(2)],
     ['RECONCILIATION EQUATION VARIANCE (ZAR)', `${summary.reconciliationAudit.varianceZAR.toFixed(2)} ZAR (${summary.reconciliationAudit.isBalanced ? 'EXACT MATCH 0.00 ZAR' : 'AUDIT VARIANCE DETECTED'})`, '', '']
@@ -1106,23 +1302,28 @@ export async function exportToGoogleSheets(
   const pnlRows = [
     ['THE CRAVE SOUTH AFRICA - STATEMENT OF COMPREHENSIVE INCOME (P&L)'],
     ['For the Period Ended', new Date().toLocaleDateString('en-ZA')],
+    ['Accounting Basis', 'Platform Fee Revenue Only (Excludes Merchant Subaccount Splits & Driver 95%/85% Contractor Pass-Throughs)'],
     [],
-    ['REVENUE', 'AMOUNT (ZAR)'],
-    ['Platform Service Fees Revenue', summary.platformServiceFees.toFixed(2)],
-    ['Delivery Fees Revenue', summary.deliveryFeesRevenue.toFixed(2)],
-    ['Merchant Commission Revenue (15%)', summary.merchantCommissions.toFixed(2)],
+    ['PLATFORM EARNED REVENUE', 'AMOUNT (ZAR)'],
+    ['Platform Service Fees (R2.70 <R50 / R3.00 R50+)', summary.platformServiceFees.toFixed(2)],
+    ['Platform 5% Delivery Fees (Online, COD & In-House >R10)', summary.deliveryFeesRevenue.toFixed(2)],
+    ['Merchant Commission Revenue (7%-9% / 5%-6.9% Owner Tier + 10% Extras)', summary.merchantCommissions.toFixed(2)],
     ['Platform Tip Fees Revenue (15%)', summary.platformTipFees.toFixed(2)],
-    ['GROSS REVENUE', summary.totalRevenue.toFixed(2)],
+    ['TOTAL TAXABLE PLATFORM REVENUE', summary.totalRevenue.toFixed(2)],
     [],
-    ['LESS: COST OF SALES', ''],
-    ['Courier Base Fare & 85% Tip Payouts', (-summary.courierPayoutsExpense).toFixed(2)],
+    ['AGENCY PASS-THROUGH FUNDS (NON-TAXABLE MEMO)', 'AMOUNT (ZAR)'],
+    ['Restaurant Paystack Subaccount Pass-Through (Excluded)', summary.restaurantSubaccountPassThrough.toFixed(2)],
+    ['Independent Contractor Driver Earnings (#2010 SARS 3616: 95% Del + 85% Tip - 5% COD)', summary.driverAgencyPassThrough.toFixed(2)],
+    [],
+    ['LESS: DIRECT DELIVERY PROMO SUBSIDIES', ''],
+    ['Platform-Funded Delivery Fee Discounts & Direct Costs', (-summary.courierPayoutsExpense).toFixed(2)],
     ['GROSS PROFIT', summary.grossProfit.toFixed(2)],
     [],
     ['LESS: OPERATING EXPENSES', ''],
     ['Google Cloud Run Hosting & Infrastructure', (-summary.cloudRunHostingExpense).toFixed(2)],
     ['Marketing & Brand Promotion', (-summary.marketingExpense).toFixed(2)],
-    ['Salaries, Staff Wages & Allowances', (-summary.salariesAndWages).toFixed(2)],
-    ['Bank & Speedpoint Processing Fees (#6010)', (-summary.bankSpeedpointFees).toFixed(2)],
+    ['Salaries, Staff Wages & Allowances (EMP201 Employees Only)', (-summary.salariesAndWages).toFixed(2)],
+    ['Paystack (65% Platform Net) & Capitec Bank Fees (#6010)', (-summary.bankSpeedpointFees).toFixed(2)],
     ['Other General Operational Expenses', (-summary.otherExpenses).toFixed(2)],
     ['TOTAL OPERATING EXPENSES', (-summary.totalExpenses + summary.courierPayoutsExpense).toFixed(2)],
     [],
@@ -1148,12 +1349,12 @@ export async function exportToGoogleSheets(
     ['ASSETS', 'AMOUNT (ZAR)'],
     ['Current Assets:', ''],
     ['  1010 Capitec Settled Bank Account', summary.capitecSettledBankBalance.toFixed(2)],
-    ['  1020 Paystack Undeposited Clearing Account (T+1)', summary.paystackUndepositedClearing.toFixed(2)],
+    ['  1020 Paystack Undeposited Clearing Account (T+1 Platform & Driver)', summary.paystackUndepositedClearing.toFixed(2)],
     ['TOTAL ASSETS', totalAssets.toFixed(2)],
     [],
     ['LIABILITIES', 'AMOUNT (ZAR)'],
     ['Current Liabilities:', ''],
-    ['  2010 Driver & Fleet Payables (SARS 3616)', summary.driverFleetPayables.toFixed(2)],
+    ['  2010 Driver & Fleet Payables (SARS 3616 Contractor Pass-Through)', summary.driverFleetPayables.toFixed(2)],
     ['  2020 Salaried Staff Payroll (SARS EMP201)', summary.salariedStaffPayrollLiability.toFixed(2)],
     ['  2100 SARS PAYE Tax Payable', summary.payeTaxWithheld.toFixed(2)],
     ['  2150 SARS UIF Payable', summary.uifTotalDeductions.toFixed(2)],
@@ -1179,8 +1380,9 @@ export async function exportToGoogleSheets(
     ['Company:', 'The Crave Marketplace (Pty) Ltd'],
     ['SARS Tax Ref:', '9012345678'],
     ['Generated Date:', new Date().toLocaleDateString('en-ZA')],
+    ['Statutory Basis:', 'Taxed strictly on Platform Fees (Service + Commissions + 5% Delivery + 15% Tips). Restaurant subaccount payouts & independent contractor driver 95%/85% payouts are excluded.'],
     [],
-    ['--- SARS EMP201 RETURN (PAYROLL TAXES) ---'],
+    ['--- SARS EMP201 RETURN (SALARIED EMPLOYEES ONLY • EXCLUDES SARS 3616 DRIVERS) ---'],
     ['Code', 'Description', 'Amount (ZAR)'],
     ['4018', 'PAYE (Employees Income Tax Withheld)', summary.payeTaxWithheld.toFixed(2)],
     ['4141', 'UIF Employee Contribution (1%)', (summary.uifTotalDeductions / 2).toFixed(2)],
@@ -1188,14 +1390,15 @@ export async function exportToGoogleSheets(
     ['4120', 'Skills Development Levy (SDL 1%)', summary.sdlTaxLiability.toFixed(2)],
     ['TOTAL EMP201 PAYABLE TO SARS', (summary.payeTaxWithheld + summary.uifTotalDeductions + summary.sdlTaxLiability).toFixed(2)],
     [],
-    ['--- SARS VAT201 RETURN (VALUE ADDED TAX @ 15%) ---'],
+    ['--- SARS VAT201 RETURN (VALUE ADDED TAX @ 15% ON PLATFORM FEES) ---'],
     ['Code', 'Description', 'Amount (ZAR)'],
-    ['Standard Rate Output VAT (15% on Revenue)', summary.vatOutput15Percent.toFixed(2)],
+    ['Taxable Platform Fee Turnover (Incl VAT)', summary.totalRevenue.toFixed(2)],
+    ['Standard Rate Output VAT (15% on Platform Fees Only)', summary.vatOutput15Percent.toFixed(2)],
     ['Less: Input VAT (15% on Operating Expenses)', (-summary.vatInput15Percent).toFixed(2)],
     ['NET VAT PAYABLE TO SARS', summary.vatNetPayable.toFixed(2)],
     [],
     ['--- SARS ITR14 CORPORATE INCOME TAX (27%) ---'],
-    ['Taxable Net Operating Income', summary.netOperatingProfitBeforeTax.toFixed(2)],
+    ['Taxable Net Operating Income (Platform Fees Less OpEx)', summary.netOperatingProfitBeforeTax.toFixed(2)],
     ['Corporate Tax Rate', '27.0%'],
     ['ESTIMATED CORPORATE TAX LIABILITY', summary.estimatedCorporateTax27Percent.toFixed(2)]
   ];
@@ -1287,11 +1490,24 @@ export function generateCapitecBatchPaymentCsv(
   payrolls: PayrollRecord[],
   expenses: ExpenseRecord[],
   customers?: UserProfile[],
-  deliveryPricing?: DeliveryPricingConfig
+  deliveryPricing?: DeliveryPricingConfig,
+  driverHqs?: DriverHq[],
+  rosterFilter?: {
+    authorizedDriverEmails?: Set<string>;
+    inHouseEmails?: Set<string>;
+    inHouseUids?: Set<string>;
+  }
 ): string {
   const rows: string[][] = [
     ['Beneficiary Name', 'Account Number', 'Branch Code', 'Account Type', 'Amount', 'Beneficiary Reference', 'My Reference', 'Notification Email']
   ];
+
+  const hqMap = new Map<string, DriverHq>();
+  if (Array.isArray(driverHqs)) {
+    driverHqs.forEach(hq => {
+      if (hq.id) hqMap.set(hq.id, hq);
+    });
+  }
 
   // Build quick lookup for driver profiles to check payout mode & banking details
   const driverProfileMap = new Map<string, UserProfile>();
@@ -1327,7 +1543,7 @@ export function generateCapitecBatchPaymentCsv(
       o.orderType !== 'collection' &&
       (isLivePaystackInvoiceOrder(o) || isLiveCourierCodOrder(o))
   );
-  const driverPayoutMap = new Map<string, { name: string; count: number; total: number; profile?: UserProfile }>();
+  const driverPayoutMap = new Map<string, { name: string; count: number; total: number; profile?: UserProfile; hq?: DriverHq }>();
   
   driverDeliveries.forEach(o => {
     const driverId = o.driverId || 'unassigned_fleet';
@@ -1335,13 +1551,28 @@ export function generateCapitecBatchPaymentCsv(
       driverProfileMap.get(driverId) ||
       (driverId.includes('@') ? driverProfileMap.get(driverId.trim().toLowerCase()) : undefined);
 
-    const driverName = matchedProfile?.accountHolder || matchedProfile?.displayName || o.driverName || 'The Crave Courier Fleet';
+    const resolvedEmail = (matchedProfile?.email || o.driverEmail || '').trim().toLowerCase();
+    if (
+      matchedProfile?.isInHouseDriver ||
+      matchedProfile?.inHouseRestaurantId ||
+      (resolvedEmail && rosterFilter?.inHouseEmails?.has(resolvedEmail)) ||
+      (driverId && rosterFilter?.inHouseUids?.has(driverId))
+    ) {
+      return;
+    }
+    if (rosterFilter?.authorizedDriverEmails && (!resolvedEmail || !rosterFilter.authorizedDriverEmails.has(resolvedEmail))) {
+      return;
+    }
+
+    const hqId = matchedProfile?.driverHqId || o.driverHqId || undefined;
+    const hqRec = hqId ? hqMap.get(hqId) : undefined;
+    const driverName = hqRec?.accountHolder || matchedProfile?.accountHolder || matchedProfile?.displayName || o.driverName || 'The Crave Courier Fleet';
     const deliveryCalc = calculateOrderDeliveryEarningsFromPricing(o, deliveryPricing);
     const isCodOrder = o.paymentMethod === 'cod' || o.isCod === true;
     const netDelta = isCodOrder
       ? -deliveryCalc.platformFee
       : Math.round((deliveryCalc.netDelivery + calculateDriverTipShare(Number(o.tipAmount) || 0)) * 100) / 100;
-    const existing = driverPayoutMap.get(driverId) || { name: driverName, count: 0, total: 0, profile: matchedProfile };
+    const existing = driverPayoutMap.get(driverId) || { name: driverName, count: 0, total: 0, profile: matchedProfile, hq: hqRec };
     existing.count += 1;
     existing.total = Math.round((existing.total + netDelta) * 100) / 100;
     driverPayoutMap.set(driverId, existing);
@@ -1351,14 +1582,14 @@ export function generateCapitecBatchPaymentCsv(
     const netPayable = Math.max(0, Math.round(val.total * 100) / 100);
     if (netPayable > 0) {
       rows.push([
-        val.name,
-        val.profile?.accountNumber || '1055790000',
-        val.profile?.branchCode || '450105',
+        val.hq?.accountHolder || val.name,
+        val.hq?.accountNumber || val.profile?.accountNumber || '1055790000',
+        val.hq?.branchCode || val.profile?.branchCode || '450105',
         'Current',
         netPayable.toFixed(2),
         `CRAVE-DRV-${key.slice(0, 6)}`,
         `FLEET-${val.count}DELIV`,
-        val.profile?.email || 'couriers@thecrave.co.za'
+        val.profile?.email || val.hq?.adminEmail || 'couriers@thecrave.co.za'
       ]);
     }
   });
@@ -1382,19 +1613,19 @@ export function generateErpJournalEntriesCsv(
     // 2. Paystack Clearing
     [dateStr, '#1050', 'Paystack Undeposited Clearing Account', summary.paystackInTransitPipeline.toFixed(2), '0.00', 'In-Transit Unsettled Card Sales Pipeline', 'N/A', 'PENDING_PAYOUT'],
     // 3. Driver Payables
-    [dateStr, '#2010', 'Courier & Logistics Subcontractor Payables', '0.00', summary.courierPayoutsExpense.toFixed(2), 'Accrued Fleet Delivery Fares & Tips', 'N/A', 'ACCRUED'],
+    [dateStr, '#2010', 'Courier & Logistics Contractor Payables (SARS 3616)', '0.00', summary.driverFleetPayables.toFixed(2), 'Independent Contractor Pass-Through (95% Del + 85% Tip less 5% COD)', '3616', 'ACCRUED'],
     // 4. Payroll Payables
-    [dateStr, '#2020', 'Salaried Staff Payroll Payables', '0.00', summary.salariedStaffPayrollLiability.toFixed(2), 'Net Salaries Payable', 'EMP201', 'ACCRUED'],
+    [dateStr, '#2020', 'Salaried Staff Payroll Payables', '0.00', summary.salariedStaffPayrollLiability.toFixed(2), 'Net Salaries Payable (Employees Only)', 'EMP201', 'ACCRUED'],
     // 5. SARS Output VAT
-    [dateStr, '#2200', 'SARS Output VAT Payable', '0.00', summary.vatOutput15Percent.toFixed(2), '15% VAT on Platform Supplies', 'VAT201', 'ACCRUED'],
+    [dateStr, '#2200', 'SARS Output VAT Payable', '0.00', summary.vatOutput15Percent.toFixed(2), '15% VAT on Platform Fee Revenue Only', 'VAT201', 'ACCRUED'],
     // 6. SARS Input VAT
     [dateStr, '#2100', 'SARS Input VAT Claimable', summary.vatInput15Percent.toFixed(2), '0.00', '15% Input VAT Claimable on Expenses & Bank Fees', 'VAT201', 'CLAIMABLE'],
     // 7. Founder Capital
     [dateStr, '#3000', 'Shareholder Capital / Director Loan', '0.00', summary.ownerCapitalDeposits.toFixed(2), 'Director Equity Injections (L Mabuya)', 'EQUITY', 'VERIFIED'],
     // 8. Platform Revenues
-    [dateStr, '#4000', 'Platform Fees & Merchant Commissions', '0.00', summary.totalRevenue.toFixed(2), 'Food Delivery Revenue & Commissions', 'STD_15', 'EARNED'],
+    [dateStr, '#4000', 'Platform Earned Fees & Merchant Commissions', '0.00', summary.totalRevenue.toFixed(2), 'Service Fees + Commissions + 5% Delivery + 15% Tip Fees', 'STD_15', 'EARNED'],
     // 9. Bank Fees
-    [dateStr, '#6010', 'Capitec Bank Charges & Speedpoint Fees', summary.bankSpeedpointFees.toFixed(2), '0.00', 'Monthly Account Fee & Transaction Charges', 'INPUT_VAT', 'VERIFIED']
+    [dateStr, '#6010', 'Capitec Bank & Paystack Net Fees (65% Platform)', summary.bankSpeedpointFees.toFixed(2), '0.00', 'Monthly Account Fee & 65% Platform Net Gateway Charges', 'INPUT_VAT', 'VERIFIED']
   ];
 
   return rows.map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\n');

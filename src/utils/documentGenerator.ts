@@ -59,47 +59,47 @@ export const PROPOSALS: Record<'driver' | 'merchant' | 'franchise', ProposalCont
     title: "CRAVE DRIVER PARTNERSHIP PROPOSAL",
     subtitle: "Independent Logistics Contractor Onboarding & Benefit Plan",
     tier: "Standard Courier Fleet Tier",
-    targetAudience: "Motorcycle, Scooter, and Car Delivery Drivers across South Africa",
+    targetAudience: "Motorcycle, Scooter, Bicycle, and Car Delivery Drivers across South Africa",
     sections: [
       {
         heading: "1. Executive Summary & Value Proposition",
         content: [
-          "The Crave provides independent logistics contractors with a flexible, high-earning food delivery platform built specifically for the South African market. As a Crave Driver Partner, you gain full control over your working schedule while benefiting from our algorithmic batch-dispatch system designed to maximize earnings per kilometer.",
-          "Our platform eliminates hidden fee deductions, guarantees transparent weekly payouts directly into your bank account, and ensures 85% of customer tips go straight to you (with a 15% platform fee)."
+          "The Crave provides independent logistics contractors (SARS Code 3616) with a flexible, high-earning food delivery platform built specifically for the South African market. As a Crave Driver Partner, you retain full control over your working schedule while benefiting from our algorithmic batch-dispatch system designed to maximize earnings per kilometer.",
+          "Our platform guarantees transparent weekly Thursday 23:59 CAT cutoff / Friday Capitec EFT payouts: you retain 95% of Owner-configured delivery fees (subject to a 5% platform logistics fee), 85% of customer tips (subject to a 15% platform tip fee), and 0% Paystack payment gateway deductions."
         ]
       },
       {
         heading: "2. Earning Model & Driver Financial Benefits",
         content: [
-          "Driver payouts combine base delivery fees, distance-based kilometer rates, peak time surge bonuses, and batch delivery multipliers:"
+          "Driver payouts combine 95% of Owner-configured delivery fees (Base Fee up to 3.0 km — capped at R20.00/order base on batched runs, with the R5.00 base difference retained by the platform — plus Per-KM distance rates beyond 3.0 km), and 85% of customer tips:"
         ],
         bullets: [
-          "Weekly Bank Payouts: Automated clearing directly to any South African bank every week.",
-          "85% Tip Retention: 85% of customer tips are paid directly to the driver (15% platform fee applies).",
-          "Batch Order Earnings: Earn R30.00 base pay + R15.00 for every additional order batched on a single run.",
-          "Radius Protection: Perimeter algorithms restrict pickup drops within tight regional clusters (2.5 km max separation between drop-offs) so you never waste fuel."
+          "95% Delivery Fee Retention & R20 Batched Base: Drivers earn 95% of every Owner-configured single-order delivery fee (5% platform logistics fee). On batched runs, the driver base fee is capped at R20.00 per order (95% net = R19.00 + 95% of extra km), with the R5.00 base difference going directly to the platform. For Cash-on-Delivery (COD) platform-fleet orders, you collect 100% of the customer delivery fee in cash and the platform share (5% logistics fee + any R5.00/order batched base retention) is offset against your next Thursday EFT settlement.",
+          "85% Tip Retention: 85% of customer tips are paid directly to the driver (15% platform tip fee applies); Paystack gateway fees are 0% for drivers.",
+          "Weekly Thursday Cutoff / Friday EFT Payouts: Automated clearing directly to your South African bank account every Friday for trips settled up to Thursday 23:59 CAT.",
+          "Radius & Bicycle Protection: Perimeter algorithms restrict pickup drops within tight regional clusters (2.5 km max separation between drop-offs); bicycle-only orders over 3.0 km automatically escalate to motorized platform couriers."
         ],
         table: {
           headers: ["Earning Category", "Rate / Structure", "Benefit / Protection"],
           rows: [
-            ["Base Delivery Fee", "R25.00 - R35.00 base per order", "Guaranteed floor payout per trip"],
-            ["Distance Rate", "R5.00 - R7.50 / km after base", "Fair fuel & wear-and-tear coverage"],
-            ["Batch Multiplier", "R30 base + R15/extra order", "Up to 3 orders per single run"],
-            ["Customer Tips", "85% to Driver", "15% platform tip fee retained"],
-            ["Peak Surge", "1.2x - 1.5x multiplier", "Higher earnings during lunch & dinner peaks"]
+            ["Delivery Fee Share", "95% Single / R20 Batched Base", "0% Paystack fee; R20/order batched base (R5 base diff + 5% to Platform)"],
+            ["Cash-on-Delivery (COD)", "Collect 100% Cash at Door", "5% logistics fee + R5/order batched base share netted on Thursday EFT CSV"],
+            ["Batch Multi-Order Runs", "Up to 3 batched orders / run", "R20.00 base/order + extra km; 1km pickup / 2.5km drop radius"],
+            ["Customer Tips", "85% to Driver", "15% platform tip processing fee retained"],
+            ["Weekly Settlement", "Thursday 23:59 CAT Cutoff", "Friday Capitec EFT clearing directly to driver bank account"]
           ]
         }
       },
       {
-        heading: "3. Operating Freedom & Safety Features",
+        heading: "3. Operating Freedom, Contractor Status & Safety Features",
         content: [
-          "Crave drivers enjoy top-tier platform safety and operational flexibility:"
+          "Crave drivers operate strictly as independent contractors—never employees—and enjoy top-tier platform safety:"
         ],
         bullets: [
+          "Independent Contractor Tax Compliance: No PAYE, UIF, or SDL is withheld from driver payouts; contractors manage their own provisional/personal SARS obligations on net profits after fuel & vehicle expenses.",
           "Flexible Working Hours: Log in whenever you want. No mandatory shift locks or minimum hours.",
           "4-Digit Delivery PIN Verification: Every customer receives a 4-digit PIN required at handover, preventing fraudulent non-delivery claims.",
-          "In-App Support & Privacy Protection: Dedicated support team with strict customer contact privacy rules during and after delivery runs.",
-          "Vehicle Flexibility: Onboard using Motorcycles, Scooters, or Cars with valid roadworthy licenses."
+          "Vehicle Flexibility: Onboard using Motorcycles, Scooters, Bicycles (<= 3 km radius), or Cars with valid roadworthy licenses."
         ]
       },
       {
@@ -120,85 +120,83 @@ export const PROPOSALS: Record<'driver' | 'merchant' | 'franchise', ProposalCont
   },
   merchant: {
     title: "CRAVE MERCHANT PARTNER BUSINESS PROPOSAL",
-    subtitle: "Restaurant & Food Outlet Growth & Delivery Expansion Plan",
+    subtitle: "Restaurant & Food Outlet Growth, Direct Subaccount & Delivery Expansion Plan",
     tier: "Independent Merchant & Single Outlet Tier",
-    targetAudience: "Restaurants, Cafes, Bakeries, Fast Food Outlets, and Dark Kitchens",
+    targetAudience: "Restaurants, Cafes, Bakeries, Fast Food Outlets, Dark Kitchens & Informal Eateries",
     sections: [
       {
         heading: "1. Executive Summary & Partnership Vision",
         content: [
-          "The Crave Merchant Partnership empowers local food businesses to scale online ordering without sacrificing profit margins. By integrating your kitchen into our real-time ordering and delivery marketplace, you tap into thousands of active diners nearby, backed by an efficient courier fleet.",
-          "Unlike restrictive delivery marketplaces, The Crave offers transparent commission tiering, customizable kitchen preparation toggles, and direct weekly payouts."
+          "The Crave Merchant Partnership empowers local food businesses to scale online ordering while keeping 100% of their original menu food revenue (less only the agreed 35% Paystack fee share on online transactions). Commission is added transparently on top of original menu prices so your kitchen never suffers hidden margin erosion.",
+          "Online orders settle directly to your verified Paystack Subaccount, backed by automated 60-second late-payment webhook verification, duplicate multi-charge refund protection, and transparent SARS-compliant agency accounting."
         ]
       },
       {
-        heading: "2. Commission Structure & Logistics Models",
+        heading: "2. Unified Commission Structure & Logistics Models",
         content: [
-          "Choose the operational model and commission tier that aligns best with your restaurant's kitchen workflow and margin targets:"
+          "All kitchens operate under one transparent, unified commission & customer fee structure added on top of original menu item prices:"
         ],
         bullets: [
-          "Standard Independent Outlets (Platform Couriers): Basic Tier (13% Commission, 2 free ad banners/mo, R15 off R220+ basket delivery discount), Silver Tier (16% Commission, 4 free ad banners/mo, R15 off R160+), and Gold Tier (18% Commission, 10 free ad banners/mo, R15 off R120+). Orders carry the standard R10.00 customer service fee.",
-          "Independent Outlets with In-House Drivers: Operates with your own delivery personnel and custom delivery fees. Lowest Tier (5% Commission, equivalent to 13% Basic Tier visibility & 2 free ad banners/mo), Silver Tier (7% Commission, equivalent to 16% Silver Tier visibility & 4 free ad banners/mo), and Gold Tier (9% Commission, equivalent to 18% Gold Tier visibility & 10 free ad banners/mo). Orders enjoy a discounted R5.00 customer service fee.",
-          "Informal Kota Spots: 8% - 12% commission tier, operating with dedicated in-house township couriers/runners and a discounted R2.00 customer service fee (R5.00 for orders over 3km).",
-          "65/35 Payment Gateway Sharing: Online card processing fees are split 65% platform and 35% merchant across all tiers."
+          "Unified Merchant Commission Tiers: Basic Tier (7% Commission, 2 free ad banners/mo), Silver Tier (8% Commission, 4 free ad banners/mo), Gold Tier (9% Commission, 10 free ad banners/mo), and Owner Special Tier (5.0%–6.9% custom rate, 2 free ad banners/mo). Paid menu Extras & Add-ons carry a flat 10% platform markup.",
+          "Unified Customer Service Fee & Full Delivery Fees: Customers pay R2.70 on food subtotals under R50.00 or R3.00 on subtotals of R50.00+ plus full Owner-configured delivery fees (no customer delivery or batch discounts).",
+          "In-House Drivers & Bicycle Fallback: Kitchens using In-House Drivers pay 0% platform cut on delivery fees of R10.00 or less, and 5% only on delivery fees exceeding R10.00. Bicycle-only kitchens exceeding 3.0 km automatically escalate to the platform courier fleet.",
+          "65/35 Payment Gateway Sharing: Paystack gateway fees (2.0% + R0 + 15% VAT on Ozow/Capitec EFT) are split 65% Platform and 35% Restaurant across all tiers."
         ],
         table: {
-          headers: ["Operating Model / Tier", "Commission Rate", "Visibility & Ad Banners", "Customer Service Fee", "Delivery Model"],
+          headers: ["Merchant Tier", "Commission (On Top)", "Free Ad Banners", "Customer Delivery Pricing", "Service Fee"],
           rows: [
-            ["Standard Basic", "13.0%", "Baseline + 2 Free Banners/mo", "R 10.00", "Platform Courier Fleet"],
-            ["Standard Silver", "16.0%", "Enhanced + 4 Free Banners/mo", "R 10.00", "Platform Courier Fleet"],
-            ["Standard Gold", "18.0%", "Prime + 10 Free Banners/mo", "R 10.00", "Platform Courier Fleet"],
-            ["In-House Drivers Basic", "5.0%", "13% Tier Equivalent (2 Banners)", "R 5.00", "Merchant In-House Fleet"],
-            ["In-House Drivers Silver", "7.0%", "16% Tier Equivalent (4 Banners)", "R 5.00", "Merchant In-House Fleet"],
-            ["In-House Drivers Gold", "9.0%", "18% Tier Equivalent (10 Banners)", "R 5.00", "Merchant In-House Fleet"],
-            ["Informal Kota Spot", "8.0% - 12.0%", "Local Spot Placement", "R 2.00 (R 5.00 > 3km)", "Dedicated Local In-House"]
+            ["Basic Tier", "7.0% (+10% Extras)", "2 Banners / mo", "Full Delivery Fee (No Discounts)", "R2.70 (<R50) / R3.00 (>=R50)"],
+            ["Silver Tier", "8.0% (+10% Extras)", "4 Banners / mo", "Full Delivery Fee (No Discounts)", "R2.70 (<R50) / R3.00 (>=R50)"],
+            ["Gold Tier", "9.0% (+10% Extras)", "10 Banners / mo", "Full Delivery Fee (No Discounts)", "R2.70 (<R50) / R3.00 (>=R50)"],
+            ["Owner Special Tier", "5.0% - 6.9% (+10% Extras)", "2 Banners / mo", "Full Delivery Fee (No Discounts)", "R2.70 (<R50) / R3.00 (>=R50)"]
           ]
         }
       },
       {
-        heading: "3. How the Subtotal-Tiered Batching Discount Works for Merchants",
+        heading: "3. Background Order Batching & Financial Protections",
         content: [
-          "Independent restaurant partners enjoy substantial commission relief when customer orders are batched during our 5-minute checkout window, with higher discounts for larger added basket subtotals:",
-          "When additional orders are batched together onto a single courier run, your kitchen receives an automated commission discount calculated on the added order's subtotal:"
+          "Partner restaurants benefit from our synchronized 5-minute background batching engine designed to consolidate courier runs and boost fulfillment efficiency without customer-facing timers or delivery/commission discounts:",
+          "When additional orders from nearby customers are batched onto a single courier trip within the silent 5-minute background window, customers pay full delivery fees (no discounts) and drivers earn a R20.00/order batched base fee while keeping original kitchen menu earnings 100% intact."
         ],
         bullets: [
-          "1. Gold Tier (18% Base Rate): Receives a 5% discount (13.0% net) on batched orders under R250, and a maximum 9% discount (9.0% net) on high-value batched orders of R250 or more.",
-          "2. Silver Tier (16% Base Rate): Receives a 3% discount (13.0% net) on batched orders under R250, and a 6% discount (10.0% net) on batched orders of R250 or more.",
-          "3. Basic Tier (13% Base Rate): Receives a 2% discount (11.0% net) on batched orders under R250, and a 3% discount (10.0% net minimum floor) on batched orders of R250 or more.",
-          "4. Operational Profitability: Subtotal-tiered batching rewards higher kitchen volume while protecting platform net margin through courier delivery consolidation."
+          "1. Gold & Silver Priority Visibility: Higher tiers unlock prime marketplace placement and up to 10 free promotional ad banners per month.",
+          "2. Preserved Menu Margins: Because commissions (5%–9% and 10% Extras) are added on top of your original menu prices, your kitchen retains its full original food value minus only its 35% share of Paystack processing fees.",
+          "3. Paystack Subaccount Split & Duplicate Charge Protection: Food earnings route directly to your Paystack subaccount. If a customer intentionally or accidentally double-pays via late bank approvals and requests a duplicate refund, the platform logs a merchant subaccount ledger adjustment (`pendingRefundDebt`) so neither the merchant nor platform suffers net losses.",
+          "4. Independent SARS Tax Compliance: Each restaurant declares its own food sales revenue to SARS; The Crave acts solely as marketplace agent and declares only its commission, service fee, and logistics fee shares (5% cut + R5/order batched base retention)."
         ],
         table: {
-          headers: ["Merchant Tier", "Base Commission", "Batched (<R250)", "Batched (R250+)", "Max Commission Savings"],
+          headers: ["Settlement Component", "Platform Allocation", "Restaurant Allocation", "Notes"],
           rows: [
-            ["Gold Tier", "18.0%", "13.0%", "9.0%", "Up to 9.0% Commission Savings"],
-            ["Silver Tier", "16.0%", "13.0%", "10.0%", "Up to 6.0% Commission Savings"],
-            ["Basic Tier", "13.0%", "11.0%", "10.0%", "Up to 3.0% Commission Savings"]
+            ["Original Menu Food Value", "0% (Pass-through)", "100% to Merchant Subaccount", "Declared on Merchant SARS Return"],
+            ["Commission Markup (5%-9% / 10% Extras)", "100% Platform Revenue", "Added on top of menu", "Declared on Platform SARS Return"],
+            ["Paystack Gateway Fee (2% + VAT)", "65% Absorbed by Platform", "35% Deducted from Subaccount", "0% charged to Drivers"],
+            ["In-House Delivery Fee", "0% (<=R10) / 5% (>R10)", "100% (<=R10) / 95% (>R10)", "Direct merchant delivery payout"]
           ]
         }
       },
       {
-        heading: "4. Operational Advantages & Smart Batching",
+        heading: "4. Operational Advantages & Payment Recovery",
         content: [
-          "The Crave platform includes advanced merchant tools built for real-world kitchen workflows:"
+          "The Crave platform includes advanced merchant and payment resilience tools built for South African kitchens:"
         ],
         bullets: [
-          "5-Minute Smart Batch Window: Nearby customer orders from your restaurant are batched during a tight 5-minute checkout window, reducing courier congestion outside your store.",
-          "Batch Countdown Toggle: Slow-cooking restaurants (e.g. steak houses) can turn off the 5-minute checkout countdown while maintaining batch eligibility for simultaneous orders.",
+          "Automatic 60s Late Webhook Recovery: If a customer's bank approves a Paystack payment slightly after the popup window shows a failure, our server webhook verifies and places the order automatically with an Expo push alert.",
+          "Background Batching Toggle: Slow-cooking restaurants can turn off the silent 5-minute background batching window while keeping manual portal batching active.",
           "Kitchen Special Request & Allergy Alerts: Prominent allergy note banner highlights customer dietary needs directly on kitchen order tickets.",
-          "Delivery PIN Handover: Drivers verify customer 4-digit PINs at drop-off, eliminating chargeback disputes."
+          "4-Digit Delivery PIN Handover: Drivers verify customer 4-digit PINs at drop-off, eliminating chargeback disputes."
         ]
       },
       {
         heading: "5. Onboarding Requirements & Payout Terms",
         content: [
-          "Payouts are cleared weekly directly into your business bank account with itemized statements. Onboarding requires:"
+          "Online settlements route via Paystack subaccounts and weekly reconciliation statements. Onboarding requires:"
         ],
         bullets: [
           "CIPC Business Registration and Owner ID.",
           "Municipal Health & Food Safety Permit (Certificate of Acceptability).",
-          "Business Bank Account Confirmation Letter.",
+          "Business Bank Account Confirmation Letter for Paystack Subaccount setup.",
           "SARS Tax Clearance / VAT Registration (if registered).",
-          "Menu details with pricing and high-resolution food images."
+          "Original menu pricing and high-resolution food images."
         ]
       }
     ]
@@ -213,7 +211,7 @@ export const PROPOSALS: Record<'driver' | 'merchant' | 'franchise', ProposalCont
         heading: "1. Executive Summary & Enterprise Solution",
         content: [
           "The Crave Franchise Enterprise Partnership is built specifically for multi-outlet restaurant chains requiring centralized brand administration combined with localized store management. Our platform allows franchise headquarters to control unified menus, pricing models, and brand assets while empowering individual store managers with dedicated portal access.",
-          "We offer customized volume-based commission tiering, dedicated fleet allocation, and consolidated enterprise reporting across all regional branches."
+          "Franchise outlets operate seamlessly on our unified commission architecture (7% Basic, 8% Silver, 9% Gold, or 5.0%–6.9% Owner Special Corporate Tier, plus 10% on Extras) added on top of original menu prices, with direct Paystack subaccount routing per branch."
         ]
       },
       {
@@ -225,37 +223,37 @@ export const PROPOSALS: Record<'driver' | 'merchant' | 'franchise', ProposalCont
           "Headquarters Master Portal: Centralized dashboard to broadcast menu updates, promotional pricing, and brand standards across all outlets simultaneously.",
           "Individual Branch Portals: Store-level access for live order fulfillment, branch-specific prep time adjustments, and local staff management.",
           "Franchise Simulation & Audit Controls: Enterprise admins can switch into any outlet portal with 1-click to inspect real-time metrics, order queues, and performance.",
-          "Customized Enterprise Commission: Reduced corporate commission rates (10% - 16%) negotiated based on aggregate chain order volume across all locations."
+          "Unified Corporate Commission & Service Fees: Negotiated corporate commission rates (5.0%–6.9% Owner Special or 7%–9% Standard Tiers + 10% Extras) paired with unified R2.70 (<R50) / R3.00 (>=R50) customer service fees and 65/35 Paystack fee sharing."
         ],
         table: {
           headers: ["Feature Module", "Enterprise Scope", "Operational Impact"],
           rows: [
-            ["Master HQ Portal", "All Outlets & Outlets Network", "1-Click menu & price synchronization"],
+            ["Master HQ Portal", "All Outlets Network", "1-Click menu & price synchronization"],
             ["Branch Portals", "Individual Store Locations", "Autonomous kitchen order execution"],
-            ["Volume Commission", "10% - 16% Custom Tiering", "Significant corporate profitability boost"],
-            ["Consolidated Financials", "Group-wide Payout Statements", "Simplified multi-entity tax & accounting"]
+            ["Corporate Commission", "5.0% - 9.0% (+10% Extras)", "Commission added on top of original menu prices"],
+            ["Paystack Subaccounts", "Per-Branch Direct Splits", "Automated 65/35 fee split & SARS agency separation"]
           ]
         }
       },
       {
-        heading: "3. How the Batching Discount Works for Franchises",
+        heading: "3. Background Batching & Financial Reconciliation",
         content: [
-          "Franchise outlets benefit from our intelligent 5-minute checkout batching window:",
-          "When multiple customer orders placed at the same franchise location are batched into a single courier run during checkout, the store receives a 3% commission discount on batched orders (subject to a minimum platform floor of 10%)."
+          "Franchise outlets benefit from our intelligent 5-minute background batching engine and automated payment reconciliation:",
+          "Multi-order batching runs silently in the background (hidden from customers, zero customer discounts) to consolidate deliveries within tight regional radii while routing the R5.00/order batched base retention to the platform."
         ],
         bullets: [
-          "1. Tier Rate & 3% Batch Discount: Franchise outlets operate on a negotiated corporate rate between 10% and 16% (e.g. 12% or 13%). When orders are batched together, the commission rate automatically drops by 3% (e.g. from 13% down to 10%, or 12% down to 10%).",
-          "2. 10% Minimum Floor Cap: The minimum platform commission floor for any merchant is 10%. Outlets already at the 10% base rate remain at 10%, while still enjoying unified kitchen dispatch efficiency and customer delivery discounts.",
-          "3. Platform & Franchise Mutual Profitability: Multi-order batching reduces courier dispatch costs per order from ~R25-R30 down to ~R15-R20 per order. This operational saving easily covers the 3% merchant discount, ensuring both the franchise partner and The Crave platform maximize net profitability.",
-          "4. Customer Benefits: Customers ordering from franchise outlets receive a R15.00 delivery discount on R280+ orders (or R5.00 discount on R120+ orders)."
+          "1. Unified Transparent Pricing: Customers pay unified R2.70 (<R50) / R3.00 (>=R50) service fees and full delivery fees across all franchise outlets with zero promotional or batch delivery fee discounts.",
+          "2. 65% Platform / 35% Branch Paystack Split: Every branch pays only 35% of Paystack gateway costs (2.0% + VAT on Ozow/Capitec) while Drivers pay 0%.",
+          "3. Duplicate Charge & Ledger Protection: Automated 60-second late Paystack webhook verification detects multi-charge duplicates and safeguards branch settlements via transparent `pendingRefundDebt` ledger offsets when duplicates are refunded.",
+          "4. Consolidated Agency Tax Reporting: Branch food settlements are strictly separated from platform fees so both Franchise HQ and The Crave file clean, accurate SARS VAT & Income Tax returns."
         ],
         table: {
-          headers: ["Franchise Base Rate", "Batched Order Rate", "Merchant Savings", "Customer Delivery Discount"],
+          headers: ["Franchise Tier", "Commission (On Top)", "Free Ad Banners", "Customer Delivery Pricing"],
           rows: [
-            ["16% Corporate Tier", "13% Batched Rate", "3% Commission Discount", "R15 Off R280+ (or R5 Off R120+)"],
-            ["13% Standard Franchise", "10% Batched Rate (Floor)", "3% Commission Discount", "R15 Off R280+ (or R5 Off R120+)"],
-            ["12% High Volume Tier", "10% Batched Rate (Floor Cap)", "2% Commission Discount", "R15 Off R280+ (or R5 Off R120+)"],
-            ["10% Master Anchor Tier", "10% Platform Floor", "Maximum Corporate Base Rate", "R15 Off R280+ (or R5 Off R120+)"]
+            ["Owner Special Corporate", "5.0% - 6.9% (+10% Extras)", "2 Banners / mo", "Full Delivery Fee (No Discounts)"],
+            ["Franchise Basic Tier", "7.0% (+10% Extras)", "2 Banners / mo", "Full Delivery Fee (No Discounts)"],
+            ["Franchise Silver Tier", "8.0% (+10% Extras)", "4 Banners / mo", "Full Delivery Fee (No Discounts)"],
+            ["Franchise Gold Tier", "9.0% (+10% Extras)", "10 Banners / mo", "Full Delivery Fee (No Discounts)"]
           ]
         }
       },
@@ -279,7 +277,7 @@ export const PROPOSALS: Record<'driver' | 'merchant' | 'franchise', ProposalCont
         bullets: [
           "Master Franchise Agreement / CIPC Corporate Registration.",
           "Branch Location Directory with addresses and health permits.",
-          "Corporate Bank Account Details for group settlements or branch-by-branch payout routing.",
+          "Corporate / Branch Bank Account Details for Paystack Subaccount routing.",
           "SARS Tax Compliance Certificates."
         ]
       }
@@ -289,87 +287,89 @@ export const PROPOSALS: Record<'driver' | 'merchant' | 'franchise', ProposalCont
 
 export const ADMIN_BUSINESS_PLAN = {
   title: "THE CRAVE - COMPREHENSIVE BUSINESS PLAN & MARKETPLACE BUSINESS MODEL",
-  subtitle: "Strategic Blueprint, Unit Economics, Algorithmic Logistics & Financial Model",
-  version: "v2026.1 - Official Executive Documentation",
+  subtitle: "Strategic Blueprint, Fee-Only Unit Economics, Algorithmic Logistics & SARS Agency Model",
+  version: "v2026.2 - Official Executive Documentation",
   sections: [
     {
       heading: "1. Executive Summary & Company Profile",
       content: [
-        "The Crave is a high-efficiency food delivery marketplace and logistics engine operating in South Africa. The platform connects hungry diners with local restaurants, dark kitchens, and franchise chains through an intelligent courier dispatch network.",
-        "By combining a structured merchant commission tier architecture (Franchise 10%-16%, Independent 13%/16%/18%, Informal Kota Spots 8%-12%), 65% platform / 35% restaurant payment gateway fee sharing, a 5-minute checkout batching window, 85% tip retention for couriers (15% platform fee), and delivery PIN verification, The Crave solves the margin compression and delivery delay problems that plague traditional food delivery apps."
+        "The Crave is a fee-only food delivery marketplace and logistics coordination platform operating in South Africa. The platform connects diners with local restaurants, dark kitchens, informal eateries, and franchise chains through an independent contractor courier fleet.",
+        "By combining unified merchant commission tiers added on top of original menu prices (7% Basic, 8% Silver, 9% Gold, 5%–6.9% Owner Special, plus 10% Extras), unified customer service fees (R2.70 < R50 / R3.00 >= R50), a 5% platform logistics fee on delivery (95% retained by drivers), a 15% tip processing fee (85% to drivers), and 65% platform / 35% restaurant Paystack fee sharing, The Crave eliminates legacy 25%–35% aggregator commissions while maintaining high-margin platform sustainability."
       ]
     },
     {
       heading: "2. Target Market & Competitive Landscape",
       content: [
-        "The South African online food delivery sector is experiencing rapid expansion driven by mobile adoption and urban urbanization. The Crave targets three core stakeholder segments:"
+        "The South African online food delivery sector continues expanding across metropolitan and township nodes. The Crave serves three aligned stakeholder segments:"
       ],
       bullets: [
-        "Consumers (Diners): Urban professionals, families, and students seeking fast meal delivery with lower delivery fees achieved through smart batch discounts.",
-        "Merchants (Restaurants, Franchises & Informal Spots): Local eateries, multi-branch franchise chains (10%-16%), independent restaurants (13%-18%), and informal spots (8%-12%) looking for fair commission rates and kitchen control.",
-        "Couriers (Drivers): Independent drivers, motorbikes, and scooter operators seeking flexible, transparent earnings with 85% tip retention (15% platform fee) and weekly bank payouts."
+        "Consumers (Diners): Pay transparent R2.70 / R3.00 service fees and full Owner-configured delivery fees without hidden menu cuts or discount timers.",
+        "Merchants (Restaurants, Franchises & Informal Kitchens): Retain 100% of original menu value (less 35% Paystack fee share on online orders) across unified 5%–9% tiers (+10% Extras) via direct Paystack subaccount settlements.",
+        "Couriers (Independent Contractors - SARS 3616): Earn 95% of Owner-configured single-order delivery fees (or 95% of a R20.00/order batched base fee + extra distance pay, with the R5.00 base difference going to the platform) and 85% of customer tips with 0% Paystack fee deductions and weekly Thursday cutoff / Friday Capitec EFT payouts."
       ]
     },
     {
-      heading: "3. Marketplace Business & Revenue Model",
+      heading: "3. Marketplace Fee-Only Revenue & Agency Accounting Model",
       content: [
-        "The Crave generates revenue through three core, predictable revenue streams:"
+        "Under Principal vs. Agency accounting rules (and SARS VAT / Corporate Income Tax principles), The Crave does NOT recognize restaurant food sales or independent contractor driver earnings as platform turnover. Earned platform revenue consists strictly of four platform fee streams:"
       ],
       bullets: [
-        "1. Merchant Commission Tiers: Structured Franchise (10%-16%), Independent (13% Basic, 16% Silver, 18% Gold), and Informal Kota Spot (8%-12%) options with 65% platform / 35% restaurant payment gateway fee sharing.",
-        "2. Customer Delivery Fees: Distance-based customer delivery fees calibrated at R15.00 base fee for up to 3.0km + R6.00/km for extra distance beyond 3km.",
-        "3. Batch Cost Optimization Margin: Unbatched single orders pay driver base payouts of R25.00 (small) or R30.00 (large), maintaining positive net platform profit. Smart batching groups up to 3 orders onto a single driver run (R30 base + R15 per extra order), reducing driver pay per order to R20.00 - R22.50 for expanded profit margins."
+        "1. Merchant Commission Markup: Added on top of original menu prices — 7% Basic, 8% Silver, 9% Gold, or 5.0%–6.9% Owner Special, plus 10% on menu Extras/Add-ons.",
+        "2. Customer Service Fees: R2.70 on baskets under R50.00 or R3.00 on baskets R50.00+ (plus any small-order fee), applied uniformly across delivery and collection orders.",
+        "3. Logistics & Batched Base Retention: 5% platform logistics fee on platform-fleet delivery fees plus the R5.00/order batched base difference when drivers earn the R20.00 batched base fee (including COD fees netted against Thursday EFT CSV payouts), and 5% on in-house delivery fees exceeding R10.00 (0% if <= R10.00).",
+        "4. Tip Processing Fee: 15% platform fee on digital customer tips (85% paid directly to the independent contractor driver)."
       ],
       table: {
-        headers: ["Revenue Stream", "Pricing / Rate Mechanism", "Margin Impact"],
+        headers: ["Revenue / Pass-Through Stream", "Platform Share", "Agency Pass-Through (Excluded from SARS Turnover)"],
         rows: [
-          ["Merchant Commission", "Franchise (10-16%), Ind. (13-18%), Kota (8-12%)", "Core platform revenue (8-18% of GMV)"],
-          ["Delivery Fee", "Distance-based (R15 base + R6/km > 3km)", "Pass-through courier cost offset"],
-          ["Batch Optimization", "R30 + R15/extra vs single R25-R30 runs", "Substantial operational cost reduction"]
+          ["Original Menu Food Value", "0% (Direct Subaccount / COD)", "100% to Merchant (Merchant declares to SARS)"],
+          ["Commission & Extras Markup", "5%-9% Menu + 10% Extras", "0% (100% Platform Earned Revenue)"],
+          ["Customer Service Fee", "R2.70 (<R50) / R3.00 (>=R50)", "0% (100% Platform Earned Revenue)"],
+          ["Platform Fleet Delivery Fee", "5% Logistics Cut (+ R5/order Batched Base)", "95% (R20 Base on Batched) to Contractor Driver (#2010 / SARS 3616)"],
+          ["Customer Driver Tip", "15% Tip Fee", "85% to Contractor Driver (#2010 / SARS 3616)"]
         ]
       }
     },
     {
-      heading: "4. Algorithmic Logistics & Operating Rules",
+      heading: "4. Algorithmic Logistics, Payment Recovery & Operating Rules",
       content: [
-        "The Crave logistics engine operates under strict algorithmic constraints to ensure food temperature, speed, and driver fairness:"
+        "The Crave logistics and payment engines enforce strict operational controls to guarantee meal quality, payment reliability, and financial integrity:"
       ],
       bullets: [
-        "5-Minute Checkout Batch Window: When a customer places an order, a 5-minute countdown window opens for nearby customers ordering from the same restaurant. Batching ends strictly at 5 minutes after the original order time.",
-        "Perimeter Constraint: Drivers are only eligible for a batch add-on if they are within a 1.0 km radius of the restaurant.",
-        "Drop-off Separation Limit: Drop-off destinations in a batched run must be within 2.5 km of each other to prevent cold delivery detours.",
-        "3-Order Batch Dispatch: High-volume 3-order batches automatically prioritize enclosed car drivers over open motorbikes.",
-        "4-Digit Delivery PIN: Every order requires a 4-digit PIN handed from customer to driver at delivery, completely eliminating non-delivery dispute losses."
+        "5-Minute Background Batching Window: Nearby customer orders from the same restaurant group silently within 5 minutes in the background (hidden from customers, zero discounts; disabled for slow-cooking kitchens), subject to 1.0 km store radius and 2.5 km drop-off separation limits.",
+        "Automatic 60s Late Paystack Webhook Verification: Failed client payment popups display an interactive wait notice while our server webhook monitors delayed bank approvals for 60 seconds, placing qualifying late orders automatically and triggering Expo push notifications.",
+        "Multi-Charge Duplicate Refund Recovery: Unintentional duplicate Paystack charges are surfaced to customers; requested refunds deduct from the merchant's Paystack subaccount balance (`pendingRefundDebt`) on future payouts so neither merchant nor platform incurs loss.",
+        "4-Digit Delivery PIN & Bicycle Fallback: Every handover requires a 4-digit PIN, and bicycle-only kitchens over 3.0 km escalate to motorized platform couriers."
       ]
     },
     {
-      heading: "5. Financial Projections & Unit Economics (per Average ZAR 150 Order)",
+      heading: "5. Unit Economics Breakdown (Representative ZAR 150 Original Menu Order — 8% Silver Tier)",
       content: [
-        "An analysis of unit economics on a representative ZAR 150 average basket size:"
+        "Illustrative fee-only unit economics on a ZAR 150.00 original menu order with R25.00 delivery fee and R10.00 tip paid online via Ozow/Capitec EFT (2.0% + 15% VAT Paystack rate):"
       ],
       table: {
-        headers: ["Component", "Single Order Run (ZAR)", "Batched Order Run (ZAR / order)"],
+        headers: ["Financial Line Item", "Online Order (ZAR)", "Accounting & Tax Treatment"],
         rows: [
-          ["Gross Basket Value (GMV)", "R 150.00", "R 150.00"],
-          ["Merchant Commission (16% Silver Tier)", "R 24.00", "R 24.00"],
-          ["Customer Delivery Fee", "R 25.00", "R 20.00 (after R5 batch discount)"],
-          ["Gross Revenue Collected", "R 49.00", "R 44.00"],
-          ["Driver Payout Cost", "R 35.00", "R 22.50 (R45 batch pay / 2 orders)"],
-          ["Payment Processing (2.5%)", "R 4.38", "R 4.25"],
-          ["Net Platform Profit / Order", "R 9.62 (6.4% of GMV)", "R 17.25 (11.5% of GMV)"]
+          ["Original Menu Food Value (Pass-Through)", "R 150.00", "Direct to Merchant Paystack Subaccount (Excluded)"],
+          ["Merchant Commission (8% Silver On Top)", "R 12.00", "Platform Earned Revenue (SARS Taxable)"],
+          ["Customer Service Fee (>= R50)", "R 3.00", "Platform Earned Revenue (SARS Taxable)"],
+          ["5% Cut on R25.00 Delivery Fee (Single)", "R 1.25", "Platform Earned Revenue (95% / R23.75 to Driver; Batched: R6.00 to Platform / R19.00 to Driver)"],
+          ["15% Cut on R10.00 Customer Tip", "R 1.50", "Platform Earned Revenue (85% / R8.50 to Driver #2010)"],
+          ["Total Platform Earned Revenue", "R 17.75", "100% Basis for R1M VAT Threshold & Corp Tax"],
+          ["Platform 65% Paystack Fee Share", "-R 2.99", "Deductible Gateway Expense (35% / R1.61 Merchant Share)"],
+          ["Net Platform Contribution / Order", "R 14.76", "83.2% Net Platform Fee Margin"]
         ]
       }
     },
     {
-      heading: "6. Operational Risk & Regulatory Compliance",
+      heading: "6. Operational Risk, Independent Contractors & SARS Regulatory Compliance",
       content: [
-        "The Crave enforces strict compliance and backup standards:"
+        "The Crave enforces unified accounting and statutory tax boundaries across South Africa:"
       ],
       bullets: [
-        "SARS Tax Clearance & VAT Reconciliation for all merchant and partner settlements.",
-        "Municipal Certificate of Acceptability (COA) verification for kitchens.",
-        "HURU / PrDP criminal background screening for driver candidates.",
-        "Google Drive Applicant Repository: All partner onboarding documents are automatically archived in applicant Drive folders and backed up to an Admin master repository."
+        "Principal vs. Agency SARS Turnover: Only Platform Earned Revenue (commissions, service fees, 5% delivery cuts + R5/order batched base retention, and 15% tip fees) counts toward the SARS R1,000,000 VAT registration threshold, Output VAT (15%), and Corporate Income Tax (27%).",
+        "Independent Contractor Drivers (#2010 / SARS Code 3616): Drivers are independent contractors — 0% PAYE, UIF, or SDL applies. EMP201 payroll taxes apply strictly to internal salaried platform employees (#2020).",
+        "Municipal COA, POPIA & HURU/PrDP Vetting: All kitchens submit R638 COAs; drivers undergo PrDP/roadworthy & criminal background checks archived in secure Google Drive repositories."
       ]
     }
   ]

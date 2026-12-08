@@ -22,7 +22,9 @@ export interface UserProfile {
   restaurantId?: string;
   contractorId?: string;
   accessCodeVerified?: boolean;
+  accessCodeVerifiedAt?: string;
   driverAgreementAccepted?: boolean;
+  seniorAdminContractSigned?: boolean;
   driverPayoutMode?: DriverPayoutMode;
   paystackSubaccountCode?: string;
   paystackSubaccountVerified?: boolean;
@@ -48,15 +50,31 @@ export interface UserProfile {
   prefOption1?: boolean;
   prefOption2?: boolean;
   prefOption3?: boolean;
+  isDriverHq?: boolean;
+  driverHqId?: string;
+  driverHqName?: string;
+  driverHqEmail?: string;
+  driverHqSuspended?: boolean;
+  isInHouseDriver?: boolean;
+  inHouseRestaurantId?: string | null;
+  inHouseRestaurantName?: string | null;
+  inHouseDriverEmail?: string | null;
 }
 
 export interface AuthorizedUser {
   email: string;
   role: 'admin' | 'admin_junior' | 'admin_senior' | 'driver' | 'restaurant' | 'franchise' | 'accountant' | 'owner' | 'rental_contractor';
   accessCode: string;
+  accessCodeVerified?: boolean;
+  accessCodeVerifiedAt?: string;
+  accessCodeVerifiedUid?: string;
   restaurantId?: string;
   contractorId?: string;
   driverPayoutMode?: DriverPayoutMode;
+  isDriverHq?: boolean;
+  driverHqId?: string;
+  driverHqName?: string;
+  driverHqEmail?: string;
   paystackSubaccountCode?: string;
   paystackSubaccountVerified?: boolean;
   paystackSubaccountActive?: boolean;
@@ -64,6 +82,40 @@ export interface AuthorizedUser {
   paystackSubaccountAccountNumberMask?: string;
   paystackSubaccountAccountName?: string;
   paystackSubaccountCheckedAt?: string;
+}
+
+export interface DriverHq {
+  id: string;
+  name: string;
+  adminEmail: string;
+  adminUid?: string;
+  phone?: string;
+  bankName?: string;
+  accountHolder?: string;
+  accountNumber?: string;
+  branchCode?: string;
+  isActive?: boolean;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface DriverHqDriver {
+  id: string;
+  hqId: string;
+  hqName?: string;
+  hqEmail: string;
+  uid?: string;
+  email: string;
+  firstName: string;
+  lastName: string;
+  fullName?: string;
+  phone?: string;
+  vehicleType: VehicleType;
+  accessCode: string;
+  status: 'active' | 'suspended';
+  suspended?: boolean;
+  createdAt: string;
+  updatedAt?: string;
 }
 
 export interface OperatingHours {
@@ -373,12 +425,29 @@ export interface Order {
   customerPushToken?: string;
   assignmentCandidateId?: string;
   assignmentCandidateEmail?: string;
+  assignmentCandidateName?: string;
+  assignmentCandidatePhone?: string;
+  assignmentCandidateVehicleType?: VehicleType;
+  assignmentCandidateHqId?: string | null;
+  assignmentCandidateHqName?: string | null;
+  assignmentCandidateHqEmail?: string | null;
+  assignmentCandidateDistanceKm?: number | null;
+  assignmentOfferDurationSeconds?: number;
+  assignmentHqReminderSent?: boolean;
+  assignmentHqReminderSentAt?: string;
+  assignmentHqReminderTargetDriverId?: string | null;
+  assignmentHqReminderTargetDriverName?: string | null;
+  assignmentHqReminderCheckedNoPeer?: boolean;
+  assignmentAcceptedByHq?: boolean;
   assignmentStatus?: 'pending' | 'offered' | 'accepted' | 'rejected' | 'timeout' | 'no_drivers_available';
   assignmentOfferTime?: string;
+  assignmentAcceptedAt?: string;
   candidateDriversQueue?: string[];
   candidateDriversIndex?: number;
   declinedDriverIds?: string[];
   assignmentRetryCount?: number;
+  driverHqId?: string | null;
+  driverHqName?: string | null;
   deliveryPin?: string;
   isTestOrder?: boolean;
   isTestPayment?: boolean;
@@ -514,6 +583,66 @@ export interface CancellationAlert {
   refundAmount?: number;
   refundPaystackId?: string | number;
   refundRestaurantDebtCharged?: number;
+  createdAt: string;
+}
+
+export type DuplicatePaymentStatus =
+  | 'pending_customer_choice'
+  | 'intentional_confirmed'
+  | 'refund_requested'
+  | 'refunded'
+  | 'resolved_manually';
+
+export interface DuplicatePaymentAlert {
+  id: string;
+  extraPaystackReference: string;
+  extraPaystackTransactionId?: string | number;
+  extraAmount: number;
+  channel?: string;
+  paidAt?: string;
+  gatewayMode: 'live' | 'test';
+  activeOrderId: string;
+  activeOrderReference: string;
+  activeOrderAmount: number;
+  customerId: string;
+  customerName: string;
+  customerEmail: string;
+  customerPhone?: string;
+  restaurantId: string;
+  restaurantName: string;
+  paystackSubaccountCode?: string;
+  hasSubaccountSplit: boolean;
+  estimatedRestaurantSubaccountShare: number;
+  status: DuplicatePaymentStatus;
+  customerDecision?: 'refund_requested' | 'intentional';
+  customerRespondedAt?: string;
+  customerPromptPushSent?: boolean;
+  refundStatus?: string;
+  refundAmount?: number;
+  refundPaystackId?: string | number;
+  refundRestaurantDebtCharged?: number;
+  refundedAt?: string;
+  refundedByEmail?: string;
+  actionMode?: 'paystack' | 'manual_ledger_only';
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface RestaurantRefundLedgerEntry {
+  id: string;
+  alertId?: string;
+  orderId?: string;
+  restaurantId: string;
+  restaurantName: string;
+  activeOrderId?: string;
+  activeOrderReference?: string;
+  extraPaystackReference: string;
+  refundAmount: number;
+  restaurantRecoveryAdded: number;
+  previousPendingRefundDebt: number;
+  newPendingRefundDebt: number;
+  actionMode: 'paystack' | 'manual_ledger_only';
+  processedByEmail: string;
   createdAt: string;
 }
 

@@ -961,7 +961,7 @@ export default function FranchisePortal() {
                       <p className="text-xs text-stone-500 mt-1">📍 {outlet.address || 'Address pending verification'}</p>
                       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 mt-2 text-[11px] text-stone-400">
                         <span>🕒 Delivery Time: <strong className="text-stone-600 font-bold">{outlet.deliveryTime || '20-30 min'}</strong></span>
-                        <span>💰 Comm Rate: <strong className="text-stone-600 font-bold">{outlet.commissionPercentage ?? 13}%</strong></span>
+                        <span>💰 Comm Rate: <strong className="text-stone-600 font-bold">{outlet.commissionPercentage ?? 7}%</strong></span>
                         <span>🔑 Subaccount: <strong className="text-stone-600 font-bold">{outlet.paystackSubaccountCode || 'N/A'}</strong></span>
                       </div>
                     </div>

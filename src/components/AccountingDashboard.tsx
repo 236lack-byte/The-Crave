@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { getAuth, GoogleAuthProvider, signInWithPopup } from 'firebase/auth';
 import { db, useAuth } from '../firebase';
 import { doc, onSnapshot, setDoc } from 'firebase/firestore';
-import { Order, UserProfile } from '../types';
+import { Order, UserProfile, DriverHq, AuthorizedUser, Restaurant } from '../types';
 import { formatCurrency, cn } from '../lib/utils';
 import {
   ExpenseRecord, PayrollRecord, BankTransactionRecord, AccountingSummary,
@@ -29,10 +29,16 @@ import {
 interface AccountingDashboardProps {
   orders: Order[];
   customers?: UserProfile[];
+  driverHqs?: DriverHq[];
+  authorizedUsers?: AuthorizedUser[];
+  authorizedUsersLoaded?: boolean;
+  inHouseDrivers?: any[];
+  restaurants?: Restaurant[];
+  driverLocations?: any[];
   deliveryPricing?: DeliveryPricingConfig;
 }
 
-export default function AccountingDashboard({ orders, customers = [], deliveryPricing }: AccountingDashboardProps) {
+export default function AccountingDashboard({ orders, customers = [], driverHqs = [], authorizedUsers = [], authorizedUsersLoaded = false, inHouseDrivers = [], restaurants = [], driverLocations = [], deliveryPricing }: AccountingDashboardProps) {
   const { user } = useAuth();
   const [googleToken, setGoogleToken] = useState<string | null>(null);
   const [googleEmail, setGoogleEmail] = useState<string | null>(null);
@@ -1015,7 +1021,43 @@ export default function AccountingDashboard({ orders, customers = [], deliveryPr
   };
 
   const handleDownloadCapitecBatch = () => {
-    const csv = generateCapitecBatchPaymentCsv(liveSettlementAndCodOrders, payrolls, expenses, customers, deliveryPricing);
+    const authorizedDriverEmails = authorizedUsersLoaded
+      ? new Set(
+          authorizedUsers
+            .filter(u => u.role === 'driver' && !u.isDriverHq && u.email)
+            .map(u => u.email.trim().toLowerCase())
+        )
+      : undefined;
+    const inHouseEmails = new Set<string>();
+    const inHouseUids = new Set<string>();
+    inHouseDrivers.forEach((d: any) => {
+      if (d?.status !== 'revoked') {
+        if (typeof d?.email === 'string' && d.email.trim()) inHouseEmails.add(d.email.trim().toLowerCase());
+        if (typeof d?.uid === 'string' && d.uid) inHouseUids.add(d.uid);
+      }
+    });
+    restaurants.forEach((r) => {
+      (r.inHouseDrivers || []).forEach((d) => {
+        const st = String(d?.status || '').toLowerCase();
+        if (st !== 'revoked' && st !== 'inactive' && typeof d?.email === 'string' && d.email.trim()) {
+          inHouseEmails.add(d.email.trim().toLowerCase());
+        }
+      });
+    });
+    driverLocations.forEach((loc: any) => {
+      const locId = loc.driverId || loc.id || '';
+      if (loc.isInHouseDriver || Boolean(loc.inHouseRestaurantId) || locId.startsWith('inhouse_')) {
+        if (locId) inHouseUids.add(locId);
+        if (typeof loc.driverEmail === 'string' && loc.driverEmail.trim()) {
+          inHouseEmails.add(loc.driverEmail.trim().toLowerCase());
+        }
+      }
+    });
+    const csv = generateCapitecBatchPaymentCsv(liveSettlementAndCodOrders, payrolls, expenses, customers, deliveryPricing, driverHqs, {
+      authorizedDriverEmails,
+      inHouseEmails,
+      inHouseUids
+    });
     const filename = `Capitec_Batch_Payment_TheCrave_${new Date().toISOString().split('T')[0]}.csv`;
     downloadCsvFile(filename, csv);
   };
@@ -1077,13 +1119,13 @@ Your primary responsibility is to compile financial summaries, driver delivery i
 
 Whenever you finalize accounting calculations for a period or receive delivery log settlements, send the following structured JSON payloads to the ERP Engine endpoints:
 
-1. MONTHLY FINANCIAL SUMMARY (Gross Revenue & Operating Expenses for Dividend & CIT Tax Calculation)
+1. MONTHLY FINANCIAL SUMMARY (Platform Fee Revenue & Operating Expenses for Dividend & CIT Tax Calculation)
 - Endpoint: POST /api/erp/financial-summary
-- Purpose: Automatically pre-fills the ERP Dividend Distribution Engine and 27% SA Corporate Income Tax calculator.
+- Purpose: Automatically pre-fills the ERP Dividend Distribution Engine and 27% SA Corporate Income Tax calculator using Platform Earned Revenue (Service Fees, Merchant Commissions, 5% Delivery Fees, 15% Tip Fees; excluding restaurant subaccount splits and #2010 contractor driver pass-throughs).
 - Expected JSON Payload Structure:
 {
-  "grossRevenue": 480000.00,        // Total gross revenue earned in ZAR for the period
-  "operatingExpenses": 125000.00,   // Total operational expenses (rent, fuel, software, raw materials) in ZAR
+  "grossRevenue": 480000.00,        // Platform earned fees & commissions in ZAR for the period
+  "operatingExpenses": 125000.00,   // Platform OpEx (Cloud Run, Marketing, Salaried Staff #2020, 65% Net Paystack Fees)
   "period": "2026-07",               // Billing period formatted as YYYY-MM
   "totalOrdersProcessed": 1450,      // Total delivery orders completed across all stores
   "currency": "ZAR",
@@ -1092,7 +1134,7 @@ Whenever you finalize accounting calculations for a period or receive delivery l
 
 2. DRIVER COMMISSION & DELIVERY SETTLEMENT LOGS
 - Endpoint: POST /api/erp/crave-webhook
-- Purpose: Auto-populates driver delivery log payouts and verifies Capitec H2H Automated EFT eligibility.
+- Purpose: Auto-populates independent contractor driver (#2010 SARS 3616) delivery payouts (95% delivery + 85% tips less 5% COD fees) and verifies Capitec H2H Automated EFT eligibility.
 - Expected JSON Payload Structure:
 {
   "eventType": "COMMISSION_SETTLEMENT_PROCESSED",
@@ -1105,8 +1147,8 @@ Whenever you finalize accounting calculations for a period or receive delivery l
       "driverName": "Sipho Ndlovu",
       "deliveriesCompleted": 48,
       "totalDeliveryFeesZar": 4200.00,
-      "craveCommissionDeductedZar": 630.00,
-      "netPayoutOwedZar": 3570.00,
+      "craveCommissionDeductedZar": 210.00,
+      "netPayoutOwedZar": 3990.00,
       "bankingDetails": {
         "bankName": "Capitec Bank",
         "accountNumber": "1049281039",
@@ -1336,19 +1378,19 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
 
           <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
             <div className="bg-[#1c1917]/60 border border-emerald-500/30 p-6 rounded-[2rem] space-y-2">
-              <span className="text-[10px] font-black uppercase tracking-widest text-emerald-400 block">Gross Revenue</span>
+              <span className="text-[10px] font-black uppercase tracking-widest text-emerald-400 block">Platform Earned Turnover</span>
               <div className="text-3xl font-black italic tracking-tight text-white">
                 {formatCurrency(accountingSummary.totalRevenue)}
               </div>
-              <p className="text-[11px] text-white/50">Platform fees, delivery fees & commissions</p>
+              <p className="text-[11px] text-white/50">Service fees, commissions, 5% del &amp; 15% tip fees</p>
             </div>
 
             <div className="bg-[#1c1917]/60 border border-amber-500/30 p-6 rounded-[2rem] space-y-2">
-              <span className="text-[10px] font-black uppercase tracking-widest text-amber-400 block">Operating Costs</span>
+              <span className="text-[10px] font-black uppercase tracking-widest text-amber-400 block">Platform Operating Costs</span>
               <div className="text-3xl font-black italic tracking-tight text-white">
                 {formatCurrency(accountingSummary.totalExpenses)}
               </div>
-              <p className="text-[11px] text-white/50">Courier payouts, Cloud Run & staff wages</p>
+              <p className="text-[11px] text-white/50">65% Paystack, promos, Cloud Run &amp; salaried staff (drivers are #2010 liability)</p>
             </div>
 
             <div className="bg-[#1c1917]/60 border border-blue-500/30 p-6 rounded-[2rem] space-y-2">
@@ -1356,7 +1398,7 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
               <div className="text-3xl font-black italic tracking-tight text-white">
                 {formatCurrency(accountingSummary.sarsTaxLiabilityTotal)}
               </div>
-              <p className="text-[11px] text-white/50">PAYE + UIF (2%) + VAT (15%) + Tax (27%)</p>
+              <p className="text-[11px] text-white/50">Platform VAT (15%) + CIT (27%) + EMP201 Staff Only</p>
             </div>
 
             <div className="bg-gradient-to-br from-emerald-900/40 to-stone-900 border border-emerald-500/40 p-6 rounded-[2rem] space-y-2">
@@ -1375,13 +1417,13 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
             </h3>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
               <div className="bg-white/5 p-4 rounded-2xl border border-white/5">
-                <span className="text-white/50 block mb-1">Gross Margin Ratio</span>
+                <span className="text-white/50 block mb-1">Platform Fee Margin Ratio</span>
                 <span className="text-xl font-black text-white font-mono">
                   {accountingSummary.totalRevenue > 0 
                     ? ((accountingSummary.grossProfit / accountingSummary.totalRevenue) * 100).toFixed(1) + '%' 
                     : '100%'}
                 </span>
-                <p className="text-[10px] text-white/40 mt-1">Revenue remaining after courier payouts</p>
+                <p className="text-[10px] text-white/40 mt-1">Platform fees remaining after delivery promo subsidies</p>
               </div>
 
               <div className="bg-white/5 p-4 rounded-2xl border border-white/5">
@@ -1446,21 +1488,21 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
 
             <div className="grid grid-cols-2 md:grid-cols-5 gap-3 font-mono text-xs">
               <div className="bg-stone-900/60 p-4 rounded-2xl border border-white/5 space-y-1">
-                <span className="text-[10px] uppercase font-bold text-white/50 block">1. Gross Card Sales</span>
-                <span className="text-base font-black text-white">{formatCurrency(accountingSummary.paystackGrossSales)}</span>
-                <span className="text-[9px] text-white/40 block mt-0.5">{liveBookOrders.filter(o => o.status === 'delivered').length} live gateway orders</span>
+                <span className="text-[10px] uppercase font-bold text-white/50 block">1. Platform Paystack Cut</span>
+                <span className="text-base font-black text-white">{formatCurrency(accountingSummary.paystackPlatformGrossCollected)}</span>
+                <span className="text-[9px] text-white/40 block mt-0.5">GMV: {formatCurrency(accountingSummary.paystackGrossSales)} (Excl. {formatCurrency(accountingSummary.restaurantSubaccountPassThrough)} Subaccounts)</span>
               </div>
 
               <div className="bg-stone-900/60 p-4 rounded-2xl border border-white/5 space-y-1">
-                <span className="text-[10px] uppercase font-bold text-amber-400 block">2. Paystack Fees (2% + VAT)</span>
+                <span className="text-[10px] uppercase font-bold text-amber-400 block">2. Paystack Net Fees (65%)</span>
                 <span className="text-base font-black text-amber-400">-{formatCurrency(accountingSummary.paystackEstimatedFees)}</span>
-                <span className="text-[9px] text-amber-400/70 block mt-0.5">Gateway deduction</span>
+                <span className="text-[9px] text-amber-400/70 block mt-0.5">35% ({formatCurrency(accountingSummary.paystackRestaurantRecovery35Percent)}) recovered from merchants</span>
               </div>
 
               <div className="bg-stone-900/60 p-4 rounded-2xl border border-white/5 space-y-1">
                 <span className="text-[10px] uppercase font-bold text-teal-300 block">3. Net Expected Payout</span>
                 <span className="text-base font-black text-teal-300">{formatCurrency(accountingSummary.paystackNetExpected)}</span>
-                <span className="text-[9px] text-teal-300/70 block mt-0.5">Gross less Paystack fee</span>
+                <span className="text-[9px] text-teal-300/70 block mt-0.5">Platform fees + #2010 driver trust funds</span>
               </div>
 
               <div className="bg-stone-900/60 p-4 rounded-2xl border border-emerald-500/30 space-y-1">
@@ -1479,7 +1521,7 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
             <div className="p-3 bg-teal-500/10 border border-teal-500/20 rounded-xl text-xs text-teal-200 flex items-start gap-2.5">
               <ShieldCheck size={16} className="text-teal-400 shrink-0 mt-0.5" />
               <div className="leading-relaxed text-[11px]">
-                <strong>Cash vs. Accrual Accounting Rule:</strong> When customers order and pay, money is held in <strong>Paystack Clearing Account #1050</strong>. It only converts into spendable company cash once Paystack deposits the batch into <strong>Capitec Business Account 1055795464</strong>. This guarantees your financial books never overstate liquid bank cash before settlements arrive.
+                <strong>Subaccount &amp; Clearing Accounting Rule:</strong> Restaurant food shares settle straight to merchant Paystack subaccounts and never enter Platform taxable revenue. Only The Crave's earned fees plus independent contractor driver escrow funds (#2010 SARS 3616) pass through <strong>Paystack Clearing Account #1050</strong> to <strong>Capitec Business Account 1055795464</strong>.
               </div>
             </div>
           </div>
@@ -1873,26 +1915,26 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
                 <tr className="hover:bg-white/[0.02]">
                   <td className="py-3 px-4 text-white/60">{new Date().toLocaleDateString('en-ZA')}</td>
                   <td className="py-3 px-4 text-emerald-400">GJ-001</td>
-                  <td className="py-3 px-4 text-white font-bold">4000 Revenue & Commissions</td>
+                  <td className="py-3 px-4 text-white font-bold">4000 Platform Earned Revenue &amp; Fees</td>
                   <td className="py-3 px-4 text-right text-white/20">-</td>
                   <td className="py-3 px-4 text-right font-bold text-emerald-400">{formatCurrency(accountingSummary.totalRevenue)}</td>
-                  <td className="py-3 px-4 text-white/60">Marketplace Revenue Earned</td>
+                  <td className="py-3 px-4 text-white/60">Service Fees, Commissions, 5% Del &amp; 15% Tip Fees</td>
                 </tr>
                 <tr className="hover:bg-white/[0.02]">
                   <td className="py-3 px-4 text-white/60">{new Date().toLocaleDateString('en-ZA')}</td>
                   <td className="py-3 px-4 text-amber-400">GJ-002</td>
-                  <td className="py-3 px-4 text-white font-bold">5000 Courier Payouts Expense</td>
-                  <td className="py-3 px-4 text-right font-bold text-amber-400">{formatCurrency(accountingSummary.courierPayoutsExpense)}</td>
+                  <td className="py-3 px-4 text-white font-bold">1020 Paystack Clearing (Agency Trust Funds)</td>
+                  <td className="py-3 px-4 text-right font-bold text-amber-400">{formatCurrency(accountingSummary.driverAgencyPassThrough)}</td>
                   <td className="py-3 px-4 text-right text-white/20">-</td>
-                  <td className="py-3 px-4 text-white/60">Driver Earnings & Base Fare Expense</td>
+                  <td className="py-3 px-4 text-white/60">Contractor Driver 95% Del + 85% Tips Held in Trust</td>
                 </tr>
                 <tr className="hover:bg-white/[0.02]">
                   <td className="py-3 px-4 text-white/60">{new Date().toLocaleDateString('en-ZA')}</td>
                   <td className="py-3 px-4 text-amber-400">GJ-002</td>
-                  <td className="py-3 px-4 text-white font-bold">2050 Accrued Driver Payouts</td>
+                  <td className="py-3 px-4 text-white font-bold">2010 Driver &amp; Fleet Payables (SARS 3616)</td>
                   <td className="py-3 px-4 text-right text-white/20">-</td>
-                  <td className="py-3 px-4 text-right font-bold text-amber-400">{formatCurrency(accountingSummary.courierPayoutsExpense)}</td>
-                  <td className="py-3 px-4 text-white/60">Liability for Driver Thursday Batch</td>
+                  <td className="py-3 px-4 text-right font-bold text-amber-400">{formatCurrency(accountingSummary.driverAgencyPassThrough)}</td>
+                  <td className="py-3 px-4 text-white/60">Independent Contractor Thursday Batch Liability (Excl. PAYE)</td>
                 </tr>
                 <tr className="hover:bg-white/[0.02]">
                   <td className="py-3 px-4 text-white/60">{new Date().toLocaleDateString('en-ZA')}</td>
@@ -1971,17 +2013,17 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
                   { code: '1000', title: 'Bank Account (Commercial)', cat: 'Asset', dr: accountingSummary.bankBalance > 0 ? accountingSummary.bankBalance : 0, cr: accountingSummary.bankBalance < 0 ? Math.abs(accountingSummary.bankBalance) : 0, net: accountingSummary.bankBalance },
                   { code: '1100', title: 'Accounts Receivable (Paystack)', cat: 'Asset', dr: accountingSummary.accountsReceivable, cr: 0, net: accountingSummary.accountsReceivable },
                   { code: '2000', title: 'Accounts Payable (Trade)', cat: 'Liability', dr: 0, cr: accountingSummary.accountsPayable, net: -accountingSummary.accountsPayable },
-                  { code: '2050', title: 'Accrued Driver Payouts', cat: 'Liability', dr: 0, cr: accountingSummary.accruedDriverPayouts, net: -accountingSummary.accruedDriverPayouts },
-                  { code: '2100', title: 'SARS PAYE Tax Payable', cat: 'Liability', dr: 0, cr: accountingSummary.payeTaxWithheld, net: -accountingSummary.payeTaxWithheld },
-                  { code: '2150', title: 'SARS UIF Payable (2%)', cat: 'Liability', dr: 0, cr: accountingSummary.uifTotalDeductions, net: -accountingSummary.uifTotalDeductions },
-                  { code: '2200', title: 'SARS VAT Net Payable', cat: 'Liability', dr: 0, cr: accountingSummary.vatNetPayable, net: -accountingSummary.vatNetPayable },
+                  { code: '2010', title: 'Driver & Fleet Payables (SARS 3616)', cat: 'Liability', dr: 0, cr: accountingSummary.accruedDriverPayouts, net: -accountingSummary.accruedDriverPayouts },
+                  { code: '2100', title: 'SARS PAYE Tax Payable (Salaried Staff)', cat: 'Liability', dr: 0, cr: accountingSummary.payeTaxWithheld, net: -accountingSummary.payeTaxWithheld },
+                  { code: '2150', title: 'SARS UIF Payable (2% Staff Only)', cat: 'Liability', dr: 0, cr: accountingSummary.uifTotalDeductions, net: -accountingSummary.uifTotalDeductions },
+                  { code: '2200', title: 'SARS VAT Net Payable (Platform Fees)', cat: 'Liability', dr: 0, cr: accountingSummary.vatNetPayable, net: -accountingSummary.vatNetPayable },
                   { code: '3000', title: 'Owner Equity / Retained Profit', cat: 'Equity', dr: 0, cr: accountingSummary.retainedEarnings, net: accountingSummary.retainedEarnings },
-                  { code: '4000', title: 'Sales Revenue & Fees', cat: 'Revenue', dr: 0, cr: accountingSummary.totalRevenue, net: accountingSummary.totalRevenue },
-                  { code: '5000', title: 'Courier Payouts Expense', cat: 'Expense', dr: accountingSummary.courierPayoutsExpense, cr: 0, net: accountingSummary.courierPayoutsExpense },
+                  { code: '4000', title: 'Platform Earned Fees & Commissions', cat: 'Revenue', dr: 0, cr: accountingSummary.totalRevenue, net: accountingSummary.totalRevenue },
+                  { code: '5000', title: 'Delivery Promo Subsidies & Fleet Costs', cat: 'Expense', dr: accountingSummary.courierPayoutsExpense, cr: 0, net: accountingSummary.courierPayoutsExpense },
                   { code: '5100', title: 'Google Cloud Run Hosting', cat: 'Expense', dr: accountingSummary.cloudRunHostingExpense, cr: 0, net: accountingSummary.cloudRunHostingExpense },
                   { code: '5200', title: 'Marketing Expenses', cat: 'Expense', dr: accountingSummary.marketingExpense, cr: 0, net: accountingSummary.marketingExpense },
-                  { code: '5300', title: 'Salaries & Staff Wages', cat: 'Expense', dr: accountingSummary.salariesAndWages, cr: 0, net: accountingSummary.salariesAndWages },
-                  { code: '5400', title: 'Paystack Processing Fees', cat: 'Expense', dr: accountingSummary.paystackProcessingFees, cr: 0, net: accountingSummary.paystackProcessingFees }
+                  { code: '5300', title: 'Salaries & Staff Wages (EMP201)', cat: 'Expense', dr: accountingSummary.salariesAndWages, cr: 0, net: accountingSummary.salariesAndWages },
+                  { code: '5400', title: 'Paystack Net Fees (65% Platform Cost)', cat: 'Expense', dr: accountingSummary.paystackProcessingFees, cr: 0, net: accountingSummary.paystackProcessingFees }
                 ].map((row) => (
                   <tr key={row.code} className="hover:bg-white/[0.02]">
                     <td className="py-3 px-4 text-emerald-400 font-bold">{row.code}</td>
@@ -2035,26 +2077,26 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
                   <td className="py-3 px-4 text-right text-white/20">-</td>
                 </tr>
                 <tr className="hover:bg-white/[0.02]">
-                  <td className="py-3 px-4 text-amber-400">2050</td>
-                  <td className="py-3 px-4 text-white">Accrued Driver Payouts</td>
+                  <td className="py-3 px-4 text-amber-400">2010</td>
+                  <td className="py-3 px-4 text-white">Driver &amp; Fleet Payables (SARS 3616)</td>
                   <td className="py-3 px-4 text-right text-white/20">-</td>
                   <td className="py-3 px-4 text-right font-bold text-amber-400">{formatCurrency(accountingSummary.accruedDriverPayouts)}</td>
                 </tr>
                 <tr className="hover:bg-white/[0.02]">
                   <td className="py-3 px-4 text-amber-400">2100</td>
-                  <td className="py-3 px-4 text-white">SARS PAYE Tax Liability</td>
+                  <td className="py-3 px-4 text-white">SARS PAYE Tax Liability (Salaried Staff)</td>
                   <td className="py-3 px-4 text-right text-white/20">-</td>
                   <td className="py-3 px-4 text-right font-bold text-amber-400">{formatCurrency(accountingSummary.payeTaxWithheld)}</td>
                 </tr>
                 <tr className="hover:bg-white/[0.02]">
                   <td className="py-3 px-4 text-amber-400">2200</td>
-                  <td className="py-3 px-4 text-white">SARS VAT Net Liability</td>
+                  <td className="py-3 px-4 text-white">SARS VAT Net Liability (Platform Fees)</td>
                   <td className="py-3 px-4 text-right text-white/20">-</td>
                   <td className="py-3 px-4 text-right font-bold text-amber-400">{formatCurrency(accountingSummary.vatNetPayable)}</td>
                 </tr>
                 <tr className="hover:bg-white/[0.02]">
                   <td className="py-3 px-4 text-blue-400">4000</td>
-                  <td className="py-3 px-4 text-white">Marketplace Revenue & Fees</td>
+                  <td className="py-3 px-4 text-white">Platform Earned Fees &amp; Commissions</td>
                   <td className="py-3 px-4 text-right text-white/20">-</td>
                   <td className="py-3 px-4 text-right font-bold text-blue-400">{formatCurrency(accountingSummary.totalRevenue)}</td>
                 </tr>
@@ -2087,19 +2129,19 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
 
           <div className="bg-[#0d0a09] border border-stone-800 rounded-2xl p-6 font-mono text-xs space-y-4 max-w-3xl">
             <div className="border-b border-white/10 pb-2 flex justify-between font-bold text-emerald-400">
-              <span>REVENUE</span>
+              <span>PLATFORM EARNED REVENUE (TAXABLE TURNOVER)</span>
               <span>AMOUNT (ZAR)</span>
             </div>
             <div className="flex justify-between text-white/80">
-              <span>Platform Service Fees Revenue</span>
+              <span>Platform Service Fees (R2.70 &lt;R50 / R3.00 R50+)</span>
               <span>{formatCurrency(accountingSummary.platformServiceFees)}</span>
             </div>
             <div className="flex justify-between text-white/80">
-              <span>Delivery Fees Revenue</span>
+              <span>Platform 5% Delivery Fee Share (Online, COD &amp; In-House &gt;R10)</span>
               <span>{formatCurrency(accountingSummary.deliveryFeesRevenue)}</span>
             </div>
             <div className="flex justify-between text-white/80">
-              <span>Merchant Commission Revenue (~15%)</span>
+              <span>Merchant Commission Revenue (7%–9% / 5%–6.9% + 10% Extras)</span>
               <span>{formatCurrency(accountingSummary.merchantCommissions)}</span>
             </div>
             <div className="flex justify-between text-white/80">
@@ -2107,20 +2149,20 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
               <span>{formatCurrency(accountingSummary.platformTipFees)}</span>
             </div>
             <div className="flex justify-between font-black text-white pt-2 border-t border-white/10">
-              <span>TOTAL REVENUE</span>
+              <span>TOTAL PLATFORM EARNED REVENUE</span>
               <span className="text-emerald-400">{formatCurrency(accountingSummary.totalRevenue)}</span>
             </div>
 
             <div className="pt-4 border-b border-white/10 pb-2 flex justify-between font-bold text-amber-400">
-              <span>LESS: COST OF SALES</span>
+              <span>LESS: PLATFORM SUBSIDIES &amp; DIRECT COSTS</span>
               <span></span>
             </div>
             <div className="flex justify-between text-white/80">
-              <span>Courier Base Fare & 85% Tips Payouts</span>
+              <span>Delivery Promo Subsidies &amp; Direct Fleet Costs</span>
               <span>-{formatCurrency(accountingSummary.courierPayoutsExpense)}</span>
             </div>
             <div className="flex justify-between font-black text-white pt-2 border-t border-white/10">
-              <span>GROSS PROFIT</span>
+              <span>GROSS PLATFORM MARGIN</span>
               <span className="text-amber-400">{formatCurrency(accountingSummary.grossProfit)}</span>
             </div>
 
@@ -2129,19 +2171,19 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
               <span></span>
             </div>
             <div className="flex justify-between text-white/80">
-              <span>Google Cloud Run Infrastructure & Hosting</span>
+              <span>Google Cloud Run Infrastructure &amp; Hosting</span>
               <span>-{formatCurrency(accountingSummary.cloudRunHostingExpense)}</span>
             </div>
             <div className="flex justify-between text-white/80">
-              <span>Marketing & Brand Advertising</span>
+              <span>Marketing &amp; Brand Advertising</span>
               <span>-{formatCurrency(accountingSummary.marketingExpense)}</span>
             </div>
             <div className="flex justify-between text-white/80">
-              <span>Salaries, Staff Wages & Allowances</span>
+              <span>Salaried Staff Wages &amp; Allowances (#2020 EMP201)</span>
               <span>-{formatCurrency(accountingSummary.salariesAndWages)}</span>
             </div>
             <div className="flex justify-between text-white/80">
-              <span>Paystack Gateway Processing Fees</span>
+              <span>Paystack Processing Fees (65% Platform Net Cost)</span>
               <span>-{formatCurrency(accountingSummary.paystackProcessingFees)}</span>
             </div>
 
@@ -2157,6 +2199,20 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
             <div className="flex justify-between font-black text-base text-emerald-400 pt-3 border-t-2 border-emerald-500/50 bg-emerald-500/10 p-3 rounded-xl">
               <span>NET PROFIT AFTER TAX</span>
               <span>{formatCurrency(accountingSummary.netProfitAfterTax)}</span>
+            </div>
+
+            <div className="mt-4 p-3 rounded-xl bg-stone-900/90 border border-white/10 space-y-1.5 text-[11px] text-white/60">
+              <div className="font-bold text-amber-300 uppercase tracking-wider text-[10px]">
+                Non-Taxable Agency Pass-Through Memo (Excluded from P&amp;L &amp; SARS Turnover)
+              </div>
+              <div className="flex justify-between">
+                <span>Restaurant Paystack Subaccount Splits (Settled Direct to Merchants):</span>
+                <span className="text-white/90 font-bold">{formatCurrency(accountingSummary.restaurantSubaccountPassThrough)}</span>
+              </div>
+              <div className="flex justify-between">
+                <span>Independent Contractor Drivers #2010 SARS 3616 (95% Del + 85% Tip - 5% COD):</span>
+                <span className="text-white/90 font-bold">{formatCurrency(accountingSummary.driverAgencyPassThrough)}</span>
+              </div>
             </div>
           </div>
         </div>
@@ -2224,9 +2280,11 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
       {activeBookTab === 'sars_tax' && (
         <div className="space-y-6">
           <SarsTaxCompliancePanel 
-            orders={liveBookOrders} 
+            orders={liveSettlementAndCodOrders} 
             expenses={accountingSummary.expenseRecords} 
-            payrollRecords={accountingSummary.payrollRecords} 
+            payrollRecords={accountingSummary.payrollRecords}
+            bankTxs={accountingSummary.bankRecords}
+            deliveryPricing={deliveryPricing}
           />
 
           <div className="bg-[#1c1917]/40 border border-white/10 rounded-[2.5rem] p-6 space-y-6">
