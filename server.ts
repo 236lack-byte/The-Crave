@@ -7165,21 +7165,7 @@ Do NOT wrap output in markdown code block fence or add commentary text.`;
   });
 
   // In-memory drive export registry
-  let inMemoryDriveExports: any[] = [
-    {
-      id: "drive_exp_2026_09",
-      year: 2026,
-      monthName: "september",
-      fileName: "september",
-      periodKey: "2026-09",
-      masterFolderId: "1ifhynD9I0fk5P0i_hVMUOA87a-_v8xbX",
-      masterFolderUrl: "https://drive.google.com/drive/folders/1ifhynD9I0fk5P0i_hVMUOA87a-_v8xbX?usp=sharing",
-      status: "EXPORTED_TO_DRIVE",
-      exportedAt: new Date().toISOString(),
-      tabsIncluded: 8,
-      notes: "Official Inception Financial Workbook: Starting cash R0.00, Founder loans R300.00, Capitec R150 reserve hold"
-    }
-  ];
+  let inMemoryDriveExports: any[] = [];
 
   // 3.9 POST ERP Accounting Sync Endpoint with Full Paystack Pipeline & Reserve Metadata
   app.post("/api/erp/accounting-sync", async (req, res) => {
@@ -7280,6 +7266,37 @@ Do NOT wrap output in markdown code block fence or add commentary text.`;
       });
     } catch (e: any) {
       res.status(500).json({ error: e?.message || "Failed to execute month-end drive export" });
+    }
+  });
+
+  app.post("/api/accounting/reset-drive-exports", async (req, res) => {
+    try {
+      let clearedCount = inMemoryDriveExports.length;
+      inMemoryDriveExports = [];
+
+      if (db) {
+        try {
+          const snap = await db.collection('accounting_drive_exports').get();
+          if (snap && !snap.empty) {
+            const batch = db.batch();
+            snap.docs.forEach((docItem: any) => {
+              batch.delete(docItem.ref);
+            });
+            await batch.commit();
+            clearedCount = Math.max(clearedCount, snap.size);
+          }
+        } catch (dbErr) {
+          console.warn("[Drive Exports Reset] Firestore cleanup notice:", dbErr);
+        }
+      }
+
+      res.json({
+        success: true,
+        clearedCount,
+        message: "All Drive export statuses reset to Pending so you can re-export cleanly from scratch."
+      });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || "Failed to reset Drive export statuses" });
     }
   });
 

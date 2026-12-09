@@ -5,7 +5,7 @@ import { collection, addDoc, setDoc, serverTimestamp, query, orderBy, onSnapshot
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { FOOD_PRODUCTS } from '../constants';
 import { formatCurrency, isRestaurantOpen, getRestaurantOperatingStatus, cn, getDistance, getSaleInfo, formatRestaurantRating, getMenuPageAvailability, getExtraPricingWithTenPercentFee, getEffectiveCommissionPercentage, getNormalizedProductPricing } from '../lib/utils';
-import { ShoppingCart, Check, CreditCard, Banknote, Loader2, AlertCircle, Landmark, LogIn, UserPlus, UserCheck, ChevronDown, ChevronUp, Package, Lock, ArrowRight, ShieldCheck, Utensils, ArrowLeft, Plus, Minus, Trash2, Store, ShoppingBag, StoreIcon, Search, Coins, Sparkles, Wallet, X, Info, Star, MapPin, Sliders, ArrowDown, ArrowUp, Navigation, Compass, RefreshCw, CheckCircle2, Tag, Flame, Clock, Zap, Heart, Bell, Globe, CloudRain, Car } from 'lucide-react';
+import { ShoppingCart, Check, CreditCard, Banknote, Loader2, AlertCircle, Landmark, LogIn, UserPlus, UserCheck, ChevronDown, ChevronUp, Package, Lock, ArrowRight, ShieldCheck, Utensils, ArrowLeft, Plus, Minus, Trash2, Store, ShoppingBag, StoreIcon, Search, Coins, Sparkles, Wallet, X, Info, Star, MapPin, Sliders, ArrowDown, ArrowUp, Navigation, Compass, RefreshCw, CheckCircle2, Tag, Flame, Calendar, Clock, Zap, Heart, Bell, Globe, CloudRain, Car } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { FoodProduct, BusinessSettings, Restaurant, RestaurantMenu, CartItem, CuisineOption, type Order as IOrder, MenuAddOnGroup, MenuExtraGroup, MenuPopUpExtra } from '../types';
 import { sendOrderReceipt } from '../services/emailService';
@@ -5588,7 +5588,7 @@ export default function Order() {
                                         }}
                                         className="mt-4 w-full py-2 bg-white/10 hover:bg-primary disabled:hover:bg-white/5 disabled:opacity-30 disabled:cursor-not-allowed text-white font-black text-[9px] uppercase tracking-[0.2em] rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer"
                                       >
-                                        {!isRestOpen ? <><Lock size={10} /> Closed</> : isWeatherLocked ? <><CloudRain size={10} /> Weather Lock</> : !menuAvail.isAvailable ? <><Clock size={10} /> {menuAvail.windowLabel ? `Open ${menuAvail.windowLabel}` : 'Locked'}</> : <><Plus size={10} /> Add to Order</>}
+                                        {!isRestOpen ? <><Lock size={10} /> Closed</> : isWeatherLocked ? <><CloudRain size={10} /> Weather Lock</> : !menuAvail.isAvailable ? <><Lock size={10} /> {menuAvail.buttonLabel}</> : <><Plus size={10} /> Add to Order</>}
                                       </button>
                                     </motion.div>
                                   );
@@ -5677,7 +5677,7 @@ export default function Order() {
                                         }}
                                         className="mt-4 w-full py-2 bg-white/10 hover:bg-primary disabled:hover:bg-white/5 disabled:opacity-30 disabled:cursor-not-allowed text-white font-black text-[9px] uppercase tracking-[0.2em] rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer"
                                       >
-                                        {!isRestOpen ? <><Lock size={10} /> Closed</> : isWeatherLocked ? <><CloudRain size={10} /> Weather Lock</> : !menuAvail.isAvailable ? <><Clock size={10} /> {menuAvail.windowLabel ? `Open ${menuAvail.windowLabel}` : 'Locked'}</> : <><Plus size={10} /> Add to Order</>}
+                                        {!isRestOpen ? <><Lock size={10} /> Closed</> : isWeatherLocked ? <><CloudRain size={10} /> Weather Lock</> : !menuAvail.isAvailable ? <><Lock size={10} /> {menuAvail.buttonLabel}</> : <><Plus size={10} /> Add to Order</>}
                                       </button>
                                     </motion.div>
                                   );
@@ -5766,7 +5766,7 @@ export default function Order() {
                                         }}
                                         className="mt-4 w-full py-2 bg-white/10 hover:bg-primary disabled:hover:bg-white/5 disabled:opacity-30 disabled:cursor-not-allowed text-white font-black text-[9px] uppercase tracking-[0.2em] rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer"
                                       >
-                                        {!isRestOpen ? <><Lock size={10} /> Closed</> : isWeatherLocked ? <><CloudRain size={10} /> Weather Lock</> : !menuAvail.isAvailable ? <><Clock size={10} /> {menuAvail.windowLabel ? `Open ${menuAvail.windowLabel}` : 'Locked'}</> : <><Plus size={10} /> Add to Order</>}
+                                        {!isRestOpen ? <><Lock size={10} /> Closed</> : isWeatherLocked ? <><CloudRain size={10} /> Weather Lock</> : !menuAvail.isAvailable ? <><Lock size={10} /> {menuAvail.buttonLabel}</> : <><Plus size={10} /> Add to Order</>}
                                       </button>
                                     </motion.div>
                                   );
@@ -5855,7 +5855,7 @@ export default function Order() {
                                         }}
                                         className="mt-4 w-full py-2 bg-white/10 hover:bg-primary disabled:hover:bg-white/5 disabled:opacity-30 disabled:cursor-not-allowed text-white font-black text-[9px] uppercase tracking-[0.2em] rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer"
                                       >
-                                        {!isRestOpen ? <><Lock size={10} /> Closed</> : isWeatherLocked ? <><CloudRain size={10} /> Weather Lock</> : !menuAvail.isAvailable ? <><Clock size={10} /> {menuAvail.windowLabel ? `Open ${menuAvail.windowLabel}` : 'Locked'}</> : <><Plus size={10} /> Add to Order</>}
+                                        {!isRestOpen ? <><Lock size={10} /> Closed</> : isWeatherLocked ? <><CloudRain size={10} /> Weather Lock</> : !menuAvail.isAvailable ? <><Lock size={10} /> {menuAvail.buttonLabel}</> : <><Plus size={10} /> Add to Order</>}
                                       </button>
                                     </motion.div>
                                   );
@@ -6398,13 +6398,17 @@ export default function Order() {
                                     </span>
                                     {menuAvail.hasSchedule && (
                                       <span className={cn(
-                                        "text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded-lg border flex items-center gap-1",
+                                        "text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded-lg border flex items-center gap-1 max-w-full",
                                         menuAvail.isAvailable
                                           ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
                                           : "bg-amber-500/15 text-amber-300 border-amber-500/30"
                                       )}>
-                                        <Clock size={9} />
-                                        {menuAvail.windowLabel}
+                                        {menuAvail.hasDaySchedule && !menuAvail.hasTimeSchedule ? (
+                                          <Calendar size={9} className="shrink-0" />
+                                        ) : (
+                                          <Clock size={9} className="shrink-0" />
+                                        )}
+                                        <span className="truncate">{menuAvail.windowLabel}</span>
                                       </span>
                                     )}
                                   </div>
@@ -6564,11 +6568,19 @@ export default function Order() {
                                       ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-300"
                                       : "bg-amber-500/15 border-amber-500/35 text-amber-200"
                                   )}>
-                                    {activeMenuAvail.isAvailable ? <Clock size={16} className="shrink-0" /> : <Lock size={16} className="shrink-0 text-amber-400" />}
+                                    {activeMenuAvail.isAvailable ? (
+                                      activeMenuAvail.hasDaySchedule && !activeMenuAvail.hasTimeSchedule ? (
+                                        <Calendar size={16} className="shrink-0" />
+                                      ) : (
+                                        <Clock size={16} className="shrink-0" />
+                                      )
+                                    ) : (
+                                      <Lock size={16} className="shrink-0 text-amber-400" />
+                                    )}
                                     <span>
                                       {activeMenuAvail.isAvailable
                                         ? `${activeSelectedMenu.name} menu is open now (${activeMenuAvail.windowLabel}).`
-                                        : `${activeSelectedMenu.name} menu is currently locked. Available daily from ${activeMenuAvail.startTime} until ${activeMenuAvail.endTime}.`}
+                                        : `${activeSelectedMenu.name} menu is currently locked (${activeMenuAvail.nextUnlockLabel || 'Check back later'}).${activeMenuAvail.windowLabel ? ` Schedule: ${activeMenuAvail.windowLabel}.` : ''} You can browse the dishes below.`}
                                     </span>
                                   </div>
                                 );
@@ -6684,8 +6696,8 @@ export default function Order() {
                                           </>
                                         ) : !prodMenuAvail.isAvailable ? (
                                           <>
-                                            <Clock size={14} />
-                                            Locked • {prodMenuAvail.windowLabel}
+                                            <Lock size={14} />
+                                            {prodMenuAvail.buttonLabel}
                                           </>
                                         ) : (
                                           <>

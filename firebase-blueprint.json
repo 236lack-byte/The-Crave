@@ -201,6 +201,8 @@
               "availabilityEnabled": { "type": "boolean" },
               "availableFrom": { "type": "string" },
               "availableUntil": { "type": "string" },
+              "dayScheduleEnabled": { "type": "boolean" },
+              "availableDays": { "type": "array", "items": { "type": "number" } },
               "createdAt": { "type": "string" }
             }
           }

@@ -20,7 +20,7 @@ import {
 } from 'firebase/firestore';
 import { OperatingSchedule, OperatingHours, Order, OrderMessage, Restaurant, RestaurantMenu, FoodProduct, AuthorizedUser, MenuAddOnGroup, MenuExtraGroup, MenuExtraItem, MenuPopUpExtra, InHouseDriver, VehicleType, TransportRentalContractor, TransportRentalPayment } from '../types';
 import { findAndQueueDrivers, moveToNextDriver, escalateHqOfferAtOneMinute, normalizeVehicleType, getEffectiveDeliveryDistanceKm, getHaversineDistance, NormalizedVehicleType } from '../utils/assignment';
-import { isRestaurantOpen, getRestaurantOperatingStatus, DEFAULT_OPERATING_SCHEDULE, hasConfiguredOperatingSchedule, formatCurrency, cn, toISODate, getSaleInfo, calculateCommissionFeeAmount, calculatePriceWithCommission, getEffectiveCommissionPercentage, getMenuPageAvailability, EXTRAS_COMMISSION_PERCENTAGE, getExtraPricingWithTenPercentFee } from '../lib/utils';
+import { isRestaurantOpen, getRestaurantOperatingStatus, DEFAULT_OPERATING_SCHEDULE, hasConfiguredOperatingSchedule, formatCurrency, cn, toISODate, getSaleInfo, calculateCommissionFeeAmount, calculatePriceWithCommission, getEffectiveCommissionPercentage, getMenuPageAvailability, MENU_WEEKDAYS, normalizeAvailableDays, formatMenuDaysSummary, EXTRAS_COMMISSION_PERCENTAGE, getExtraPricingWithTenPercentFee } from '../lib/utils';
 import { calculatePaystackFee, calculatePlatformPaystackFeeShare, calculateRestaurantPaystackFeeShare, calculateDriverTipShare, calculateInHousePlatformDeliveryFee, calculateNetInHouseDeliveryPayout } from '../lib/payouts';
 import { calculateOrderServiceFee, getEffectiveVisibilityCommission } from '../utils/restaurantUtils';
 import { playOrderAlarm, stopOrderAlarm } from '../lib/sound';
@@ -2965,6 +2965,7 @@ export default function RestaurantPortal() {
     const existingMenus = restaurant?.menus || [];
     const menuId = menuData.id || `menu_${Date.now()}`;
     const trimmedName = menuData.name.trim();
+    const dayScheduleEnabled = Boolean(menuData.dayScheduleEnabled);
     const cleanedMenu: RestaurantMenu = {
       id: menuId,
       name: trimmedName,
@@ -2975,6 +2976,8 @@ export default function RestaurantPortal() {
       availabilityEnabled: Boolean(menuData.availabilityEnabled),
       availableFrom: menuData.availabilityEnabled ? (menuData.availableFrom || '06:00') : '',
       availableUntil: menuData.availabilityEnabled ? (menuData.availableUntil || '11:00') : '',
+      dayScheduleEnabled,
+      availableDays: dayScheduleEnabled ? normalizeAvailableDays(menuData.availableDays) : [],
       createdAt: menuData.createdAt || new Date().toISOString()
     };
 
@@ -5385,11 +5388,15 @@ export default function RestaurantPortal() {
                                   ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-300"
                                   : "bg-amber-500/10 border-amber-500/25 text-amber-300"
                               )}>
-                                <span className="flex items-center gap-1.5">
-                                  <Clock size={11} />
-                                  {avail.windowLabel}
+                                <span className="flex items-center gap-1.5 min-w-0">
+                                  {avail.hasDaySchedule && !avail.hasTimeSchedule ? (
+                                    <Calendar size={11} className="shrink-0" />
+                                  ) : (
+                                    <Clock size={11} className="shrink-0" />
+                                  )}
+                                  <span className="truncate">{avail.windowLabel}</span>
                                 </span>
-                                <span className="uppercase tracking-wider text-[9px] font-black">
+                                <span className="uppercase tracking-wider text-[9px] font-black shrink-0">
                                   {avail.isAvailable ? 'Active' : 'Locked'}
                                 </span>
                               </div>
@@ -9693,10 +9700,28 @@ function MenuEditorModal({
   const [availabilityEnabled, setAvailabilityEnabled] = useState(Boolean(initialData?.availabilityEnabled));
   const [availableFrom, setAvailableFrom] = useState(initialData?.availableFrom || '06:00');
   const [availableUntil, setAvailableUntil] = useState(initialData?.availableUntil || '11:00');
+  const [dayScheduleEnabled, setDayScheduleEnabled] = useState(Boolean(initialData?.dayScheduleEnabled));
+  const [availableDays, setAvailableDays] = useState<number[]>(() =>
+    normalizeAvailableDays(initialData?.availableDays)
+  );
   const [isCompressing, setIsCompressing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const toggleDay = (dayValue: number) => {
+    setError(null);
+    setAvailableDays((prev) =>
+      prev.includes(dayValue)
+        ? prev.filter((d) => d !== dayValue)
+        : normalizeAvailableDays([...prev, dayValue])
+    );
+  };
+
+  const applyDayPreset = (days: number[]) => {
+    setError(null);
+    setAvailableDays(normalizeAvailableDays(days));
+  };
 
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -9723,6 +9748,10 @@ function MenuEditorModal({
       setError('Please enter a menu page name (e.g. Kota, Burgers, Fries, Sides).');
       return;
     }
+    if (dayScheduleEnabled && availableDays.length === 0) {
+      setError('Please select at least one day of the week when this menu page unlocks.');
+      return;
+    }
     if (availabilityEnabled && (!availableFrom || !availableUntil)) {
       setError('Please specify both a start time and a lock time for this menu page.');
       return;
@@ -9738,6 +9767,8 @@ function MenuEditorModal({
         availabilityEnabled,
         availableFrom: availabilityEnabled ? availableFrom : '',
         availableUntil: availabilityEnabled ? availableUntil : '',
+        dayScheduleEnabled,
+        availableDays: dayScheduleEnabled ? normalizeAvailableDays(availableDays) : [],
       });
     } finally {
       setSaving(false);
@@ -9881,67 +9912,173 @@ function MenuEditorModal({
             </div>
           </div>
 
-          <div className="bg-indigo-500/10 border border-indigo-500/25 rounded-2xl p-4 space-y-3">
+          <div className="bg-indigo-500/10 border border-indigo-500/25 rounded-2xl p-4 space-y-4">
             <div className="flex items-center justify-between gap-3">
               <div>
                 <h4 className="text-xs font-black uppercase tracking-wider text-indigo-300 flex items-center gap-1.5">
-                  <Clock size={14} />
-                  Scheduled Availability (Start &amp; Lock Time)
+                  <Calendar size={14} />
+                  Unlock on Specific Days
                 </h4>
                 <p className="text-[10px] text-white/55 mt-0.5">
-                  Automatically open this page at the start time (e.g., Breakfast at 06:00) and lock it at the end time (e.g., 11:00).
+                  Restrict this menu page to specific days of the week (all day or combined with a time window).
                 </p>
               </div>
               <button
                 type="button"
                 role="switch"
-                aria-checked={availabilityEnabled}
-                onClick={() => setAvailabilityEnabled(prev => !prev)}
+                aria-checked={dayScheduleEnabled}
+                onClick={() => {
+                  setError(null);
+                  setDayScheduleEnabled((prev) => !prev);
+                }}
                 className={cn(
                   "relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out",
-                  availabilityEnabled ? "bg-indigo-500" : "bg-white/20"
+                  dayScheduleEnabled ? "bg-indigo-500" : "bg-white/20"
                 )}
               >
                 <span
                   className={cn(
                     "pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition duration-200 ease-in-out",
-                    availabilityEnabled ? "translate-x-5" : "translate-x-0"
+                    dayScheduleEnabled ? "translate-x-5" : "translate-x-0"
                   )}
                 />
               </button>
             </div>
 
-            {availabilityEnabled && (
-              <div className="grid grid-cols-2 gap-3 pt-2 border-t border-indigo-500/20">
-                <div>
-                  <label className="block text-[10px] font-black uppercase text-indigo-200 tracking-widest mb-1.5">
-                    Start Time (Opens)
-                  </label>
-                  <input
-                    type="time"
-                    value={availableFrom}
-                    onChange={e => setAvailableFrom(e.target.value)}
-                    className="w-full p-3 bg-[#0c0c0c] border border-indigo-500/30 text-white rounded-xl focus:border-indigo-400 outline-none font-bold text-xs"
-                    required
-                  />
+            {dayScheduleEnabled && (
+              <div className="space-y-3 pt-3 border-t border-indigo-500/20">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-[10px] font-black uppercase text-indigo-200 tracking-widest">
+                    Unlock Days
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => applyDayPreset([1, 2, 3, 4, 5])}
+                      className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[10px] font-bold text-white/75 hover:text-white transition-colors cursor-pointer"
+                    >
+                      Weekdays
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyDayPreset([6, 0])}
+                      className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[10px] font-bold text-white/75 hover:text-white transition-colors cursor-pointer"
+                    >
+                      Weekends
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyDayPreset([1, 2, 3, 4, 5, 6, 0])}
+                      className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[10px] font-bold text-white/75 hover:text-white transition-colors cursor-pointer"
+                    >
+                      All Days
+                    </button>
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-[10px] font-black uppercase text-indigo-200 tracking-widest mb-1.5">
-                    Lock Time (Closes)
-                  </label>
-                  <input
-                    type="time"
-                    value={availableUntil}
-                    onChange={e => setAvailableUntil(e.target.value)}
-                    className="w-full p-3 bg-[#0c0c0c] border border-indigo-500/30 text-white rounded-xl focus:border-indigo-400 outline-none font-bold text-xs"
-                    required
-                  />
+
+                <div className="grid grid-cols-7 gap-1.5">
+                  {MENU_WEEKDAYS.map((day) => {
+                    const isSelected = availableDays.includes(day.value);
+                    return (
+                      <button
+                        key={day.value}
+                        type="button"
+                        aria-pressed={isSelected}
+                        onClick={() => toggleDay(day.value)}
+                        className={cn(
+                          "py-2 rounded-xl border text-[11px] font-black uppercase tracking-wider transition-all cursor-pointer",
+                          isSelected
+                            ? "bg-indigo-600 border-indigo-400 text-white shadow-sm"
+                            : "bg-[#0c0c0c] border-white/10 text-white/50 hover:text-white hover:border-white/25"
+                        )}
+                      >
+                        {day.short}
+                      </button>
+                    );
+                  })}
                 </div>
-                <p className="col-span-2 text-[10px] font-bold text-indigo-200/80">
-                  Page activates daily at {availableFrom} and locks automatically at {availableUntil}.
-                </p>
+
+                {availableDays.length === 0 ? (
+                  <p className="text-[10px] font-bold text-amber-300">
+                    Select at least one day of the week to unlock this menu page.
+                  </p>
+                ) : (
+                  <p className="text-[10px] font-bold text-indigo-200/85">
+                    {availabilityEnabled
+                      ? `Unlocks on ${formatMenuDaysSummary(availableDays)} from ${availableFrom} until ${availableUntil}.`
+                      : `Unlocks all day on ${formatMenuDaysSummary(availableDays)} and stays locked on other days.`}
+                  </p>
+                )}
               </div>
             )}
+
+            <div className="pt-3 border-t border-indigo-500/20 space-y-3">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h4 className="text-xs font-black uppercase tracking-wider text-indigo-300 flex items-center gap-1.5">
+                    <Clock size={14} />
+                    Daily Time Window (Start &amp; Lock Time)
+                  </h4>
+                  <p className="text-[10px] text-white/55 mt-0.5">
+                    Optional: set exact open &amp; lock hours (e.g., Breakfast 06:00 – 11:00).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={availabilityEnabled}
+                  onClick={() => {
+                    setError(null);
+                    setAvailabilityEnabled(prev => !prev);
+                  }}
+                  className={cn(
+                    "relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out",
+                    availabilityEnabled ? "bg-indigo-500" : "bg-white/20"
+                  )}
+                >
+                  <span
+                    className={cn(
+                      "pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition duration-200 ease-in-out",
+                      availabilityEnabled ? "translate-x-5" : "translate-x-0"
+                    )}
+                  />
+                </button>
+              </div>
+
+              {availabilityEnabled && (
+                <div className="grid grid-cols-2 gap-3 pt-2 border-t border-indigo-500/20">
+                  <div>
+                    <label className="block text-[10px] font-black uppercase text-indigo-200 tracking-widest mb-1.5">
+                      Start Time (Opens)
+                    </label>
+                    <input
+                      type="time"
+                      value={availableFrom}
+                      onChange={e => setAvailableFrom(e.target.value)}
+                      className="w-full p-3 bg-[#0c0c0c] border border-indigo-500/30 text-white rounded-xl focus:border-indigo-400 outline-none font-bold text-xs"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-black uppercase text-indigo-200 tracking-widest mb-1.5">
+                      Lock Time (Closes)
+                    </label>
+                    <input
+                      type="time"
+                      value={availableUntil}
+                      onChange={e => setAvailableUntil(e.target.value)}
+                      className="w-full p-3 bg-[#0c0c0c] border border-indigo-500/30 text-white rounded-xl focus:border-indigo-400 outline-none font-bold text-xs"
+                      required
+                    />
+                  </div>
+                  {!dayScheduleEnabled && (
+                    <p className="col-span-2 text-[10px] font-bold text-indigo-200/80">
+                      Page activates daily at {availableFrom} and locks automatically at {availableUntil}.
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="pt-4 border-t border-white/10 flex gap-3">

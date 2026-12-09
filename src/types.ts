@@ -277,6 +277,8 @@ export interface RestaurantMenu {
   availabilityEnabled?: boolean;
   availableFrom?: string;
   availableUntil?: string;
+  dayScheduleEnabled?: boolean;
+  availableDays?: number[]; // 0 = Sunday .. 6 = Saturday
   createdAt?: string;
 }
 

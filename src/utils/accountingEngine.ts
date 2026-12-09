@@ -1046,16 +1046,377 @@ export function calculateAccountingData(
   };
 }
 
+export interface SastDateParts {
+  year: number;
+  month: number; // 1..12
+  day: number; // 1..31
+  dateStr: string; // YYYY-MM-DD in SAST (Africa/Johannesburg)
+}
+
+export interface FiscalPeriodInfo {
+  year: number;
+  monthNum: number; // 1..12
+  monthName: string; // lowercase e.g. 'november'
+  displayName: string; // e.g. 'November 2026'
+  periodKey: string; // e.g. '2026-11'
+  startDateStr: string; // e.g. '2026-11-01'
+  endDateStr: string; // e.g. '2026-11-30'
+}
+
+const FISCAL_MONTH_LIST = [
+  { name: 'january', display: 'January', num: 1 },
+  { name: 'february', display: 'February', num: 2 },
+  { name: 'march', display: 'March', num: 3 },
+  { name: 'april', display: 'April', num: 4 },
+  { name: 'may', display: 'May', num: 5 },
+  { name: 'june', display: 'June', num: 6 },
+  { name: 'july', display: 'July', num: 7 },
+  { name: 'august', display: 'August', num: 8 },
+  { name: 'september', display: 'September', num: 9 },
+  { name: 'october', display: 'October', num: 10 },
+  { name: 'november', display: 'November', num: 11 },
+  { name: 'december', display: 'December', num: 12 },
+];
+
+export function getMonthNumberFromNameOrNum(monthNameOrNum: string | number): number {
+  if (typeof monthNameOrNum === 'number' && Number.isInteger(monthNameOrNum) && monthNameOrNum >= 1 && monthNameOrNum <= 12) {
+    return monthNameOrNum;
+  }
+  const clean = String(monthNameOrNum || '').toLowerCase().trim();
+  const found = FISCAL_MONTH_LIST.find(m => m.name === clean || String(m.num) === clean);
+  return found ? found.num : 9;
+}
+
+export function getFiscalPeriodInfo(year: number, monthNameOrNum: string | number): FiscalPeriodInfo {
+  const monthNum = getMonthNumberFromNameOrNum(monthNameOrNum);
+  const meta = FISCAL_MONTH_LIST[monthNum - 1] || FISCAL_MONTH_LIST[8];
+  const lastDay = new Date(year, monthNum, 0).getDate();
+  const mm = String(monthNum).padStart(2, '0');
+  const dd = String(lastDay).padStart(2, '0');
+  return {
+    year,
+    monthNum,
+    monthName: meta.name,
+    displayName: `${meta.display} ${year}`,
+    periodKey: `${year}-${mm}`,
+    startDateStr: `${year}-${mm}-01`,
+    endDateStr: `${year}-${mm}-${dd}`,
+  };
+}
+
+/**
+ * Resolves ISO strings, Firestore Timestamps, epoch ms, YYYY-MM, YYYY-MM-DD, and DD/MM/YYYY
+ * strictly to calendar parts in South Africa Standard Time (Africa/Johannesburg, UTC+2).
+ */
+export function resolveSastDateParts(raw: any): SastDateParts | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+
+  // 1. Firestore Timestamp or plain object with seconds
+  if (typeof raw === 'object') {
+    if (typeof raw.toDate === 'function') {
+      return resolveSastDateParts(raw.toDate());
+    }
+    const secs = raw.seconds ?? raw._seconds;
+    if (typeof secs === 'number' && !isNaN(secs)) {
+      return resolveSastDateParts(new Date(secs * 1000));
+    }
+    if (raw instanceof Date) {
+      if (isNaN(raw.getTime())) return null;
+      try {
+        const formatted = new Intl.DateTimeFormat('en-CA', {
+          timeZone: 'Africa/Johannesburg',
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+        }).format(raw);
+        const m = formatted.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+        if (m) {
+          return {
+            year: Number(m[1]),
+            month: Number(m[2]),
+            day: Number(m[3]),
+            dateStr: formatted,
+          };
+        }
+      } catch {
+        // Fallback UTC+2 arithmetic
+      }
+      const sast = new Date(raw.getTime() + 2 * 60 * 60 * 1000);
+      const y = sast.getUTCFullYear();
+      const mo = sast.getUTCMonth() + 1;
+      const d = sast.getUTCDate();
+      return {
+        year: y,
+        month: mo,
+        day: d,
+        dateStr: `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`,
+      };
+    }
+    return null;
+  }
+
+  // 2. Numeric epoch ms or seconds
+  if (typeof raw === 'number' && !isNaN(raw)) {
+    const ms = raw < 1e12 ? raw * 1000 : raw;
+    return resolveSastDateParts(new Date(ms));
+  }
+
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  if (!s) return null;
+
+  // 3. Explicit calendar YYYY-MM-DD (no time component -> keep exact calendar day)
+  const ymdExact = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
+  if (ymdExact) {
+    const y = Number(ymdExact[1]);
+    const mo = Number(ymdExact[2]);
+    const d = Number(ymdExact[3]);
+    if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+      return {
+        year: y,
+        month: mo,
+        day: d,
+        dateStr: `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`,
+      };
+    }
+  }
+
+  // 4. Explicit calendar DD/MM/YYYY or DD-MM-YYYY (common South African format)
+  const dmyExact = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+  if (dmyExact) {
+    const d = Number(dmyExact[1]);
+    const mo = Number(dmyExact[2]);
+    const y = Number(dmyExact[3]);
+    if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+      return {
+        year: y,
+        month: mo,
+        day: d,
+        dateStr: `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`,
+      };
+    }
+  }
+
+  // 5. Explicit YYYY-MM period string (e.g. payroll period "2026-11")
+  const ymExact = s.match(/^(\d{4})[-/](\d{1,2})$/);
+  if (ymExact) {
+    const y = Number(ymExact[1]);
+    const mo = Number(ymExact[2]);
+    if (mo >= 1 && mo <= 12) {
+      return {
+        year: y,
+        month: mo,
+        day: 1,
+        dateStr: `${y}-${String(mo).padStart(2, '0')}-01`,
+      };
+    }
+  }
+
+  // 6. Full timestamp string (ISO or RFC) -> convert to SAST (Africa/Johannesburg)
+  const parsed = new Date(s);
+  if (!isNaN(parsed.getTime())) {
+    return resolveSastDateParts(parsed);
+  }
+
+  return null;
+}
+
+export function compareYearMonth(
+  parts: SastDateParts | null,
+  targetYear: number,
+  targetMonth: number
+): -1 | 0 | 1 | null {
+  if (!parts) return null;
+  const lhs = parts.year * 12 + parts.month;
+  const rhs = targetYear * 12 + targetMonth;
+  if (lhs < rhs) return -1;
+  if (lhs > rhs) return 1;
+  return 0;
+}
+
+export function getOrderAccountingDate(o: Order): SastDateParts | null {
+  return resolveSastDateParts(o.createdAt || (o as any).paidAt || (o as any).deliveredAt || (o as any).updatedAt);
+}
+
+export function getExpenseAccountingDate(e: ExpenseRecord): SastDateParts | null {
+  return resolveSastDateParts(e.date || e.createdAt);
+}
+
+export function getPayrollAccountingDate(p: PayrollRecord): SastDateParts | null {
+  return resolveSastDateParts(p.paymentDate || p.period || p.createdAt);
+}
+
+export function getBankTxAccountingDate(bt: BankTransactionRecord): SastDateParts | null {
+  return resolveSastDateParts(bt.date || bt.createdAt);
+}
+
+export interface MonthlyAccountingPackage {
+  period: FiscalPeriodInfo;
+  monthOrders: Order[];
+  monthLiveBookOrders: Order[];
+  monthExpenses: ExpenseRecord[];
+  monthPayrolls: PayrollRecord[];
+  monthBankTxs: BankTransactionRecord[];
+  openingBankBalance: number;
+  closingBankBalance: number;
+  priorSummary: AccountingSummary;
+  monthSummary: AccountingSummary;
+  cumulativeSummary: AccountingSummary;
+  exportSummary: AccountingSummary;
+}
+
+/**
+ * Computes strictly month-scoped financial activity (Orders, Expenses, Payroll, Bank Movements,
+ * P&L, Monthly Tax Returns) alongside continuous carried-forward balances from inception
+ * strictly through the last calendar day of the target month (never including future months).
+ */
+export function calculateMonthlyAccountingData(
+  orders: Order[],
+  expenses: ExpenseRecord[],
+  payrolls: PayrollRecord[],
+  bankTxs: BankTransactionRecord[],
+  year: number,
+  monthNameOrNum: string | number,
+  inceptionStartingCash: number = 0,
+  deliveryPricing?: DeliveryPricingConfig
+): MonthlyAccountingPackage {
+  const period = getFiscalPeriodInfo(year, monthNameOrNum);
+
+  const priorOrders: Order[] = [];
+  const monthOrders: Order[] = [];
+  const priorExpenses: ExpenseRecord[] = [];
+  const monthExpenses: ExpenseRecord[] = [];
+  const priorPayrolls: PayrollRecord[] = [];
+  const monthPayrolls: PayrollRecord[] = [];
+  const priorBankTxs: BankTransactionRecord[] = [];
+  const monthBankTxs: BankTransactionRecord[] = [];
+
+  orders.forEach(o => {
+    const cmp = compareYearMonth(getOrderAccountingDate(o), period.year, period.monthNum);
+    if (cmp === -1) priorOrders.push(o);
+    else if (cmp === 0) monthOrders.push(o);
+  });
+
+  expenses.forEach(e => {
+    const cmp = compareYearMonth(getExpenseAccountingDate(e), period.year, period.monthNum);
+    if (cmp === -1) priorExpenses.push(e);
+    else if (cmp === 0) monthExpenses.push(e);
+  });
+
+  payrolls.forEach(p => {
+    const cmp = compareYearMonth(getPayrollAccountingDate(p), period.year, period.monthNum);
+    if (cmp === -1) priorPayrolls.push(p);
+    else if (cmp === 0) monthPayrolls.push(p);
+  });
+
+  bankTxs.forEach(bt => {
+    const cmp = compareYearMonth(getBankTxAccountingDate(bt), period.year, period.monthNum);
+    if (cmp === -1) priorBankTxs.push(bt);
+    else if (cmp === 0) monthBankTxs.push(bt);
+  });
+
+  const cumulativeOrders = [...priorOrders, ...monthOrders];
+  const cumulativeExpenses = [...priorExpenses, ...monthExpenses];
+  const cumulativePayrolls = [...priorPayrolls, ...monthPayrolls];
+  const cumulativeBankTxs = [...priorBankTxs, ...monthBankTxs];
+
+  const priorSummary = calculateAccountingData(
+    priorOrders,
+    priorExpenses,
+    priorPayrolls,
+    priorBankTxs,
+    inceptionStartingCash,
+    undefined,
+    deliveryPricing
+  );
+
+  const openingBankBalance = Number(priorSummary.capitecSettledBankBalance.toFixed(2));
+
+  const monthSummary = calculateAccountingData(
+    monthOrders,
+    monthExpenses,
+    monthPayrolls,
+    monthBankTxs,
+    openingBankBalance,
+    undefined,
+    deliveryPricing
+  );
+
+  const cumulativeSummary = calculateAccountingData(
+    cumulativeOrders,
+    cumulativeExpenses,
+    cumulativePayrolls,
+    cumulativeBankTxs,
+    inceptionStartingCash,
+    undefined,
+    deliveryPricing
+  );
+
+  const monthLiveBookOrders = monthOrders.filter(isLivePaystackInvoiceOrder);
+  const closingBankBalance = Number(monthSummary.capitecSettledBankBalance.toFixed(2));
+
+  const exportSummary: AccountingSummary = {
+    ...monthSummary,
+    periodLabel: `${period.displayName} (${period.startDateStr} to ${period.endDateStr} SAST)`,
+    ordersCount: monthLiveBookOrders.length,
+    // Continuous Balance Sheet & Clearing figures carried forward strictly up to month-end (never future months)
+    capitecSettledBankBalance: closingBankBalance,
+    capitecAvailableBalance: Math.max(0, Number((closingBankBalance - 150.00).toFixed(2))),
+    bankBalance: closingBankBalance,
+    paystackNetExpected: cumulativeSummary.paystackNetExpected,
+    paystackDepositedInBank: cumulativeSummary.paystackDepositedInBank,
+    paystackUndepositedClearing: cumulativeSummary.paystackUndepositedClearing,
+    paystackInTransitPipeline: cumulativeSummary.paystackInTransitPipeline,
+    accountsReceivable: cumulativeSummary.paystackUndepositedClearing,
+    driverFleetPayables: cumulativeSummary.driverFleetPayables,
+    accruedDriverPayouts: cumulativeSummary.driverFleetPayables,
+    salariedStaffPayrollLiability: cumulativeSummary.salariedStaffPayrollLiability,
+    retainedEarnings: cumulativeSummary.retainedEarnings,
+    ownerCapitalDeposits: cumulativeSummary.ownerCapitalDeposits,
+    // Strict single-month transaction arrays
+    expenseRecords: monthExpenses,
+    payrollRecords: monthPayrolls,
+    bankRecords: monthBankTxs,
+  };
+
+  return {
+    period,
+    monthOrders,
+    monthLiveBookOrders,
+    monthExpenses,
+    monthPayrolls,
+    monthBankTxs,
+    openingBankBalance,
+    closingBankBalance,
+    priorSummary,
+    monthSummary,
+    cumulativeSummary,
+    exportSummary,
+  };
+}
+
 /**
  * Creates or updates Google Sheets Workbook with 8 Accounting Tabs via REST API
  * and optionally moves/files it directly into a designated Google Drive folder.
+ * When a MonthlyAccountingPackage is provided, transaction sheets strictly exclude
+ * other months while continuous Balance Sheet / Ledger accounts carry forward up to month-end.
  */
 export async function exportToGoogleSheets(
   accessToken: string,
   summary: AccountingSummary,
   orders: Order[],
-  targetFolderId?: string
+  targetFolderId?: string,
+  monthlyPackage?: MonthlyAccountingPackage
 ): Promise<{ spreadsheetId: string; spreadsheetUrl: string; folderId?: string }> {
+  const period = monthlyPackage?.period;
+  const periodEndingDate = period ? period.endDateStr : new Date().toISOString().split('T')[0];
+  const periodRangeLabel = period
+    ? `${period.displayName} (${period.startDateStr} to ${period.endDateStr} SAST)`
+    : summary.periodLabel;
+  const monthSummary = monthlyPackage?.monthSummary || summary;
+  const priorSummary = monthlyPackage?.priorSummary;
+  const cumulativeSummary = monthlyPackage?.cumulativeSummary || summary;
+
   // 1. Create Spreadsheet
   const createRes = await fetch('https://sheets.googleapis.com/v4/spreadsheets', {
     method: 'POST',
@@ -1065,7 +1426,9 @@ export async function exportToGoogleSheets(
     },
     body: JSON.stringify({
       properties: {
-        title: `The Crave - Financial Statements & Accounting Books (${new Date().toISOString().split('T')[0]})`
+        title: period
+          ? `The Crave - Financial Statements (${period.displayName})`
+          : `The Crave - Financial Statements & Accounting Books (${periodEndingDate})`
       },
       sheets: [
         { properties: { title: '1_Source_Documents' } },
@@ -1092,7 +1455,6 @@ export async function exportToGoogleSheets(
   // If a target Drive folder is specified, move the newly created Sheet into it
   if (targetFolderId && spreadsheetId) {
     try {
-      // Add sheet to target folder and remove from root
       await fetch(
         `https://www.googleapis.com/drive/v3/files/${spreadsheetId}?addParents=${targetFolderId}&fields=id,parents`,
         {
@@ -1111,22 +1473,27 @@ export async function exportToGoogleSheets(
   // 2. Format and populate each sheet using batchUpdate
   const valueRanges: any[] = [];
 
-  // Filter strictly to live Paystack gateway invoices before populating the sheets
-  const liveBookOrders = orders.filter(isLivePaystackInvoiceOrder);
+  // Filter strictly to live Paystack gateway invoices (already month-filtered when monthlyPackage is passed)
+  const liveBookOrders = monthlyPackage
+    ? monthlyPackage.monthLiveBookOrders
+    : orders.filter(isLivePaystackInvoiceOrder);
+  const monthExpenses = monthlyPackage ? monthlyPackage.monthExpenses : summary.expenseRecords;
+  const monthPayrolls = monthlyPackage ? monthlyPackage.monthPayrolls : summary.payrollRecords;
+  const monthBankTxs = monthlyPackage ? monthlyPackage.monthBankTxs : summary.bankRecords;
 
-  // Tab 1: Source Documents
-  const sourceDocRows = [
-    ['THE CRAVE SOUTH AFRICA - SOURCE DOCUMENTS LOG (LIVE PAYSTACK GATEWAY ONLY • PLATFORM FEE ACCOUNTING)'],
-    ['Generated At', new Date().toLocaleString('en-ZA')],
-    ['Tax Basis', 'Platform Fee Revenue ONLY (Excludes Merchant Subaccounts & Independent Contractor Driver 95%/85% Pass-Throughs)'],
-    [],
-    ['Doc Type', 'Ref Number', 'Date', 'Entity / Customer / Vendor', 'Description', 'Gross Checkout (ZAR)', 'Platform Earned Fees (ZAR)', 'Platform Output VAT (15%)', 'Status'],
+  const formatSastDate = (raw: any, fallback: string) => {
+    const parts = resolveSastDateParts(raw);
+    return parts ? parts.dateStr : fallback;
+  };
+
+  // Tab 1: Source Documents (Strict Month Cutoff — Zero Cross-Month Records)
+  const sourceDocEntries = [
     ...liveBookOrders.map(o => {
       const b = calculatePlatformOrderBreakdown(o);
       return [
         'Sales Invoice (Platform Fees)',
         `INV-CRV-${o.id.substring(0, 8).toUpperCase()}`,
-        o.createdAt ? new Date(o.createdAt).toLocaleDateString('en-ZA') : new Date().toLocaleDateString('en-ZA'),
+        formatSastDate(o.createdAt, periodEndingDate),
         o.customerName || 'Customer',
         `Platform Fee Share (${o.items?.length || 1} items)`,
         b.grossCustomerPaid.toFixed(2),
@@ -1135,10 +1502,10 @@ export async function exportToGoogleSheets(
         (o.status || 'PAID').toUpperCase()
       ];
     }),
-    ...summary.expenseRecords.map(e => [
+    ...monthExpenses.map(e => [
       'Purchase Receipt',
       e.referenceDoc,
-      e.date,
+      formatSastDate(e.date || e.createdAt, periodEndingDate),
       e.vendor,
       e.description,
       (-e.amount).toFixed(2),
@@ -1146,17 +1513,50 @@ export async function exportToGoogleSheets(
       e.vatAmount,
       'PAID'
     ]),
-    ...summary.payrollRecords.map(p => [
+    ...monthPayrolls.map(p => [
       'Pay Slip',
       p.paymentReference,
-      p.paymentDate,
+      formatSastDate(p.paymentDate || p.period, periodEndingDate),
       p.employeeName,
       `Salary Payment (${p.jobPosition})`,
       (-p.netPay).toFixed(2),
       (-p.netPay).toFixed(2),
       0,
       p.paymentStatus
+    ]),
+    ...monthBankTxs.map(bt => [
+      bt.type === 'INFLOW' || bt.amount > 0 ? 'Bank Statement Inflow' : 'Bank Statement Outflow',
+      bt.reference || `BNK-${bt.id.substring(0, 6).toUpperCase()}`,
+      formatSastDate(bt.date || bt.createdAt, periodEndingDate),
+      bt.accountCode || '#1010 Capitec',
+      bt.description,
+      Number(bt.amount || 0).toFixed(2),
+      '0.00',
+      '0.00',
+      bt.status || (bt.reconciled ? 'RECONCILED' : 'MATCHED')
     ])
+  ];
+
+  const sourceDocRows = [
+    ['THE CRAVE SOUTH AFRICA - SOURCE DOCUMENTS LOG (STRICT PERIOD CUTOFF • LIVE PAYSTACK GATEWAY ONLY)'],
+    ['Accounting Period', periodRangeLabel],
+    ['Generated At', new Date().toLocaleString('en-ZA', { timeZone: 'Africa/Johannesburg' })],
+    ['Tax Basis', 'Platform Fee Revenue ONLY (Excludes Merchant Subaccounts & Independent Contractor Driver 95%/85% Pass-Throughs)'],
+    [],
+    ['Doc Type', 'Ref Number', 'Date (SAST)', 'Entity / Customer / Vendor', 'Description', 'Gross Amount (ZAR)', 'Platform Earned Fees (ZAR)', 'Platform Output VAT (15%)', 'Status'],
+    ...(sourceDocEntries.length > 0
+      ? sourceDocEntries
+      : [[
+          'Period Notice',
+          period ? period.periodKey : '-',
+          period ? period.startDateStr : periodEndingDate,
+          'No Entity',
+          `No source documents recorded during ${period ? period.displayName : 'this period'}.`,
+          '0.00',
+          '0.00',
+          '0.00',
+          'EMPTY_PERIOD'
+        ]])
   ];
 
   valueRanges.push({
@@ -1164,27 +1564,49 @@ export async function exportToGoogleSheets(
     values: sourceDocRows
   });
 
-  // Tab 2: General Journal
-  const journalRows = [
+  // Tab 2: General Journal (Month Postings + Opening Cash B/F Continuity Line)
+  const openingCash = monthlyPackage ? monthlyPackage.openingBankBalance : monthSummary.reconciliationAudit.openingBalance;
+  const journalRows: any[][] = [
     ['THE CRAVE SOUTH AFRICA - GENERAL JOURNAL (AGENCY & FEE-ONLY ACCOUNTING)'],
-    ['Chronological raw transaction postings (Debit = Credit) • Restaurant Subaccount Splits & Driver 95%/85% Pass-Throughs Excluded from Platform Turnover'],
+    ['Accounting Period', periodRangeLabel],
+    ['Basis', 'Double-entry postings for the selected period only • Opening Cash B/F carries forward prior-month closing cash'],
     [],
     ['Date', 'Ref #', 'Account Name', 'Debit (ZAR)', 'Credit (ZAR)', 'Description / Particulars'],
-    [new Date().toLocaleDateString('en-ZA'), 'GJ-001', '1020 Paystack Clearing / 1010 Capitec Bank', (summary.totalRevenue + summary.driverAgencyPassThrough).toFixed(2), '', 'Platform Fees + Contractor Driver Agency Cash Collected (Excludes Merchant Subaccount Splits)'],
-    [new Date().toLocaleDateString('en-ZA'), 'GJ-001', '4000 Platform Earned Fee Revenue', '', summary.totalRevenue.toFixed(2), 'Service Fees (R2.70/R3) + Commissions (7-9%/5-6.9% + 10% Extras) + 5% Delivery + 15% Tips'],
-    [new Date().toLocaleDateString('en-ZA'), 'GJ-001', '2010 Driver & Fleet Payables (SARS 3616)', '', summary.driverAgencyPassThrough.toFixed(2), 'Independent Contractor Pass-Through Held for Thursday EFT (95% Del + 85% Tip less 5% COD)'],
-    [new Date().toLocaleDateString('en-ZA'), 'GJ-002', '5000 Fleet & Delivery Adjustments', summary.courierPayoutsExpense.toFixed(2), '', 'Direct Cash Fleet & Delivery Settlement Adjustments (Zero Customer Discounts)'],
-    [new Date().toLocaleDateString('en-ZA'), 'GJ-002', '1010 Capitec Settled Bank Account', '', summary.courierPayoutsExpense.toFixed(2), 'Settlement of Direct Fleet Adjustments'],
-    [new Date().toLocaleDateString('en-ZA'), 'GJ-003', '5100 Google Cloud Run Hosting Expense', summary.cloudRunHostingExpense.toFixed(2), '', 'Infrastructure & Cloud Hosting Fees'],
-    [new Date().toLocaleDateString('en-ZA'), 'GJ-003', '1010 Capitec Settled Bank Account', '', summary.cloudRunHostingExpense.toFixed(2), 'Payment for Google Cloud Infrastructure'],
-    [new Date().toLocaleDateString('en-ZA'), 'GJ-004', '5200 Marketing Expenditure', summary.marketingExpense.toFixed(2), '', 'Ad spend & Promo marketing expenses'],
-    [new Date().toLocaleDateString('en-ZA'), 'GJ-004', '1010 Capitec Settled Bank Account', '', summary.marketingExpense.toFixed(2), 'Payment for Marketing campaigns'],
-    [new Date().toLocaleDateString('en-ZA'), 'GJ-005', '5300 Salaries & Wages (EMP201 Employees Only)', summary.salariesAndWages.toFixed(2), '', 'Gross Salaried Staff Payroll (Excludes Independent Contractor Drivers)'],
-    [new Date().toLocaleDateString('en-ZA'), 'GJ-005', '2020 Salaried Staff Payroll (SARS EMP201)', '', summary.salariedStaffPayrollLiability.toFixed(2), 'Net Staff Salary Liability'],
-    [new Date().toLocaleDateString('en-ZA'), 'GJ-005', '2100 SARS PAYE Tax Payable', '', summary.payeTaxWithheld.toFixed(2), 'Employee Tax Withheld for SARS'],
-    [new Date().toLocaleDateString('en-ZA'), 'GJ-005', '2150 SARS UIF Payable', '', summary.uifTotalDeductions.toFixed(2), 'UIF Employee & Employer Deductions'],
-    [new Date().toLocaleDateString('en-ZA'), 'GJ-006', '6010 Bank & Paystack Processing Fees (65% Platform Net)', summary.bankSpeedpointFees.toFixed(2), '', 'Platform 65% Paystack Net Cost (after 35% Merchant Recovery) + Capitec Bank Fees'],
-    [new Date().toLocaleDateString('en-ZA'), 'GJ-006', '1010 Capitec Settled Bank Account', '', summary.bankSpeedpointFees.toFixed(2), 'Bank & Gateway Fees Deducted']
+    ...(period && openingCash !== 0
+      ? [[
+          period.startDateStr,
+          'OBF-000',
+          '1010 Capitec Settled Bank Account (Opening B/F)',
+          openingCash > 0 ? openingCash.toFixed(2) : '',
+          openingCash < 0 ? Math.abs(openingCash).toFixed(2) : '',
+          `Continuous cash balance brought forward from prior months into ${period.displayName}`
+        ]]
+      : []),
+    [periodEndingDate, 'GJ-001', '1020 Paystack Clearing / 1010 Capitec Bank', (monthSummary.totalRevenue + monthSummary.driverAgencyPassThrough).toFixed(2), '', 'Period Platform Fees + Contractor Driver Agency Cash Collected (Excludes Merchant Subaccounts)'],
+    [periodEndingDate, 'GJ-001', '4000 Platform Earned Fee Revenue', '', monthSummary.totalRevenue.toFixed(2), 'Service Fees (R2.70/R3) + Commissions (7-9%/5-6.9% + 10% Extras) + 5% Delivery + 15% Tips'],
+    [periodEndingDate, 'GJ-001', '2010 Driver & Fleet Payables (SARS 3616)', '', monthSummary.driverAgencyPassThrough.toFixed(2), 'Independent Contractor Pass-Through Held for Thursday EFT (95% Del + 85% Tip less 5% COD)'],
+    [periodEndingDate, 'GJ-002', '5000 Fleet & Delivery Adjustments', monthSummary.courierPayoutsExpense.toFixed(2), '', 'Direct Cash Fleet & Delivery Settlement Adjustments (Zero Customer Discounts)'],
+    [periodEndingDate, 'GJ-002', '1010 Capitec Settled Bank Account', '', monthSummary.courierPayoutsExpense.toFixed(2), 'Settlement of Direct Fleet Adjustments'],
+    [periodEndingDate, 'GJ-003', '5100 Google Cloud Run Hosting Expense', monthSummary.cloudRunHostingExpense.toFixed(2), '', 'Infrastructure & Cloud Hosting Fees'],
+    [periodEndingDate, 'GJ-003', '1010 Capitec Settled Bank Account', '', monthSummary.cloudRunHostingExpense.toFixed(2), 'Payment for Google Cloud Infrastructure'],
+    [periodEndingDate, 'GJ-004', '5200 Marketing Expenditure', monthSummary.marketingExpense.toFixed(2), '', 'Ad spend & Promo marketing expenses'],
+    [periodEndingDate, 'GJ-004', '1010 Capitec Settled Bank Account', '', monthSummary.marketingExpense.toFixed(2), 'Payment for Marketing campaigns'],
+    [periodEndingDate, 'GJ-005', '5300 Salaries & Wages (EMP201 Employees Only)', monthSummary.salariesAndWages.toFixed(2), '', 'Gross Salaried Staff Payroll (Excludes Independent Contractor Drivers)'],
+    [periodEndingDate, 'GJ-005', '2020 Salaried Staff Payroll (SARS EMP201)', '', monthSummary.salariedStaffPayrollLiability.toFixed(2), 'Net Staff Salary Liability'],
+    [periodEndingDate, 'GJ-005', '2100 SARS PAYE Tax Payable', '', monthSummary.payeTaxWithheld.toFixed(2), 'Employee Tax Withheld for SARS'],
+    [periodEndingDate, 'GJ-005', '2150 SARS UIF Payable', '', monthSummary.uifTotalDeductions.toFixed(2), 'UIF Employee & Employer Deductions'],
+    [periodEndingDate, 'GJ-006', '6010 Bank & Paystack Processing Fees (65% Platform Net)', monthSummary.bankSpeedpointFees.toFixed(2), '', 'Platform 65% Paystack Net Cost (after 35% Merchant Recovery) + Capitec Bank Fees'],
+    [periodEndingDate, 'GJ-006', '1010 Capitec Settled Bank Account', '', monthSummary.bankSpeedpointFees.toFixed(2), 'Bank & Gateway Fees Deducted'],
+    ...monthBankTxs.flatMap((bt, idx) => {
+      const isDeposit = bt.type === 'INFLOW' || bt.amount > 0;
+      const amt = Math.abs(bt.amount).toFixed(2);
+      const refCode = `GJ-BNK-${String(idx + 1).padStart(3, '0')}`;
+      const txDate = formatSastDate(bt.date || bt.createdAt, periodEndingDate);
+      return [
+        [txDate, refCode, isDeposit ? '1010 Capitec Settled Bank Account' : (bt.accountCode || '2010 Driver/Vendor Payables'), amt, '', `${bt.description} (Bank Debit)`],
+        [txDate, refCode, isDeposit ? (bt.accountCode || '1020 Paystack Undeposited Clearing') : '1010 Capitec Settled Bank Account', '', amt, `${bt.reference || bt.description} (Bank Credit)`],
+      ];
+    })
   ];
 
   valueRanges.push({
@@ -1192,16 +1614,15 @@ export async function exportToGoogleSheets(
     values: journalRows
   });
 
-  // Tab 3: Cash Receipts & Payments
-  const cashRows = [
-    ['THE CRAVE SOUTH AFRICA - CASH RECEIPTS & PAYMENTS JOURNALS'],
-    [],
-    ['--- CASH RECEIPTS JOURNAL (INFLOWS) ---'],
-    ['Date', 'Ref #', 'Source', 'Gross Checkout (ZAR)', 'Platform Service Fee (ZAR)', 'Platform 5% Delivery Fee (ZAR)', 'Platform Earned Revenue (ZAR)', 'Paystack Ref'],
+  // Tab 3: Cash Receipts & Payments (Strict Month Only)
+  const bankInflows = monthBankTxs.filter(bt => bt.type === 'INFLOW' || bt.amount > 0);
+  const bankOutflows = monthBankTxs.filter(bt => bt.type === 'OUTFLOW' || bt.amount < 0);
+
+  const cashReceiptEntries = [
     ...liveBookOrders.map(o => {
       const b = calculatePlatformOrderBreakdown(o);
       return [
-        o.createdAt ? new Date(o.createdAt).toLocaleDateString('en-ZA') : new Date().toLocaleDateString('en-ZA'),
+        formatSastDate(o.createdAt, periodEndingDate),
         `CRJ-${o.id.substring(0, 6)}`,
         o.customerName || 'Customer',
         b.grossCustomerPaid.toFixed(2),
@@ -1211,27 +1632,63 @@ export async function exportToGoogleSheets(
         o.paystackReference || 'PS-LIVE'
       ];
     }),
-    [],
-    ['--- CASH PAYMENTS JOURNAL (OUTFLOWS) ---'],
-    ['Date', 'Ref #', 'Payee / Vendor', 'Category', 'Description', 'Amount Paid (ZAR)', 'Payment Ref'],
-    ...summary.expenseRecords.map(e => [
-      e.date,
+    ...bankInflows.map(bt => [
+      formatSastDate(bt.date || bt.createdAt, periodEndingDate),
+      `CRJ-BNK-${bt.id.substring(0, 6)}`,
+      bt.description,
+      Math.abs(bt.amount).toFixed(2),
+      '0.00',
+      '0.00',
+      '0.00',
+      bt.reference || 'CAPITEC-IN'
+    ])
+  ];
+
+  const cashPaymentEntries = [
+    ...monthExpenses.map(e => [
+      formatSastDate(e.date || e.createdAt, periodEndingDate),
       `CPJ-${e.id.substring(0, 6)}`,
       e.vendor,
       e.category.toUpperCase(),
       e.description,
-      e.amount,
+      e.amount.toFixed(2),
       e.referenceDoc
     ]),
-    ...summary.payrollRecords.map(p => [
-      p.paymentDate,
+    ...monthPayrolls.map(p => [
+      formatSastDate(p.paymentDate || p.period, periodEndingDate),
       `CPJ-PAY-${p.id.substring(0, 6)}`,
       p.employeeName,
       'PAYROLL',
       `Net Salary - ${p.jobPosition}`,
-      p.netPay,
+      p.netPay.toFixed(2),
       p.paymentReference
+    ]),
+    ...bankOutflows.map(bt => [
+      formatSastDate(bt.date || bt.createdAt, periodEndingDate),
+      `CPJ-BNK-${bt.id.substring(0, 6)}`,
+      bt.description,
+      bt.accountCode || 'BANK_OUTFLOW',
+      bt.clarificationReason || bt.description,
+      Math.abs(bt.amount).toFixed(2),
+      bt.reference || 'CAPITEC-OUT'
     ])
+  ];
+
+  const cashRows = [
+    ['THE CRAVE SOUTH AFRICA - CASH RECEIPTS & PAYMENTS JOURNALS'],
+    ['Accounting Period', periodRangeLabel],
+    [],
+    ['--- CASH RECEIPTS JOURNAL (INFLOWS) ---'],
+    ['Date (SAST)', 'Ref #', 'Source', 'Gross Checkout / Inflow (ZAR)', 'Platform Service Fee (ZAR)', 'Platform 5% Delivery Fee (ZAR)', 'Platform Earned Revenue (ZAR)', 'Paystack / Bank Ref'],
+    ...(cashReceiptEntries.length > 0
+      ? cashReceiptEntries
+      : [[period ? period.startDateStr : periodEndingDate, '-', `No cash receipts recorded in ${period ? period.displayName : 'period'}`, '0.00', '0.00', '0.00', '0.00', '-']]),
+    [],
+    ['--- CASH PAYMENTS JOURNAL (OUTFLOWS) ---'],
+    ['Date (SAST)', 'Ref #', 'Payee / Vendor', 'Category', 'Description', 'Amount Paid (ZAR)', 'Payment Ref'],
+    ...(cashPaymentEntries.length > 0
+      ? cashPaymentEntries
+      : [[period ? period.startDateStr : periodEndingDate, '-', `No cash payments recorded in ${period ? period.displayName : 'period'}`, '-', 'Empty period', '0.00', '-']])
   ];
 
   valueRanges.push({
@@ -1239,25 +1696,27 @@ export async function exportToGoogleSheets(
     values: cashRows
   });
 
-  // Tab 4: General Ledger
+  // Tab 4: General Ledger (Continuous Balance Sheet Accounts + Month & Cumulative Totals up to Month-End)
+  const bankClosing = monthlyPackage ? monthlyPackage.closingBankBalance : cumulativeSummary.capitecSettledBankBalance;
   const ledgerRows = [
-    ['THE CRAVE SOUTH AFRICA - GENERAL LEDGER (ACCOUNTS)'],
+    ['THE CRAVE SOUTH AFRICA - GENERAL LEDGER (CARRIED FORWARD THROUGH MONTH-END)'],
+    ['Period Ending', periodEndingDate, 'Continuous balances carry forward from inception through month-end only (future months excluded)'],
     [],
-    ['Account Code', 'Account Title', 'Type', 'Debit Balance (ZAR)', 'Credit Balance (ZAR)', 'Net Balance (ZAR)'],
-    ['1010', 'Capitec Settled Bank Account', 'Current Asset', summary.capitecSettledBankBalance > 0 ? summary.capitecSettledBankBalance.toFixed(2) : '0.00', summary.capitecSettledBankBalance < 0 ? Math.abs(summary.capitecSettledBankBalance).toFixed(2) : '0.00', summary.capitecSettledBankBalance.toFixed(2)],
-    ['1020', 'Paystack Undeposited Clearing Account (Platform + Driver)', 'Current Asset', summary.paystackUndepositedClearing.toFixed(2), '0.00', summary.paystackUndepositedClearing.toFixed(2)],
-    ['2010', 'Driver & Fleet Payables (SARS 3616 Contractor Pass-Through)', 'Current Liability', '0.00', summary.driverFleetPayables.toFixed(2), (-summary.driverFleetPayables).toFixed(2)],
-    ['2020', 'Salaried Staff Payroll (SARS EMP201)', 'Current Liability', '0.00', summary.salariedStaffPayrollLiability.toFixed(2), (-summary.salariedStaffPayrollLiability).toFixed(2)],
-    ['2100', 'SARS PAYE Tax Payable (Salaried Staff Only)', 'Current Liability', '0.00', summary.payeTaxWithheld.toFixed(2), (-summary.payeTaxWithheld).toFixed(2)],
-    ['2150', 'SARS UIF Payable (2% Salaried Staff Only)', 'Current Liability', '0.00', summary.uifTotalDeductions.toFixed(2), (-summary.uifTotalDeductions).toFixed(2)],
-    ['2200', 'SARS VAT Net Payable (15% on Platform Fees Only)', 'Current Liability', '0.00', summary.vatNetPayable.toFixed(2), (-summary.vatNetPayable).toFixed(2)],
-    ['3000', 'Owner Equity / Retained Earnings', 'Equity', '0.00', summary.retainedEarnings.toFixed(2), summary.retainedEarnings.toFixed(2)],
-    ['4000', 'Platform Earned Fee Revenue (Service, Comm, 5% Del, 15% Tip)', 'Revenue', '0.00', summary.totalRevenue.toFixed(2), summary.totalRevenue.toFixed(2)],
-    ['5000', 'Delivery Promo Subsidies & Direct Fleet Costs', 'Expense', summary.courierPayoutsExpense.toFixed(2), '0.00', summary.courierPayoutsExpense.toFixed(2)],
-    ['5100', 'Google Cloud Run Hosting Expense', 'Expense', summary.cloudRunHostingExpense.toFixed(2), '0.00', summary.cloudRunHostingExpense.toFixed(2)],
-    ['5200', 'Marketing & Promo Expenditure', 'Expense', summary.marketingExpense.toFixed(2), '0.00', summary.marketingExpense.toFixed(2)],
-    ['5300', 'Salaries & Staff Wages (Employees Only)', 'Expense', summary.salariesAndWages.toFixed(2), '0.00', summary.salariesAndWages.toFixed(2)],
-    ['6010', 'Bank & Paystack Processing Fees (65% Platform Net)', 'Operational Expense', summary.bankSpeedpointFees.toFixed(2), '0.00', summary.bankSpeedpointFees.toFixed(2)]
+    ['Account Code', 'Account Title', 'Type', 'Opening B/F (ZAR)', 'Month Movement (ZAR)', `Closing Balance As At ${periodEndingDate} (ZAR)`],
+    ['1010', 'Capitec Settled Bank Account', 'Current Asset (Continuous)', openingCash.toFixed(2), (bankClosing - openingCash).toFixed(2), bankClosing.toFixed(2)],
+    ['1020', 'Paystack Undeposited Clearing Account (Platform + Driver)', 'Current Asset (Continuous)', (priorSummary?.paystackUndepositedClearing || 0).toFixed(2), (cumulativeSummary.paystackUndepositedClearing - (priorSummary?.paystackUndepositedClearing || 0)).toFixed(2), cumulativeSummary.paystackUndepositedClearing.toFixed(2)],
+    ['2010', 'Driver & Fleet Payables (SARS 3616 Contractor Pass-Through)', 'Current Liability (Continuous)', (-(priorSummary?.driverFleetPayables || 0)).toFixed(2), (-monthSummary.driverFleetPayables).toFixed(2), (-cumulativeSummary.driverFleetPayables).toFixed(2)],
+    ['2020', 'Salaried Staff Payroll (SARS EMP201)', 'Current Liability (Continuous)', (-(priorSummary?.salariedStaffPayrollLiability || 0)).toFixed(2), (-monthSummary.salariedStaffPayrollLiability).toFixed(2), (-cumulativeSummary.salariedStaffPayrollLiability).toFixed(2)],
+    ['2100', 'SARS PAYE Tax Payable (Salaried Staff Only)', 'Current Liability (Continuous)', (-(priorSummary?.payeTaxWithheld || 0)).toFixed(2), (-monthSummary.payeTaxWithheld).toFixed(2), (-cumulativeSummary.payeTaxWithheld).toFixed(2)],
+    ['2150', 'SARS UIF Payable (2% Salaried Staff Only)', 'Current Liability (Continuous)', (-(priorSummary?.uifTotalDeductions || 0)).toFixed(2), (-monthSummary.uifTotalDeductions).toFixed(2), (-cumulativeSummary.uifTotalDeductions).toFixed(2)],
+    ['2200', 'SARS VAT Net Payable (15% on Platform Fees Only)', 'Current Liability (Continuous)', (-(priorSummary?.vatNetPayable || 0)).toFixed(2), (-monthSummary.vatNetPayable).toFixed(2), (-cumulativeSummary.vatNetPayable).toFixed(2)],
+    ['3000', 'Owner Capital & Cumulative Retained Earnings', 'Equity (Continuous)', (priorSummary?.retainedEarnings || 0).toFixed(2), monthSummary.netProfitAfterTax.toFixed(2), cumulativeSummary.retainedEarnings.toFixed(2)],
+    ['4000', 'Platform Earned Fee Revenue (Service, Comm, 5% Del, 15% Tip)', 'Revenue (Period / YTD)', (priorSummary?.totalRevenue || 0).toFixed(2), monthSummary.totalRevenue.toFixed(2), cumulativeSummary.totalRevenue.toFixed(2)],
+    ['5000', 'Delivery Promo Subsidies & Direct Fleet Costs', 'Expense (Period / YTD)', (priorSummary?.courierPayoutsExpense || 0).toFixed(2), monthSummary.courierPayoutsExpense.toFixed(2), cumulativeSummary.courierPayoutsExpense.toFixed(2)],
+    ['5100', 'Google Cloud Run Hosting Expense', 'Expense (Period / YTD)', (priorSummary?.cloudRunHostingExpense || 0).toFixed(2), monthSummary.cloudRunHostingExpense.toFixed(2), cumulativeSummary.cloudRunHostingExpense.toFixed(2)],
+    ['5200', 'Marketing & Promo Expenditure', 'Expense (Period / YTD)', (priorSummary?.marketingExpense || 0).toFixed(2), monthSummary.marketingExpense.toFixed(2), cumulativeSummary.marketingExpense.toFixed(2)],
+    ['5300', 'Salaries & Staff Wages (Employees Only)', 'Expense (Period / YTD)', (priorSummary?.salariesAndWages || 0).toFixed(2), monthSummary.salariesAndWages.toFixed(2), cumulativeSummary.salariesAndWages.toFixed(2)],
+    ['6010', 'Bank & Paystack Processing Fees (65% Platform Net)', 'Operational Expense (Period / YTD)', (priorSummary?.bankSpeedpointFees || 0).toFixed(2), monthSummary.bankSpeedpointFees.toFixed(2), cumulativeSummary.bankSpeedpointFees.toFixed(2)]
   ];
 
   valueRanges.push({
@@ -1265,32 +1724,32 @@ export async function exportToGoogleSheets(
     values: ledgerRows
   });
 
-  // Tab 5: Trial Balance
-  const totalDebits = summary.capitecSettledBankBalance + summary.paystackUndepositedClearing + summary.totalExpenses;
-  const totalCredits = summary.driverFleetPayables + summary.salariedStaffPayrollLiability + summary.sarsTaxLiabilityTotal + summary.totalRevenue;
+  // Tab 5: Trial Balance (Cumulative As At Period Ending Date — Excludes Future Months)
+  const totalDebits = bankClosing + cumulativeSummary.paystackUndepositedClearing + cumulativeSummary.totalExpenses;
+  const totalCredits = cumulativeSummary.driverFleetPayables + cumulativeSummary.salariedStaffPayrollLiability + cumulativeSummary.sarsTaxLiabilityTotal + cumulativeSummary.totalRevenue;
 
   const trialRows = [
-    ['THE CRAVE SOUTH AFRICA - TRIAL BALANCE'],
-    ['Period Ending:', new Date().toLocaleDateString('en-ZA')],
+    ['THE CRAVE SOUTH AFRICA - TRIAL BALANCE (AS AT MONTH-END)'],
+    ['Period Ending:', periodEndingDate, periodRangeLabel],
     [],
-    ['Account Code', 'Account Name', 'Debit (ZAR)', 'Credit (ZAR)'],
-    ['1010', 'Capitec Settled Bank Account', summary.capitecSettledBankBalance.toFixed(2), '0.00'],
-    ['1020', 'Paystack Undeposited Clearing Account', summary.paystackUndepositedClearing.toFixed(2), '0.00'],
-    ['2010', 'Driver & Fleet Payables (SARS 3616)', '0.00', summary.driverFleetPayables.toFixed(2)],
-    ['2020', 'Salaried Staff Payroll (SARS EMP201)', '0.00', summary.salariedStaffPayrollLiability.toFixed(2)],
-    ['2100', 'SARS PAYE Tax Liability', '0.00', summary.payeTaxWithheld.toFixed(2)],
-    ['2150', 'SARS UIF Liability', '0.00', summary.uifTotalDeductions.toFixed(2)],
-    ['2200', 'SARS Net VAT Liability', '0.00', summary.vatNetPayable.toFixed(2)],
-    ['3000', 'Retained Earnings', '0.00', summary.retainedEarnings.toFixed(2)],
-    ['4000', 'Platform Earned Fees & Commissions', '0.00', summary.totalRevenue.toFixed(2)],
-    ['5000', 'Delivery Promo Subsidies & Fleet Costs', summary.courierPayoutsExpense.toFixed(2), '0.00'],
-    ['5100', 'Google Cloud Run Hosting', summary.cloudRunHostingExpense.toFixed(2), '0.00'],
-    ['5200', 'Marketing Expenses', summary.marketingExpense.toFixed(2), '0.00'],
-    ['5300', 'Salaries & Wages', summary.salariesAndWages.toFixed(2), '0.00'],
-    ['6010', 'Bank & Paystack Fees (65% Platform Net)', summary.bankSpeedpointFees.toFixed(2), '0.00'],
+    ['Account Code', 'Account Name', 'Opening B/F (ZAR)', 'Month Net (ZAR)', 'Debit C/F (ZAR)', 'Credit C/F (ZAR)'],
+    ['1010', 'Capitec Settled Bank Account', openingCash.toFixed(2), (bankClosing - openingCash).toFixed(2), bankClosing >= 0 ? bankClosing.toFixed(2) : '0.00', bankClosing < 0 ? Math.abs(bankClosing).toFixed(2) : '0.00'],
+    ['1020', 'Paystack Undeposited Clearing Account', (priorSummary?.paystackUndepositedClearing || 0).toFixed(2), (cumulativeSummary.paystackUndepositedClearing - (priorSummary?.paystackUndepositedClearing || 0)).toFixed(2), cumulativeSummary.paystackUndepositedClearing.toFixed(2), '0.00'],
+    ['2010', 'Driver & Fleet Payables (SARS 3616)', (priorSummary?.driverFleetPayables || 0).toFixed(2), monthSummary.driverFleetPayables.toFixed(2), '0.00', cumulativeSummary.driverFleetPayables.toFixed(2)],
+    ['2020', 'Salaried Staff Payroll (SARS EMP201)', (priorSummary?.salariedStaffPayrollLiability || 0).toFixed(2), monthSummary.salariedStaffPayrollLiability.toFixed(2), '0.00', cumulativeSummary.salariedStaffPayrollLiability.toFixed(2)],
+    ['2100', 'SARS PAYE Tax Liability', (priorSummary?.payeTaxWithheld || 0).toFixed(2), monthSummary.payeTaxWithheld.toFixed(2), '0.00', cumulativeSummary.payeTaxWithheld.toFixed(2)],
+    ['2150', 'SARS UIF Liability', (priorSummary?.uifTotalDeductions || 0).toFixed(2), monthSummary.uifTotalDeductions.toFixed(2), '0.00', cumulativeSummary.uifTotalDeductions.toFixed(2)],
+    ['2200', 'SARS Net VAT Liability', (priorSummary?.vatNetPayable || 0).toFixed(2), monthSummary.vatNetPayable.toFixed(2), '0.00', cumulativeSummary.vatNetPayable.toFixed(2)],
+    ['3000', 'Retained Earnings (Cumulative Through Month-End)', (priorSummary?.retainedEarnings || 0).toFixed(2), monthSummary.netProfitAfterTax.toFixed(2), '0.00', cumulativeSummary.retainedEarnings.toFixed(2)],
+    ['4000', 'Platform Earned Fees & Commissions', (priorSummary?.totalRevenue || 0).toFixed(2), monthSummary.totalRevenue.toFixed(2), '0.00', cumulativeSummary.totalRevenue.toFixed(2)],
+    ['5000', 'Delivery Promo Subsidies & Fleet Costs', (priorSummary?.courierPayoutsExpense || 0).toFixed(2), monthSummary.courierPayoutsExpense.toFixed(2), cumulativeSummary.courierPayoutsExpense.toFixed(2), '0.00'],
+    ['5100', 'Google Cloud Run Hosting', (priorSummary?.cloudRunHostingExpense || 0).toFixed(2), monthSummary.cloudRunHostingExpense.toFixed(2), cumulativeSummary.cloudRunHostingExpense.toFixed(2), '0.00'],
+    ['5200', 'Marketing Expenses', (priorSummary?.marketingExpense || 0).toFixed(2), monthSummary.marketingExpense.toFixed(2), cumulativeSummary.marketingExpense.toFixed(2), '0.00'],
+    ['5300', 'Salaries & Wages', (priorSummary?.salariesAndWages || 0).toFixed(2), monthSummary.salariesAndWages.toFixed(2), cumulativeSummary.salariesAndWages.toFixed(2), '0.00'],
+    ['6010', 'Bank & Paystack Fees (65% Platform Net)', (priorSummary?.bankSpeedpointFees || 0).toFixed(2), monthSummary.bankSpeedpointFees.toFixed(2), cumulativeSummary.bankSpeedpointFees.toFixed(2), '0.00'],
     [],
-    ['TOTALS', 'ACCOUNTING BALANCE VERIFICATION', totalDebits.toFixed(2), totalCredits.toFixed(2)],
-    ['RECONCILIATION EQUATION VARIANCE (ZAR)', `${summary.reconciliationAudit.varianceZAR.toFixed(2)} ZAR (${summary.reconciliationAudit.isBalanced ? 'EXACT MATCH 0.00 ZAR' : 'AUDIT VARIANCE DETECTED'})`, '', '']
+    ['TOTALS', 'ACCOUNTING BALANCE VERIFICATION (THROUGH MONTH-END)', '', '', totalDebits.toFixed(2), totalCredits.toFixed(2)],
+    ['BANK CONTINUITY CHECK', `Opening B/F (${openingCash.toFixed(2)}) + Inflows (${monthSummary.reconciliationAudit.totalPeriodInflows.toFixed(2)}) - Outflows (${monthSummary.reconciliationAudit.totalPeriodOutflows.toFixed(2)}) = Closing (${bankClosing.toFixed(2)})`, '', '', '', `${monthSummary.reconciliationAudit.varianceZAR.toFixed(2)} ZAR Variance`]
   ];
 
   valueRanges.push({
@@ -1298,38 +1757,38 @@ export async function exportToGoogleSheets(
     values: trialRows
   });
 
-  // Tab 6: Income Statement (P&L)
+  // Tab 6: Income Statement (P&L — Strictly Selected Month Activity Only)
   const pnlRows = [
     ['THE CRAVE SOUTH AFRICA - STATEMENT OF COMPREHENSIVE INCOME (P&L)'],
-    ['For the Period Ended', new Date().toLocaleDateString('en-ZA')],
-    ['Accounting Basis', 'Platform Fee Revenue Only (Excludes Merchant Subaccount Splits & Driver 95%/85% Contractor Pass-Throughs)'],
+    ['For the Period Ended', periodEndingDate, periodRangeLabel],
+    ['Accounting Basis', 'Strict Period Activity Only • Platform Fee Revenue Only (Excludes Merchant Subaccounts & Contractor Drivers)'],
     [],
-    ['PLATFORM EARNED REVENUE', 'AMOUNT (ZAR)'],
-    ['Platform Service Fees (R2.70 <R50 / R3.00 R50+)', summary.platformServiceFees.toFixed(2)],
-    ['Platform 5% Delivery Fees (Online, COD & In-House >R10)', summary.deliveryFeesRevenue.toFixed(2)],
-    ['Merchant Commission Revenue (7%-9% / 5%-6.9% Owner Tier + 10% Extras)', summary.merchantCommissions.toFixed(2)],
-    ['Platform Tip Fees Revenue (15%)', summary.platformTipFees.toFixed(2)],
-    ['TOTAL TAXABLE PLATFORM REVENUE', summary.totalRevenue.toFixed(2)],
+    ['PLATFORM EARNED REVENUE (PERIOD ONLY)', 'AMOUNT (ZAR)'],
+    ['Platform Service Fees (R2.70 <R50 / R3.00 R50+)', monthSummary.platformServiceFees.toFixed(2)],
+    ['Platform 5% Delivery Fees (Online, COD & In-House >R10)', monthSummary.deliveryFeesRevenue.toFixed(2)],
+    ['Merchant Commission Revenue (7%-9% / 5%-6.9% Owner Tier + 10% Extras)', monthSummary.merchantCommissions.toFixed(2)],
+    ['Platform Tip Fees Revenue (15%)', monthSummary.platformTipFees.toFixed(2)],
+    ['TOTAL TAXABLE PLATFORM REVENUE', monthSummary.totalRevenue.toFixed(2)],
     [],
     ['AGENCY PASS-THROUGH FUNDS (NON-TAXABLE MEMO)', 'AMOUNT (ZAR)'],
-    ['Restaurant Paystack Subaccount Pass-Through (Excluded)', summary.restaurantSubaccountPassThrough.toFixed(2)],
-    ['Independent Contractor Driver Earnings (#2010 SARS 3616: 95% Del + 85% Tip - 5% COD)', summary.driverAgencyPassThrough.toFixed(2)],
+    ['Restaurant Paystack Subaccount Pass-Through (Excluded)', monthSummary.restaurantSubaccountPassThrough.toFixed(2)],
+    ['Independent Contractor Driver Earnings (#2010 SARS 3616: 95% Del + 85% Tip - 5% COD)', monthSummary.driverAgencyPassThrough.toFixed(2)],
     [],
     ['LESS: DIRECT DELIVERY PROMO SUBSIDIES', ''],
-    ['Platform-Funded Delivery Fee Discounts & Direct Costs', (-summary.courierPayoutsExpense).toFixed(2)],
-    ['GROSS PROFIT', summary.grossProfit.toFixed(2)],
+    ['Platform-Funded Delivery Fee Discounts & Direct Costs', (-monthSummary.courierPayoutsExpense).toFixed(2)],
+    ['GROSS PROFIT', monthSummary.grossProfit.toFixed(2)],
     [],
-    ['LESS: OPERATING EXPENSES', ''],
-    ['Google Cloud Run Hosting & Infrastructure', (-summary.cloudRunHostingExpense).toFixed(2)],
-    ['Marketing & Brand Promotion', (-summary.marketingExpense).toFixed(2)],
-    ['Salaries, Staff Wages & Allowances (EMP201 Employees Only)', (-summary.salariesAndWages).toFixed(2)],
-    ['Paystack (65% Platform Net) & Capitec Bank Fees (#6010)', (-summary.bankSpeedpointFees).toFixed(2)],
-    ['Other General Operational Expenses', (-summary.otherExpenses).toFixed(2)],
-    ['TOTAL OPERATING EXPENSES', (-summary.totalExpenses + summary.courierPayoutsExpense).toFixed(2)],
+    ['LESS: OPERATING EXPENSES (PERIOD ONLY)', ''],
+    ['Google Cloud Run Hosting & Infrastructure', (-monthSummary.cloudRunHostingExpense).toFixed(2)],
+    ['Marketing & Brand Promotion', (-monthSummary.marketingExpense).toFixed(2)],
+    ['Salaries, Staff Wages & Allowances (EMP201 Employees Only)', (-monthSummary.salariesAndWages).toFixed(2)],
+    ['Paystack (65% Platform Net) & Capitec Bank Fees (#6010)', (-monthSummary.bankSpeedpointFees).toFixed(2)],
+    ['Other General Operational Expenses', (-monthSummary.otherExpenses).toFixed(2)],
+    ['TOTAL OPERATING EXPENSES', (-monthSummary.totalExpenses + monthSummary.courierPayoutsExpense).toFixed(2)],
     [],
-    ['NET OPERATING PROFIT BEFORE TAX', summary.netOperatingProfitBeforeTax.toFixed(2)],
-    ['Estimated SARS Corporate Income Tax (27%)', (-summary.estimatedCorporateTax27Percent).toFixed(2)],
-    ['NET PROFIT AFTER TAX', summary.netProfitAfterTax.toFixed(2)]
+    ['NET OPERATING PROFIT BEFORE TAX', monthSummary.netOperatingProfitBeforeTax.toFixed(2)],
+    ['Estimated SARS Corporate Income Tax (27%)', (-monthSummary.estimatedCorporateTax27Percent).toFixed(2)],
+    ['NET PROFIT AFTER TAX (PERIOD)', monthSummary.netProfitAfterTax.toFixed(2)]
   ];
 
   valueRanges.push({
@@ -1337,33 +1796,34 @@ export async function exportToGoogleSheets(
     values: pnlRows
   });
 
-  // Tab 7: Balance Sheet
-  const totalAssets = summary.capitecSettledBankBalance + summary.paystackUndepositedClearing;
-  const totalLiabilities = summary.driverFleetPayables + summary.salariedStaffPayrollLiability + summary.sarsTaxLiabilityTotal;
-  const totalEquity = summary.retainedEarnings;
+  // Tab 7: Balance Sheet (Continuous As At Period Ending Date — Excludes Future Months)
+  const totalAssets = bankClosing + cumulativeSummary.paystackUndepositedClearing;
+  const totalLiabilities = cumulativeSummary.driverFleetPayables + cumulativeSummary.salariedStaffPayrollLiability + cumulativeSummary.sarsTaxLiabilityTotal;
+  const totalEquity = cumulativeSummary.retainedEarnings;
 
   const bsRows = [
     ['THE CRAVE SOUTH AFRICA - STATEMENT OF FINANCIAL POSITION (BALANCE SHEET)'],
-    ['As at:', new Date().toLocaleDateString('en-ZA')],
+    ['As at:', periodEndingDate, periodRangeLabel],
+    ['Continuity Rule', `Carries forward cumulative permanent balances from inception through ${periodEndingDate} (excludes future months).`],
     [],
     ['ASSETS', 'AMOUNT (ZAR)'],
     ['Current Assets:', ''],
-    ['  1010 Capitec Settled Bank Account', summary.capitecSettledBankBalance.toFixed(2)],
-    ['  1020 Paystack Undeposited Clearing Account (T+1 Platform & Driver)', summary.paystackUndepositedClearing.toFixed(2)],
+    ['  1010 Capitec Settled Bank Account (Opening B/F + Month Movements)', bankClosing.toFixed(2)],
+    ['  1020 Paystack Undeposited Clearing Account (T+1 Platform & Driver)', cumulativeSummary.paystackUndepositedClearing.toFixed(2)],
     ['TOTAL ASSETS', totalAssets.toFixed(2)],
     [],
     ['LIABILITIES', 'AMOUNT (ZAR)'],
     ['Current Liabilities:', ''],
-    ['  2010 Driver & Fleet Payables (SARS 3616 Contractor Pass-Through)', summary.driverFleetPayables.toFixed(2)],
-    ['  2020 Salaried Staff Payroll (SARS EMP201)', summary.salariedStaffPayrollLiability.toFixed(2)],
-    ['  2100 SARS PAYE Tax Payable', summary.payeTaxWithheld.toFixed(2)],
-    ['  2150 SARS UIF Payable', summary.uifTotalDeductions.toFixed(2)],
-    ['  2200 SARS VAT Net Payable', summary.vatNetPayable.toFixed(2)],
-    ['  2300 SARS Corporate Tax Provision (27%)', summary.estimatedCorporateTax27Percent.toFixed(2)],
+    ['  2010 Driver & Fleet Payables (SARS 3616 Contractor Pass-Through)', cumulativeSummary.driverFleetPayables.toFixed(2)],
+    ['  2020 Salaried Staff Payroll (SARS EMP201)', cumulativeSummary.salariedStaffPayrollLiability.toFixed(2)],
+    ['  2100 SARS PAYE Tax Payable', cumulativeSummary.payeTaxWithheld.toFixed(2)],
+    ['  2150 SARS UIF Payable', cumulativeSummary.uifTotalDeductions.toFixed(2)],
+    ['  2200 SARS VAT Net Payable', cumulativeSummary.vatNetPayable.toFixed(2)],
+    ['  2300 SARS Corporate Tax Provision (27%)', cumulativeSummary.estimatedCorporateTax27Percent.toFixed(2)],
     ['TOTAL LIABILITIES', totalLiabilities.toFixed(2)],
     [],
     ['EQUITY', 'AMOUNT (ZAR)'],
-    ['  3000 Retained Earnings / Net Profit', summary.retainedEarnings.toFixed(2)],
+    ['  3000 Cumulative Retained Earnings (Inception through Month-End)', cumulativeSummary.retainedEarnings.toFixed(2)],
     ['TOTAL EQUITY', totalEquity.toFixed(2)],
     [],
     ['TOTAL LIABILITIES & EQUITY', (totalLiabilities + totalEquity).toFixed(2)]
@@ -1374,33 +1834,34 @@ export async function exportToGoogleSheets(
     values: bsRows
   });
 
-  // Tab 8: SARS Tax Returns
+  // Tab 8: SARS Tax Returns (Strict Selected Tax Month + Cumulative CIT Memo)
   const taxRows = [
     ['SOUTH AFRICAN REVENUE SERVICE (SARS) TAX RETURNS & COMPLIANCE SUMMARY'],
     ['Company:', 'The Crave Marketplace (Pty) Ltd'],
     ['SARS Tax Ref:', '9012345678'],
-    ['Generated Date:', new Date().toLocaleDateString('en-ZA')],
+    ['Tax Period:', period ? `${period.periodKey} (${period.displayName})` : periodEndingDate],
     ['Statutory Basis:', 'Taxed strictly on Platform Fees (Service + Commissions + 5% Delivery + 15% Tips). Restaurant subaccount payouts & independent contractor driver 95%/85% payouts are excluded.'],
     [],
-    ['--- SARS EMP201 RETURN (SALARIED EMPLOYEES ONLY • EXCLUDES SARS 3616 DRIVERS) ---'],
+    ['--- SARS EMP201 RETURN (PERIOD EMPLOYEES ONLY • EXCLUDES SARS 3616 DRIVERS) ---'],
     ['Code', 'Description', 'Amount (ZAR)'],
-    ['4018', 'PAYE (Employees Income Tax Withheld)', summary.payeTaxWithheld.toFixed(2)],
-    ['4141', 'UIF Employee Contribution (1%)', (summary.uifTotalDeductions / 2).toFixed(2)],
-    ['4142', 'UIF Employer Contribution (1%)', (summary.uifTotalDeductions / 2).toFixed(2)],
-    ['4120', 'Skills Development Levy (SDL 1%)', summary.sdlTaxLiability.toFixed(2)],
-    ['TOTAL EMP201 PAYABLE TO SARS', (summary.payeTaxWithheld + summary.uifTotalDeductions + summary.sdlTaxLiability).toFixed(2)],
+    ['4018', 'PAYE (Employees Income Tax Withheld)', monthSummary.payeTaxWithheld.toFixed(2)],
+    ['4141', 'UIF Employee Contribution (1%)', (monthSummary.uifTotalDeductions / 2).toFixed(2)],
+    ['4142', 'UIF Employer Contribution (1%)', (monthSummary.uifTotalDeductions / 2).toFixed(2)],
+    ['4120', 'Skills Development Levy (SDL 1%)', monthSummary.sdlTaxLiability.toFixed(2)],
+    ['TOTAL EMP201 PAYABLE TO SARS', (monthSummary.payeTaxWithheld + monthSummary.uifTotalDeductions + monthSummary.sdlTaxLiability).toFixed(2)],
     [],
-    ['--- SARS VAT201 RETURN (VALUE ADDED TAX @ 15% ON PLATFORM FEES) ---'],
+    ['--- SARS VAT201 RETURN (PERIOD VALUE ADDED TAX @ 15% ON PLATFORM FEES) ---'],
     ['Code', 'Description', 'Amount (ZAR)'],
-    ['Taxable Platform Fee Turnover (Incl VAT)', summary.totalRevenue.toFixed(2)],
-    ['Standard Rate Output VAT (15% on Platform Fees Only)', summary.vatOutput15Percent.toFixed(2)],
-    ['Less: Input VAT (15% on Operating Expenses)', (-summary.vatInput15Percent).toFixed(2)],
-    ['NET VAT PAYABLE TO SARS', summary.vatNetPayable.toFixed(2)],
+    ['Taxable Platform Fee Turnover (Incl VAT)', monthSummary.totalRevenue.toFixed(2)],
+    ['Standard Rate Output VAT (15% on Platform Fees Only)', monthSummary.vatOutput15Percent.toFixed(2)],
+    ['Less: Input VAT (15% on Operating Expenses)', (-monthSummary.vatInput15Percent).toFixed(2)],
+    ['NET VAT PAYABLE TO SARS', monthSummary.vatNetPayable.toFixed(2)],
     [],
     ['--- SARS ITR14 CORPORATE INCOME TAX (27%) ---'],
-    ['Taxable Net Operating Income (Platform Fees Less OpEx)', summary.netOperatingProfitBeforeTax.toFixed(2)],
+    ['Period Taxable Net Operating Income (Platform Fees Less OpEx)', monthSummary.netOperatingProfitBeforeTax.toFixed(2)],
     ['Corporate Tax Rate', '27.0%'],
-    ['ESTIMATED CORPORATE TAX LIABILITY', summary.estimatedCorporateTax27Percent.toFixed(2)]
+    ['PERIOD ESTIMATED CORPORATE TAX LIABILITY', monthSummary.estimatedCorporateTax27Percent.toFixed(2)],
+    ['CUMULATIVE YTD CIT PROVISION (THROUGH MONTH-END)', cumulativeSummary.estimatedCorporateTax27Percent.toFixed(2)]
   ];
 
   valueRanges.push({
@@ -1432,11 +1893,11 @@ export async function exportToGoogleSheets(
 /**
  * Generates an official SARS VAT201 Declaration Return CSV file
  */
-export function generateSarsVat201Csv(summary: AccountingSummary): string {
-  const period = new Date().toISOString().slice(0, 7);
+export function generateSarsVat201Csv(summary: AccountingSummary, periodInfo?: FiscalPeriodInfo): string {
+  const period = periodInfo?.periodKey || new Date().toISOString().slice(0, 7);
   const rows: string[][] = [
     ['SARS VAT201 DECLARATION RETURN', 'THE CRAVE (PTY) LTD', 'REG: 2026/634293/07'],
-    ['Tax Period', period, `Generated: ${new Date().toISOString()}`],
+    ['Tax Period', periodInfo ? `${period} (${periodInfo.displayName})` : period, `Generated: ${new Date().toISOString()}`],
     [''],
     ['PART A - CALCULATION OF OUTPUT TAX', 'AMOUNT (EXCL VAT)', 'VAT RATE', 'OUTPUT TAX (ZAR)'],
     ['Field 1: Standard Rated Supplies (15%)', summary.vatStandardRatedSupplies.toFixed(2), '15%', summary.vatOutput15Percent.toFixed(2)],
@@ -1460,12 +1921,12 @@ export function generateSarsVat201Csv(summary: AccountingSummary): string {
 /**
  * Generates an official SARS EMP201 Monthly Employer Payroll Declaration CSV file
  */
-export function generateSarsEmp201Csv(summary: AccountingSummary): string {
-  const period = new Date().toISOString().slice(0, 7);
+export function generateSarsEmp201Csv(summary: AccountingSummary, periodInfo?: FiscalPeriodInfo): string {
+  const period = periodInfo?.periodKey || new Date().toISOString().slice(0, 7);
   const totalEmp201 = Number((summary.payeTaxWithheld + summary.uifTotalDeductions + summary.sdlTaxLiability).toFixed(2));
   const rows: string[][] = [
     ['SARS EMP201 MONTHLY EMPLOYER DECLARATION', 'THE CRAVE (PTY) LTD', 'REG: 2026/634293/07'],
-    ['Tax Period', period, `Payment Due Date: 7th of next month`],
+    ['Tax Period', periodInfo ? `${period} (${periodInfo.displayName})` : period, `Payment Due Date: 7th of next month`],
     [''],
     ['SARS TAX CODE', 'DESCRIPTION', 'LIABILITY (ZAR)'],
     ['4018', 'Employees Tax (PAYE Withheld)', summary.payeTaxWithheld.toFixed(2)],
@@ -1603,30 +2064,134 @@ export function generateCapitecBatchPaymentCsv(
  */
 export function generateErpJournalEntriesCsv(
   summary: AccountingSummary,
-  bankTxs: BankTransactionRecord[]
+  bankTxs: BankTransactionRecord[],
+  periodInfo?: FiscalPeriodInfo
 ): string {
-  const dateStr = new Date().toISOString().split('T')[0];
+  const dateStr = periodInfo ? periodInfo.endDateStr : new Date().toISOString().split('T')[0];
+  const periodLabel = periodInfo ? `${periodInfo.displayName} (${periodInfo.startDateStr} to ${periodInfo.endDateStr} SAST)` : summary.periodLabel;
+  const openingCash = Number((summary.reconciliationAudit?.openingBalance || 0).toFixed(2));
+  const closingCash = Number((summary.capitecSettledBankBalance || 0).toFixed(2));
+
   const rows: string[][] = [
     ['Date', 'Account Code', 'Account Name', 'Debit (ZAR)', 'Credit (ZAR)', 'Memo / Reference', 'Tax Code', 'Reconciled Status'],
-    // 1. Bank Account (Capitec)
-    [dateStr, '#1000', 'Capitec Business Operating Account', summary.capitecSettledBankBalance.toFixed(2), '0.00', 'Settled Bank Balance per Statement', 'N/A', 'RECONCILED'],
-    // 2. Paystack Clearing
-    [dateStr, '#1050', 'Paystack Undeposited Clearing Account', summary.paystackInTransitPipeline.toFixed(2), '0.00', 'In-Transit Unsettled Card Sales Pipeline', 'N/A', 'PENDING_PAYOUT'],
-    // 3. Driver Payables
-    [dateStr, '#2010', 'Courier & Logistics Contractor Payables (SARS 3616)', '0.00', summary.driverFleetPayables.toFixed(2), 'Independent Contractor Pass-Through (95% Del + 85% Tip less 5% COD)', '3616', 'ACCRUED'],
-    // 4. Payroll Payables
-    [dateStr, '#2020', 'Salaried Staff Payroll Payables', '0.00', summary.salariedStaffPayrollLiability.toFixed(2), 'Net Salaries Payable (Employees Only)', 'EMP201', 'ACCRUED'],
-    // 5. SARS Output VAT
-    [dateStr, '#2200', 'SARS Output VAT Payable', '0.00', summary.vatOutput15Percent.toFixed(2), '15% VAT on Platform Fee Revenue Only', 'VAT201', 'ACCRUED'],
-    // 6. SARS Input VAT
-    [dateStr, '#2100', 'SARS Input VAT Claimable', summary.vatInput15Percent.toFixed(2), '0.00', '15% Input VAT Claimable on Expenses & Bank Fees', 'VAT201', 'CLAIMABLE'],
-    // 7. Founder Capital
-    [dateStr, '#3000', 'Shareholder Capital / Director Loan', '0.00', summary.ownerCapitalDeposits.toFixed(2), 'Director Equity Injections (L Mabuya)', 'EQUITY', 'VERIFIED'],
-    // 8. Platform Revenues
-    [dateStr, '#4000', 'Platform Earned Fees & Merchant Commissions', '0.00', summary.totalRevenue.toFixed(2), 'Service Fees + Commissions + 5% Delivery + 15% Tip Fees', 'STD_15', 'EARNED'],
-    // 9. Bank Fees
-    [dateStr, '#6010', 'Capitec Bank & Paystack Net Fees (65% Platform)', summary.bankSpeedpointFees.toFixed(2), '0.00', 'Monthly Account Fee & 65% Platform Net Gateway Charges', 'INPUT_VAT', 'VERIFIED']
+    // 1. Bank Account (Capitec Closing Balance C/F)
+    [
+      dateStr,
+      '#1010',
+      'Capitec Business Operating Account (Closing C/F)',
+      closingCash >= 0 ? closingCash.toFixed(2) : '0.00',
+      closingCash < 0 ? Math.abs(closingCash).toFixed(2) : '0.00',
+      `Continuous Closing Balance as at ${dateStr} (Opening B/F: R${openingCash.toFixed(2)}) — ${periodLabel}`,
+      'N/A',
+      'RECONCILED'
+    ],
+    // 2. Paystack Clearing (Cumulative through Month-End)
+    [
+      dateStr,
+      '#1050',
+      'Paystack Undeposited Clearing Account (As At Month-End)',
+      summary.paystackInTransitPipeline >= 0 ? summary.paystackInTransitPipeline.toFixed(2) : '0.00',
+      summary.paystackInTransitPipeline < 0 ? Math.abs(summary.paystackInTransitPipeline).toFixed(2) : '0.00',
+      `Continuous In-Transit Card Pipeline through ${dateStr}`,
+      'N/A',
+      'PENDING_PAYOUT'
+    ],
+    // 3. Driver Payables (Cumulative through Month-End)
+    [
+      dateStr,
+      '#2010',
+      'Courier & Logistics Contractor Payables (SARS 3616)',
+      '0.00',
+      summary.driverFleetPayables.toFixed(2),
+      `Continuous Contractor Balance through ${dateStr} (95% Del + 85% Tip less 5% COD)`,
+      '3616',
+      'ACCRUED'
+    ],
+    // 4. Payroll Payables (Cumulative through Month-End)
+    [
+      dateStr,
+      '#2020',
+      'Salaried Staff Payroll Payables',
+      '0.00',
+      summary.salariedStaffPayrollLiability.toFixed(2),
+      `Net Salaries Payable through ${dateStr} (Employees Only)`,
+      'EMP201',
+      'ACCRUED'
+    ],
+    // 5. SARS Output VAT (Selected Period Only)
+    [
+      dateStr,
+      '#2200',
+      'SARS Output VAT Payable (Period)',
+      '0.00',
+      summary.vatOutput15Percent.toFixed(2),
+      `Period Output VAT (15% on Platform Fees) — ${periodLabel}`,
+      'VAT201',
+      'ACCRUED'
+    ],
+    // 6. SARS Input VAT (Selected Period Only)
+    [
+      dateStr,
+      '#2100',
+      'SARS Input VAT Claimable (Period)',
+      summary.vatInput15Percent.toFixed(2),
+      '0.00',
+      `Period Input VAT Claimable on Expenses & Bank Fees — ${periodLabel}`,
+      'VAT201',
+      'CLAIMABLE'
+    ],
+    // 7. Founder Capital / Retained Earnings (Continuous through Month-End)
+    [
+      dateStr,
+      '#3000',
+      'Shareholder Capital / Director Loan',
+      '0.00',
+      summary.ownerCapitalDeposits.toFixed(2),
+      `Cumulative Director Equity Injections through ${dateStr}`,
+      'EQUITY',
+      'VERIFIED'
+    ],
+    // 8. Platform Revenues (Selected Period Only)
+    [
+      dateStr,
+      '#4000',
+      'Platform Earned Fees & Merchant Commissions (Period)',
+      '0.00',
+      summary.totalRevenue.toFixed(2),
+      `Period Earned Fees (${summary.ordersCount} invoices) — ${periodLabel}`,
+      'STD_15',
+      'EARNED'
+    ],
+    // 9. Bank Fees (Selected Period Only)
+    [
+      dateStr,
+      '#6010',
+      'Capitec Bank & Paystack Net Fees (65% Platform Period)',
+      summary.bankSpeedpointFees.toFixed(2),
+      '0.00',
+      `Period Account Fees & 65% Platform Net Gateway Charges — ${periodLabel}`,
+      'INPUT_VAT',
+      'VERIFIED'
+    ]
   ];
+
+  // Append strict period bank statement transactions dated in SAST
+  bankTxs.forEach((bt) => {
+    const txParts = getBankTxAccountingDate(bt);
+    const txDate = txParts ? txParts.dateStr : dateStr;
+    const isInflow = bt.type === 'INFLOW' || bt.amount > 0;
+    const amt = Math.abs(Number(bt.amount || 0)).toFixed(2);
+    rows.push([
+      txDate,
+      bt.accountCode || (isInflow ? '#1010' : '#2010'),
+      bt.description || 'Capitec Bank Statement Entry',
+      isInflow ? amt : '0.00',
+      isInflow ? '0.00' : amt,
+      `${bt.reference || 'CAPITEC'} — ${bt.clarificationReason || bt.description}`,
+      bt.accountCode === '#6010' ? 'INPUT_VAT' : 'N/A',
+      bt.status || (bt.reconciled ? 'RECONCILED' : 'MATCHED')
+    ]);
+  });
 
   return rows.map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\n');
 }
@@ -1698,7 +2263,7 @@ export function getFiscalMonthsForYear(year: number = 2026): MonthlyFiscalFile[]
       fileName: m.name,
       periodKey: `${year}-${String(m.num).padStart(2, '0')}`,
       isOperationalMonth: true,
-      status: m.name === 'september' ? 'EXPORTED_TO_DRIVE' : (m.name === 'october' ? 'SCHEDULED_MONTH_END' : 'PENDING'),
+      status: 'PENDING',
       description: m.name === 'september' 
         ? 'Official Inception Books: Starting cash R0.00, Director loan injections R300.00, Capitec R150 reserve hold, commercial launch'
         : `Accounting books and tax reconciliation for ${m.display} ${year}`
@@ -1714,7 +2279,7 @@ export function getFiscalMonthsForYear(year: number = 2026): MonthlyFiscalFile[]
     fileName: m.name,
     periodKey: `${year}-${String(m.num).padStart(2, '0')}`,
     isOperationalMonth: true,
-    status: 'SCHEDULED_MONTH_END',
+    status: 'PENDING',
     description: `Full 12-month fiscal schedule: Accounting books for ${m.display} ${year}`
   }));
 }
@@ -1722,36 +2287,35 @@ export function getFiscalMonthsForYear(year: number = 2026): MonthlyFiscalFile[]
 /**
  * Automates export of a monthly financial workbook into the Google Drive directory.
  * Creates an annual directory (e.g. "2026") inside Master Drive, and creates/saves the
- * monthly Google Sheet named with that month (e.g. "september") containing all 8 accounting tabs.
+ * monthly Google Sheet named with that month (e.g. "november") containing all 8 accounting tabs.
+ * Enforces strict month cutoff for transactions with zero cross-month fallback.
  */
 export async function exportMonthlyBooksToGoogleDrive(
   accessToken: string | null,
   year: number,
   monthName: string,
-  summary: AccountingSummary,
+  monthlyPackageOrSummary: MonthlyAccountingPackage | AccountingSummary,
   orders: Order[],
   masterFolderId: string = '1ifhynD9I0fk5P0i_hVMUOA87a-_v8xbX'
 ): Promise<{ success: boolean; spreadsheetId?: string; spreadsheetUrl?: string; folderId?: string; fileName: string; message: string }> {
-  const cleanMonth = monthName.toLowerCase().trim();
-  const fileName = cleanMonth; // e.g. "september"
-  const formattedTitle = `${fileName} - The Crave Financial Books (${year})`;
+  const period = getFiscalPeriodInfo(year, monthName);
+  const cleanMonth = period.monthName;
+  const fileName = cleanMonth; // e.g. "november"
 
-  // Filter orders and transactions for this specific month if possible
-  const monthTarget = cleanMonth;
-  const monthMap: Record<string, number> = {
-    january: 1, february: 2, march: 3, april: 4, may: 5, june: 6,
-    july: 7, august: 8, september: 9, october: 10, november: 11, december: 12
-  };
-  const targetMonthNum = monthMap[monthTarget] || 9;
+  const pkg: MonthlyAccountingPackage | undefined =
+    'exportSummary' in monthlyPackageOrSummary ? monthlyPackageOrSummary : undefined;
 
-  const liveOrders = orders.filter(isLivePaystackInvoiceOrder);
-  const monthOrders = liveOrders.filter(o => {
-    if (!o.createdAt) return targetMonthNum === 9 || targetMonthNum === 10;
-    const d = new Date(o.createdAt);
-    return (d.getMonth() + 1) === targetMonthNum && d.getFullYear() === year;
-  });
+  const summaryToExport: AccountingSummary = pkg
+    ? pkg.exportSummary
+    : (monthlyPackageOrSummary as AccountingSummary);
 
-  const ordersToExport = monthOrders.length > 0 ? monthOrders : liveOrders;
+  // Strictly include ONLY orders belonging to target month in SAST — NEVER fall back to all orders!
+  const ordersToExport = pkg
+    ? pkg.monthLiveBookOrders
+    : orders.filter(isLivePaystackInvoiceOrder).filter(o => {
+        const cmp = compareYearMonth(getOrderAccountingDate(o), period.year, period.monthNum);
+        return cmp === 0;
+      });
 
   if (accessToken) {
     try {
@@ -1813,10 +2377,10 @@ export async function exportMonthlyBooksToGoogleDrive(
         console.warn('Notice: Error locating/creating annual folder:', err);
       }
 
-      // 2. Create the monthly Google Sheet named with that month (e.g. "september")
-      const result = await exportToGoogleSheets(accessToken, summary, ordersToExport, annualFolderId);
+      // 2. Create the monthly Google Sheet named with that month (e.g. "november")
+      const result = await exportToGoogleSheets(accessToken, summaryToExport, ordersToExport, annualFolderId, pkg);
       
-      // Rename sheet to exact monthly format requested: e.g. "september"
+      // Rename sheet to exact monthly format requested: e.g. "november"
       try {
         await fetch(`https://www.googleapis.com/drive/v3/files/${result.spreadsheetId}`, {
           method: 'PATCH',
@@ -1834,7 +2398,7 @@ export async function exportMonthlyBooksToGoogleDrive(
         spreadsheetUrl: result.spreadsheetUrl,
         folderId: annualFolderId,
         fileName,
-        message: `Successfully created folder "${year}" and monthly sheet "${fileName}" in Google Drive!`
+        message: `Successfully created folder "${year}" and monthly sheet "${fileName}" (${ordersToExport.length} invoices) in Google Drive!`
       };
     } catch (e: any) {
       console.warn('Google Sheets API direct export failed, falling back to local archive format:', e);
@@ -1842,7 +2406,7 @@ export async function exportMonthlyBooksToGoogleDrive(
     }
   }
 
-  // Fallback archive generation: Returns direct link to Master Drive folder + local CSV/XLSX download
+  // Fallback archive generation: Returns direct link to Master Drive folder
   const defaultDriveUrl = `https://drive.google.com/drive/folders/${masterFolderId}?usp=sharing`;
   return {
     success: true,

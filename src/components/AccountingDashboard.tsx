@@ -6,12 +6,13 @@ import { Order, UserProfile, DriverHq, AuthorizedUser, Restaurant } from '../typ
 import { formatCurrency, cn } from '../lib/utils';
 import {
   ExpenseRecord, PayrollRecord, BankTransactionRecord, AccountingSummary,
-  calculateAccountingData, exportToGoogleSheets, calculateBankIdempotencyFingerprint,
+  calculateAccountingData, calculateMonthlyAccountingData, MonthlyAccountingPackage,
+  exportToGoogleSheets, calculateBankIdempotencyFingerprint,
   detectIfTransactionNeedsClarification, CLARIFICATION_REASON_PRESETS,
   generateSarsVat201Csv, generateSarsEmp201Csv, generateCapitecBatchPaymentCsv,
   generateErpJournalEntriesCsv, downloadCsvFile,
   MonthlyFiscalFile, getFiscalMonthsForYear, exportMonthlyBooksToGoogleDrive,
-  isLivePaystackInvoiceOrder, isLiveCourierCodOrder
+  isLivePaystackInvoiceOrder, isLiveCourierCodOrder, resolveSastDateParts
 } from '../utils/accountingEngine';
 import type { DeliveryPricingConfig } from '../lib/payouts';
 import imageCompression from 'browser-image-compression';
@@ -221,34 +222,53 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
   const [adminDriveFolderId, setAdminDriveFolderId] = useState<string>(DEFAULT_ADMIN_DRIVE_FOLDER_ID);
   const [adminDriveFolderUrl, setAdminDriveFolderUrl] = useState<string>(DEFAULT_ADMIN_DRIVE_FOLDER_URL);
 
-  // Automated Month-End Google Drive Export Engine
+  // Automated Month-End Google Drive Export Engine & Period Scope
   const [fiscalYear, setFiscalYear] = useState<number>(2026);
   const [fiscalMonths, setFiscalMonths] = useState<MonthlyFiscalFile[]>(() => getFiscalMonthsForYear(2026));
   const [selectedMonthName, setSelectedMonthName] = useState<string>('september');
+  const [dashboardScope, setDashboardScope] = useState<'month' | 'all'>('month');
   const [isExportingMonthEndDrive, setIsExportingMonthEndDrive] = useState(false);
   const [driveExportNotice, setDriveExportNotice] = useState<string | null>(null);
+  const [isResetConfirmOpen, setIsResetConfirmOpen] = useState(false);
+  const [isResettingExports, setIsResettingExports] = useState(false);
+
+  const handleChangeFiscalYear = (newYear: number) => {
+    setFiscalYear(newYear);
+    const months = getFiscalMonthsForYear(newYear);
+    setFiscalMonths(months);
+    setSelectedMonthName(months[0]?.monthName || 'january');
+  };
+
+  const refreshDriveExportRegistry = async () => {
+    try {
+      const res = await fetch('/api/accounting/drive-exports');
+      const data = await res.json();
+      const exportList = data && Array.isArray(data.exports) ? data.exports : [];
+      setFiscalMonths(prev => prev.map(m => {
+        const exp = exportList.find((e: any) => Number(e.year) === m.year && String(e.monthName).toLowerCase() === m.monthName);
+        if (exp) {
+          return {
+            ...m,
+            status: 'EXPORTED_TO_DRIVE',
+            lastExportedAt: exp.exportedAt,
+            driveUrl: exp.masterFolderUrl || DEFAULT_ADMIN_DRIVE_FOLDER_URL
+          };
+        }
+        return {
+          ...m,
+          status: 'PENDING',
+          lastExportedAt: undefined,
+          driveUrl: undefined
+        };
+      }));
+    } catch {
+      // Ignore network notice; local state remains intact
+    }
+  };
 
   // Load persistent drive export status from backend
   useEffect(() => {
-    fetch('/api/accounting/drive-exports')
-      .then(res => res.json())
-      .then(data => {
-        if (data && Array.isArray(data.exports)) {
-          setFiscalMonths(prev => prev.map(m => {
-            const exp = data.exports.find((e: any) => e.year === m.year && e.monthName === m.monthName);
-            if (exp) {
-              return {
-                ...m,
-                status: 'EXPORTED_TO_DRIVE',
-                lastExportedAt: exp.exportedAt,
-                driveUrl: exp.masterFolderUrl || DEFAULT_ADMIN_DRIVE_FOLDER_URL
-              };
-            }
-            return m;
-          }));
-        }
-      })
-      .catch(() => {});
+    refreshDriveExportRegistry();
   }, [fiscalYear]);
 
   // Subscribe to business settings for Master Google Drive folder
@@ -292,7 +312,7 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
     setAuditSaveNotice(null);
     try {
       const parsedStarting = parseFloat(startingCashInput) || 0;
-      const expectedBal = parsedStarting + accountingSummary.reconciliationAudit.settledPaystackBatches - accountingSummary.reconciliationAudit.fleetSubcontractorEFTOutflows - accountingSummary.reconciliationAudit.staffPayrollOutflows - accountingSummary.reconciliationAudit.bankAndSpeedpointFees;
+      const expectedBal = parsedStarting + allTimeAccountingSummary.reconciliationAudit.settledPaystackBatches - allTimeAccountingSummary.reconciliationAudit.fleetSubcontractorEFTOutflows - allTimeAccountingSummary.reconciliationAudit.staffPayrollOutflows - allTimeAccountingSummary.reconciliationAudit.bankAndSpeedpointFees;
       const parsedActual = actualClosingBalanceInput !== '' ? (parseFloat(actualClosingBalanceInput) || 0) : expectedBal;
 
       if (actualClosingBalanceInput === '') {
@@ -378,16 +398,48 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
     [orders]
   );
 
-  // Compute live accounting summary
-  const accountingSummary: AccountingSummary = calculateAccountingData(
-    liveSettlementAndCodOrders, 
-    expenses, 
-    payrolls, 
-    bankTxs,
-    parseFloat(startingCashInput) || 0,
-    actualClosingBalanceInput !== '' ? parseFloat(actualClosingBalanceInput) : undefined,
-    deliveryPricing
+  // Compute all-time audit summary & strictly month-scoped package (SAST UTC+2 cutoff + continuous carry-forward)
+  const allTimeAccountingSummary: AccountingSummary = useMemo(
+    () =>
+      calculateAccountingData(
+        liveSettlementAndCodOrders,
+        expenses,
+        payrolls,
+        bankTxs,
+        parseFloat(startingCashInput) || 0,
+        actualClosingBalanceInput !== '' ? parseFloat(actualClosingBalanceInput) : undefined,
+        deliveryPricing
+      ),
+    [liveSettlementAndCodOrders, expenses, payrolls, bankTxs, startingCashInput, actualClosingBalanceInput, deliveryPricing]
   );
+
+  const selectedMonthPackage: MonthlyAccountingPackage = useMemo(
+    () =>
+      calculateMonthlyAccountingData(
+        liveSettlementAndCodOrders,
+        expenses,
+        payrolls,
+        bankTxs,
+        fiscalYear,
+        selectedMonthName,
+        parseFloat(startingCashInput) || 0,
+        deliveryPricing
+      ),
+    [liveSettlementAndCodOrders, expenses, payrolls, bankTxs, fiscalYear, selectedMonthName, startingCashInput, deliveryPricing]
+  );
+
+  const accountingSummary: AccountingSummary =
+    dashboardScope === 'month' ? selectedMonthPackage.exportSummary : allTimeAccountingSummary;
+  const scopedLiveBookOrders =
+    dashboardScope === 'month' ? selectedMonthPackage.monthLiveBookOrders : liveBookOrders;
+  const scopedSettlementAndCodOrders =
+    dashboardScope === 'month' ? selectedMonthPackage.monthOrders : liveSettlementAndCodOrders;
+  const scopedExpenses =
+    dashboardScope === 'month' ? selectedMonthPackage.monthExpenses : expenses;
+  const scopedPayrolls =
+    dashboardScope === 'month' ? selectedMonthPackage.monthPayrolls : payrolls;
+  const scopedBankTxs =
+    dashboardScope === 'month' ? selectedMonthPackage.monthBankTxs : bankTxs;
 
   // Handle Google OAuth Authentication with Drive and Sheets scopes
   const handleConnectGoogleSheets = async (): Promise<string | null> => {
@@ -411,14 +463,14 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
       return credential.accessToken;
     } catch (err: any) {
       console.error('Google Sheets Auth Error:', err);
-      alert(`Google Auth Failed: ${err?.message || err}`);
+      setDriveExportNotice(`Google Auth Failed: ${err?.message || err}`);
       return null;
     } finally {
       setIsConnectingGoogle(false);
     }
   };
 
-  // Export to Google Sheets
+  // Export to Google Sheets (strictly respects selected period when scoped to month)
   const handleExportToGoogleSheets = async () => {
     let token = googleToken;
     if (!token) {
@@ -429,19 +481,28 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
     setIsExportingSheets(true);
     try {
       const folderTarget = adminDriveFolderId || DEFAULT_ADMIN_DRIVE_FOLDER_ID;
-      const result = await exportToGoogleSheets(token, accountingSummary, liveBookOrders, folderTarget);
+      const pkg = dashboardScope === 'month' ? selectedMonthPackage : undefined;
+      const result = await exportToGoogleSheets(
+        token,
+        pkg ? pkg.exportSummary : allTimeAccountingSummary,
+        pkg ? pkg.monthLiveBookOrders : liveBookOrders,
+        folderTarget,
+        pkg
+      );
       setCreatedSheetId(result.spreadsheetId);
       setCreatedSheetUrl(result.spreadsheetUrl);
-      alert(`🎉 Successfully created and populated South African Financial Statements on Google Sheets with ${liveBookOrders.length} live Paystack invoice records! Archived into your Master Google Drive folder.`);
+      const count = pkg ? pkg.monthLiveBookOrders.length : liveBookOrders.length;
+      const scopeName = pkg ? pkg.period.displayName : 'All Periods';
+      setDriveExportNotice(`Created ${scopeName} Google Sheet with ${count} strictly period-scoped Paystack invoice records.`);
     } catch (err: any) {
       console.error('Google Sheets Export Error:', err);
-      alert(`Export Failed: ${err?.message || err}`);
+      setDriveExportNotice(`Export Failed: ${err?.message || err}`);
     } finally {
       setIsExportingSheets(false);
     }
   };
 
-  // Automated Month-End Google Drive Archival Handler
+  // Automated Month-End Google Drive Archival Handler (strict single-month transactions + continuous B/F)
   const handleRunMonthEndDriveExport = async (targetMonth?: string) => {
     const month = (targetMonth || selectedMonthName).toLowerCase();
     setIsExportingMonthEndDrive(true);
@@ -457,14 +518,24 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
       }
 
       const folderTarget = adminDriveFolderId || DEFAULT_ADMIN_DRIVE_FOLDER_ID;
-      
-      // 1. Client-side Google Drive API upload (creates 2026 folder + monthly sheet)
+      const targetPkg = calculateMonthlyAccountingData(
+        liveSettlementAndCodOrders,
+        expenses,
+        payrolls,
+        bankTxs,
+        fiscalYear,
+        month,
+        parseFloat(startingCashInput) || 0,
+        deliveryPricing
+      );
+
+      // 1. Client-side Google Drive API upload (creates annual folder + monthly sheet with strict month cutoff)
       const clientResult = await exportMonthlyBooksToGoogleDrive(
         token,
         fiscalYear,
         month,
-        accountingSummary,
-        liveBookOrders,
+        targetPkg,
+        targetPkg.monthLiveBookOrders,
         folderTarget
       );
 
@@ -474,15 +545,15 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           year: fiscalYear,
-          monthName: month,
-          summary: accountingSummary,
-          ordersCount: liveBookOrders.length
+          monthName: targetPkg.period.monthName,
+          summary: targetPkg.exportSummary,
+          ordersCount: targetPkg.monthLiveBookOrders.length
         })
       });
 
       // 3. Update local state
       setFiscalMonths(prev => prev.map(m => {
-        if (m.monthName === month && m.year === fiscalYear) {
+        if (m.monthName === targetPkg.period.monthName && m.year === fiscalYear) {
           return {
             ...m,
             status: 'EXPORTED_TO_DRIVE',
@@ -493,25 +564,61 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
         return m;
       }));
 
-      const driveFolderUrl = `https://drive.google.com/drive/folders/${clientResult.folderId || folderTarget}?usp=sharing`;
-      setDriveExportNotice(`🎉 Success! Folder "${fiscalYear}/" and spreadsheet "${month}" created in Google Drive!`);
-      alert(`🎉 Successfully created the "${fiscalYear}" folder and "${month}" spreadsheet in your Google Drive!\n\nSpreadsheet ID: ${clientResult.spreadsheetId || 'Created'}\nFolder ID: ${clientResult.folderId || folderTarget}`);
+      setDriveExportNotice(
+        `Exported ${targetPkg.period.displayName} ("${targetPkg.period.monthName}") into ${fiscalYear}/ with ${targetPkg.monthLiveBookOrders.length} ${targetPkg.period.displayName} invoice(s).`
+      );
       if (clientResult.spreadsheetUrl) {
         setCreatedSheetUrl(clientResult.spreadsheetUrl);
       }
-      setTimeout(() => setDriveExportNotice(null), 8000);
+      setTimeout(() => setDriveExportNotice(null), 9000);
     } catch (err: any) {
       console.error('Month-End Drive Export Error:', err);
-      alert(`Month-End Drive Export Error: ${err?.message || err}`);
+      setDriveExportNotice(`Month-End Drive Export Error: ${err?.message || err}`);
     } finally {
       setIsExportingMonthEndDrive(false);
     }
   };
 
-  // Download specific monthly financial workbook CSV
+  // Reset Drive Export Statuses cleanly so user can delete existing sheets and re-export from scratch
+  const handleConfirmResetDriveExports = async () => {
+    setIsResettingExports(true);
+    try {
+      const res = await fetch('/api/accounting/reset-drive-exports', { method: 'POST' });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || 'Failed to reset Drive export registry');
+      }
+      setFiscalMonths(getFiscalMonthsForYear(fiscalYear));
+      setCreatedSheetUrl(null);
+      setCreatedSheetId(null);
+      setIsResetConfirmOpen(false);
+      setDriveExportNotice(`All Drive export statuses for ${fiscalYear} reset to Pending. You can now re-export each month cleanly.`);
+      setTimeout(() => setDriveExportNotice(null), 9000);
+    } catch (err: any) {
+      setDriveExportNotice(`Reset failed: ${err?.message || err}`);
+    } finally {
+      setIsResettingExports(false);
+    }
+  };
+
+  // Download specific monthly financial workbook CSV (strict single-month cutoff)
   const handleDownloadMonthlyBooks = (month: string) => {
-    const csvContent = generateErpJournalEntriesCsv(accountingSummary, bankTxs);
-    const filename = `TheCrave_Financial_Books_${fiscalYear}_${month}.csv`;
+    const targetPkg = calculateMonthlyAccountingData(
+      liveSettlementAndCodOrders,
+      expenses,
+      payrolls,
+      bankTxs,
+      fiscalYear,
+      month,
+      parseFloat(startingCashInput) || 0,
+      deliveryPricing
+    );
+    const csvContent = generateErpJournalEntriesCsv(
+      targetPkg.exportSummary,
+      targetPkg.monthBankTxs,
+      targetPkg.period
+    );
+    const filename = `TheCrave_Financial_Books_${fiscalYear}_${targetPkg.period.monthName}.csv`;
     downloadCsvFile(filename, csvContent);
   };
 
@@ -936,8 +1043,8 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
       const payload = {
         grossRevenue: accountingSummary.totalRevenue || 0,
         operatingExpenses: accountingSummary.totalExpenses || 0,
-        period: new Date().toISOString().slice(0, 7),
-        totalOrdersProcessed: liveBookOrders.length,
+        period: dashboardScope === 'month' ? selectedMonthPackage.period.periodKey : new Date().toISOString().slice(0, 7),
+        totalOrdersProcessed: scopedLiveBookOrders.length,
         currency: "ZAR",
         notes: "Bookkeeping verified and reconciled via Capitec H2H statement match (Live Paystack Gateway only)."
       };
@@ -965,16 +1072,17 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
     setIsSendingDriverWebhook(true);
     setDriverWebhookRes(null);
     try {
+      const periodKey = dashboardScope === 'month' ? selectedMonthPackage.period.periodKey : new Date().toISOString().slice(0, 7);
       const payload = {
         eventType: "COMMISSION_SETTLEMENT_PROCESSED",
-        settlementReference: `SETTLE-${new Date().toISOString().slice(0, 7)}-001`,
-        period: new Date().toISOString().slice(0, 7),
+        settlementReference: `SETTLE-${periodKey}-001`,
+        period: periodKey,
         driverInvoices: [
           {
-            invoiceNumber: `INV-${new Date().toISOString().slice(0, 7)}-001`,
+            invoiceNumber: `INV-${periodKey}-001`,
             driverId: "DRV-101",
             driverName: "Sipho Ndlovu",
-            deliveriesCompleted: liveBookOrders.filter(o => o.status === 'delivered').length,
+            deliveriesCompleted: scopedLiveBookOrders.filter(o => o.status === 'delivered').length,
             totalDeliveryFeesZar: 4200.00,
             craveCommissionDeductedZar: 630.00,
             netPayoutOwedZar: 3570.00,
@@ -1007,16 +1115,18 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
     }
   };
 
-  // Dedicated SARS, Banking & ERP CSV Export Handlers
+  // Dedicated SARS, Banking & ERP CSV Export Handlers (strictly respect selected month when scoped)
   const handleDownloadSarsVat201 = () => {
-    const csv = generateSarsVat201Csv(accountingSummary);
-    const filename = `SARS_VAT201_TheCrave_${new Date().toISOString().slice(0, 7)}.csv`;
+    const period = dashboardScope === 'month' ? selectedMonthPackage.period : undefined;
+    const csv = generateSarsVat201Csv(accountingSummary, period);
+    const filename = `SARS_VAT201_TheCrave_${period ? period.periodKey : new Date().toISOString().slice(0, 7)}.csv`;
     downloadCsvFile(filename, csv);
   };
 
   const handleDownloadSarsEmp201 = () => {
-    const csv = generateSarsEmp201Csv(accountingSummary);
-    const filename = `SARS_EMP201_TheCrave_${new Date().toISOString().slice(0, 7)}.csv`;
+    const period = dashboardScope === 'month' ? selectedMonthPackage.period : undefined;
+    const csv = generateSarsEmp201Csv(accountingSummary, period);
+    const filename = `SARS_EMP201_TheCrave_${period ? period.periodKey : new Date().toISOString().slice(0, 7)}.csv`;
     downloadCsvFile(filename, csv);
   };
 
@@ -1053,18 +1163,20 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
         }
       }
     });
-    const csv = generateCapitecBatchPaymentCsv(liveSettlementAndCodOrders, payrolls, expenses, customers, deliveryPricing, driverHqs, {
+    const csv = generateCapitecBatchPaymentCsv(scopedSettlementAndCodOrders, scopedPayrolls, scopedExpenses, customers, deliveryPricing, driverHqs, {
       authorizedDriverEmails,
       inHouseEmails,
       inHouseUids
     });
-    const filename = `Capitec_Batch_Payment_TheCrave_${new Date().toISOString().split('T')[0]}.csv`;
+    const suffix = dashboardScope === 'month' ? selectedMonthPackage.period.periodKey : new Date().toISOString().split('T')[0];
+    const filename = `Capitec_Batch_Payment_TheCrave_${suffix}.csv`;
     downloadCsvFile(filename, csv);
   };
 
   const handleDownloadErpJournal = () => {
-    const csv = generateErpJournalEntriesCsv(accountingSummary, bankTxs);
-    const filename = `ERP_General_Ledger_TheCrave_${new Date().toISOString().split('T')[0]}.csv`;
+    const period = dashboardScope === 'month' ? selectedMonthPackage.period : undefined;
+    const csv = generateErpJournalEntriesCsv(accountingSummary, scopedBankTxs, period);
+    const filename = `ERP_General_Ledger_TheCrave_${period ? period.periodKey : new Date().toISOString().split('T')[0]}.csv`;
     downloadCsvFile(filename, csv);
   };
 
@@ -1075,7 +1187,8 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
     setIsSyncingErp(true);
     setErpSyncNotice(null);
     try {
-      const csv = generateErpJournalEntriesCsv(accountingSummary, bankTxs);
+      const period = dashboardScope === 'month' ? selectedMonthPackage.period : undefined;
+      const csv = generateErpJournalEntriesCsv(accountingSummary, scopedBankTxs, period);
       const rows = csv.split('\n').slice(1).map(line => {
         const parts = line.split(',').map(s => s.replace(/^"|"$/g, ''));
         return {
@@ -1096,7 +1209,7 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
         body: JSON.stringify({
           summary: accountingSummary,
           journalEntries: rows,
-          syncSource: 'ACCOUNTING_DASHBOARD_LIVE_SYNC'
+          syncSource: period ? `ACCOUNTING_DASHBOARD_${period.periodKey}` : 'ACCOUNTING_DASHBOARD_LIVE_SYNC'
         })
       });
 
@@ -1230,18 +1343,32 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
               </div>
             </div>
 
-            {/* Automated Month-End Export Engine Schedule & 2026 Fiscal Files */}
+            {/* Automated Month-End Export Engine Schedule & Fiscal Files */}
             <div className="space-y-3 pt-2 border-t border-white/10">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-[10px] font-black uppercase tracking-wider text-amber-400 flex items-center gap-1">
                   <Sparkles size={12} /> Auto Month-End Drive Export
                 </span>
-                <span className="text-[9px] font-mono text-white/60 bg-white/5 px-2 py-0.5 rounded border border-white/10">
-                  {fiscalYear === 2026 ? "2026 (4 Files: Sept Inception)" : `${fiscalYear} (12 Monthly Files)`}
-                </span>
+                <div className="flex items-center gap-1">
+                  {[2026, 2027].map((yr) => (
+                    <button
+                      key={yr}
+                      type="button"
+                      onClick={() => handleChangeFiscalYear(yr)}
+                      className={cn(
+                        "text-[10px] font-mono px-2 py-0.5 rounded border transition-all cursor-pointer",
+                        fiscalYear === yr
+                          ? "bg-amber-500 text-stone-950 font-black border-amber-400"
+                          : "bg-white/5 text-white/60 border-white/10 hover:text-white"
+                      )}
+                    >
+                      {yr}
+                    </button>
+                  ))}
+                </div>
               </div>
 
-              {/* Monthly Fiscal Files Chips for 2026 (september, october, november, december) */}
+              {/* Monthly Fiscal Files Chips */}
               <div className="grid grid-cols-4 gap-1.5 font-mono">
                 {fiscalMonths.map((m) => {
                   const isSelected = selectedMonthName === m.monthName;
@@ -1250,7 +1377,10 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
                     <button
                       key={m.monthName}
                       type="button"
-                      onClick={() => setSelectedMonthName(m.monthName)}
+                      onClick={() => {
+                        setSelectedMonthName(m.monthName);
+                        setDashboardScope('month');
+                      }}
                       className={cn(
                         "py-2 px-1 rounded-xl text-center transition-all border text-[10px] flex flex-col items-center justify-center gap-0.5 cursor-pointer",
                         isSelected
@@ -1265,27 +1395,38 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
                         "text-[8px] font-sans font-medium px-1 rounded",
                         isSelected ? "text-stone-950 font-black" : isExported ? "text-emerald-400" : "text-white/40"
                       )}>
-                        {isExported ? "✓ In Drive" : "Auto"}
+                        {isExported ? "✓ In Drive" : "Pending"}
                       </span>
                     </button>
                   );
                 })}
               </div>
 
+              {/* Unboxed Period Summary & Strict Month Counts */}
+              <div className="px-1 py-1 text-[10px] font-mono tabular-nums text-white/60 flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                <span>
+                  <strong className="text-emerald-300">{selectedMonthPackage.period.displayName}</strong>:{' '}
+                  {selectedMonthPackage.monthLiveBookOrders.length} Inv · {selectedMonthPackage.monthExpenses.length} Exp · {selectedMonthPackage.monthPayrolls.length} Pay · {selectedMonthPackage.monthBankTxs.length} Bank
+                </span>
+                <span className="text-amber-300">
+                  B/F {formatCurrency(selectedMonthPackage.openingBankBalance)} &rarr; C/F {formatCurrency(selectedMonthPackage.closingBankBalance)}
+                </span>
+              </div>
+
               {/* Selected Month Details & Direct CSV Link */}
               <div className="p-2.5 rounded-xl bg-stone-900/70 border border-white/5 text-[10px] text-white/70 flex items-center justify-between gap-2">
                 <div className="truncate">
                   <strong className="text-white capitalize">{selectedMonthName} {fiscalYear}</strong>: {
-                    selectedMonthName === 'september'
-                      ? 'Official Inception (R0.00 cash, R300 loans, R150 hold)'
-                      : `Accounting Books for ${selectedMonthName} ${fiscalYear}`
+                    selectedMonthName === 'september' && fiscalYear === 2026
+                      ? 'Inception Books (strictly Sep transactions + continuous C/F)'
+                      : `Strict ${selectedMonthPackage.period.displayName} activity + continuous B/F`
                   }
                 </div>
                 <button
                   type="button"
                   onClick={() => handleDownloadMonthlyBooks(selectedMonthName)}
                   className="text-amber-400 hover:text-amber-300 underline font-mono shrink-0 flex items-center gap-1 cursor-pointer"
-                  title="Download CSV books for this month"
+                  title="Download CSV books for this month only"
                 >
                   <Download size={11} /> CSV
                 </button>
@@ -1298,7 +1439,7 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
                 </div>
               )}
 
-              {/* Month-End Drive Export Trigger & Direct Drive Open */}
+              {/* Month-End Drive Export Trigger, Drive Open & Reset Status */}
               <div className="space-y-2">
                 <button
                   type="button"
@@ -1314,23 +1455,69 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
                   ) : (
                     <>
                       <Sparkles size={14} />
-                      <span>Run Month-End Drive Export Now ({selectedMonthName})</span>
+                      <span>Run Month-End Drive Export ({selectedMonthName})</span>
                     </>
                   )}
                 </button>
 
-                <a
-                  href={adminDriveFolderUrl || DEFAULT_ADMIN_DRIVE_FOLDER_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="w-full py-2 rounded-xl bg-white/5 hover:bg-white/10 text-white/90 hover:text-white font-bold text-xs transition-all flex items-center justify-center gap-1.5 border border-white/10 cursor-pointer"
-                >
-                  <ExternalLink size={13} className="text-emerald-400" />
-                  <span>Open Master Google Drive Folder ({fiscalYear}/) ↗</span>
-                </a>
+                <div className="flex items-center gap-2">
+                  <a
+                    href={adminDriveFolderUrl || DEFAULT_ADMIN_DRIVE_FOLDER_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex-1 py-2 px-3 rounded-xl bg-white/5 hover:bg-white/10 text-white/90 hover:text-white font-bold text-[11px] transition-all flex items-center justify-center gap-1.5 border border-white/10 cursor-pointer"
+                  >
+                    <ExternalLink size={12} className="text-emerald-400" />
+                    <span>Open Drive ({fiscalYear}/)</span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => setIsResetConfirmOpen(true)}
+                    className="py-2 px-3 rounded-xl bg-red-500/15 hover:bg-red-500/25 text-red-300 font-bold text-[11px] transition-all flex items-center justify-center gap-1.5 border border-red-500/30 cursor-pointer shrink-0"
+                    title="Reset all Drive export statuses back to Pending so you can re-export cleanly from scratch"
+                  >
+                    <Trash2 size={12} />
+                    <span>Reset Export Status</span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
+        </div>
+      </div>
+
+      {/* Period View Scope Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-2xl bg-[#1c1917]/50 border border-white/10 text-xs">
+        <div className="flex items-center gap-2 font-mono">
+          <Calendar size={14} className="text-emerald-400" />
+          <span className="text-white/60">Active Ledger Scope:</span>
+          <strong className="text-white">
+            {dashboardScope === 'month'
+              ? `${selectedMonthPackage.period.displayName} (${selectedMonthPackage.period.startDateStr} to ${selectedMonthPackage.period.endDateStr} SAST)`
+              : 'All Operational Periods Combined'}
+          </strong>
+        </div>
+        <div className="flex items-center gap-1.5 bg-stone-950 p-1 rounded-xl border border-white/10">
+          <button
+            type="button"
+            onClick={() => setDashboardScope('month')}
+            className={cn(
+              "px-3 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer",
+              dashboardScope === 'month' ? "bg-emerald-500 text-stone-950" : "text-white/60 hover:text-white"
+            )}
+          >
+            Selected Month ({selectedMonthPackage.period.monthName.slice(0, 3).toUpperCase()} {fiscalYear})
+          </button>
+          <button
+            type="button"
+            onClick={() => setDashboardScope('all')}
+            className={cn(
+              "px-3 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer",
+              dashboardScope === 'all' ? "bg-amber-500 text-stone-950" : "text-white/60 hover:text-white"
+            )}
+          >
+            All Periods
+          </button>
         </div>
       </div>
 
@@ -1667,14 +1854,14 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
                 <FileText className="text-emerald-400" size={20} />
                 Source Documents Log
               </h3>
-              <p className="text-xs text-white/50">Verified live Paystack gateway sales invoices, purchase receipts, and pay slips recorded in the books.</p>
+              <p className="text-xs text-white/50">Verified live Paystack gateway sales invoices, purchase receipts, and pay slips recorded in the selected period.</p>
             </div>
             <div className="flex items-center gap-2">
               <span className="px-3 py-1 rounded-full bg-emerald-500/10 text-emerald-400 text-[11px] font-bold border border-emerald-500/20">
-                Live Paystack Gateway Only
+                {dashboardScope === 'month' ? selectedMonthPackage.period.displayName : 'Live Paystack Gateway Only'}
               </span>
               <span className="px-3 py-1 rounded-full bg-white/5 text-xs text-white/70 font-bold">
-                {liveBookOrders.length + expenses.length + payrolls.length} Documents
+                {scopedLiveBookOrders.length + scopedExpenses.length + scopedPayrolls.length} Documents
               </span>
             </div>
           </div>
@@ -1685,45 +1872,45 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
                 <tr className="border-b border-white/10 text-white/40 uppercase text-[10px] font-black">
                   <th className="py-3 px-4">Doc Type</th>
                   <th className="py-3 px-4">Reference #</th>
-                  <th className="py-3 px-4">Date</th>
+                  <th className="py-3 px-4">Date (SAST)</th>
                   <th className="py-3 px-4">Entity</th>
                   <th className="py-3 px-4">Description</th>
                   <th className="py-3 px-4 text-right">Amount (ZAR)</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/5 font-mono">
-                {liveBookOrders.slice(0, 15).map(o => (
+                {scopedLiveBookOrders.map(o => (
                   <tr key={o.id} className="hover:bg-white/[0.02]">
                     <td className="py-3 px-4 font-bold text-emerald-400">Sales Invoice</td>
                     <td className="py-3 px-4 text-white">{`INV-CRV-${o.id.substring(0, 8).toUpperCase()}`}</td>
-                    <td className="py-3 px-4 text-white/60">{o.createdAt ? new Date(o.createdAt).toLocaleDateString('en-ZA') : 'Today'}</td>
+                    <td className="py-3 px-4 text-white/60">{resolveSastDateParts(o.createdAt)?.dateStr || '-'}</td>
                     <td className="py-3 px-4 text-white">{o.customerName || 'Customer'}</td>
                     <td className="py-3 px-4 text-white/60">{`Food Delivery (${o.items?.length || 1} items)`}</td>
                     <td className="py-3 px-4 text-right font-bold text-emerald-400">+{formatCurrency(o.totalAmount || 0)}</td>
                   </tr>
                 ))}
-                {liveBookOrders.length === 0 && expenses.length === 0 && payrolls.length === 0 && (
+                {scopedLiveBookOrders.length === 0 && scopedExpenses.length === 0 && scopedPayrolls.length === 0 && (
                   <tr>
                     <td colSpan={6} className="py-8 px-4 text-center text-white/40 italic">
-                      No live Paystack gateway invoices or accounting documents recorded yet. Test Paystack transactions are excluded from the books.
+                      No live Paystack gateway invoices or accounting documents recorded for {dashboardScope === 'month' ? selectedMonthPackage.period.displayName : 'this view'}.
                     </td>
                   </tr>
                 )}
-                {expenses.map(e => (
+                {scopedExpenses.map(e => (
                   <tr key={e.id} className="hover:bg-white/[0.02]">
                     <td className="py-3 px-4 font-bold text-amber-400">Purchase Receipt</td>
                     <td className="py-3 px-4 text-white">{e.referenceDoc}</td>
-                    <td className="py-3 px-4 text-white/60">{e.date}</td>
+                    <td className="py-3 px-4 text-white/60">{resolveSastDateParts(e.date || e.createdAt)?.dateStr || e.date}</td>
                     <td className="py-3 px-4 text-white">{e.vendor}</td>
                     <td className="py-3 px-4 text-white/60">{e.description}</td>
                     <td className="py-3 px-4 text-right font-bold text-amber-400">-{formatCurrency(e.amount)}</td>
                   </tr>
                 ))}
-                {payrolls.map(p => (
+                {scopedPayrolls.map(p => (
                   <tr key={p.id} className="hover:bg-white/[0.02]">
                     <td className="py-3 px-4 font-bold text-blue-400">Pay Slip</td>
                     <td className="py-3 px-4 text-white">{p.paymentReference}</td>
-                    <td className="py-3 px-4 text-white/60">{p.paymentDate}</td>
+                    <td className="py-3 px-4 text-white/60">{resolveSastDateParts(p.paymentDate || p.period)?.dateStr || p.paymentDate}</td>
                     <td className="py-3 px-4 text-white">{p.employeeName}</td>
                     <td className="py-3 px-4 text-white/60">{`Salary (${p.jobPosition})`}</td>
                     <td className="py-3 px-4 text-right font-bold text-blue-400">-{formatCurrency(p.netPay)}</td>
@@ -1745,7 +1932,7 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
                   H2H SFTP Automated Mode Active
                 </span>
                 <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-widest bg-amber-500/10 text-amber-300 border border-amber-500/20">
-                  Physical Cash Handled Receipts & COD Portal
+                  {dashboardScope === 'month' ? selectedMonthPackage.period.displayName : 'All Periods'}
                 </span>
               </div>
               <h3 className="text-xl font-black text-white italic uppercase tracking-tight flex items-center gap-2">
@@ -1773,15 +1960,15 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
                 <span className="text-[10px] font-mono font-bold text-white/60">
                   Total: {formatCurrency(
                     accountingSummary.grossCustomerPayments + 
-                    bankTxs.filter(bt => bt.type === 'INFLOW' || bt.amount > 0).reduce((acc, bt) => acc + Math.abs(bt.amount), 0)
+                    scopedBankTxs.filter(bt => bt.type === 'INFLOW' || bt.amount > 0).reduce((acc, bt) => acc + Math.abs(bt.amount), 0)
                   )}
                 </span>
               </div>
 
               <div className="space-y-2 max-h-80 overflow-y-auto">
                 {/* Live Paystack Gateway Orders / Customer Payments */}
-                {liveBookOrders.slice(0, 6).map((o, idx) => (
-                  <div key={`order-${idx}`} className="p-3 bg-white/5 rounded-xl flex items-center justify-between text-xs">
+                {scopedLiveBookOrders.map((o, idx) => (
+                  <div key={`order-${o.id || idx}`} className="p-3 bg-white/5 rounded-xl flex items-center justify-between text-xs">
                     <div>
                       <div className="font-bold text-white flex items-center gap-2">
                         <span>{`INV-CRV-${o.id.substring(0, 6).toUpperCase()}`}</span>
@@ -1789,14 +1976,14 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
                           Live Paystack Gateway
                         </span>
                       </div>
-                      <span className="text-[10px] text-white/50">{o.customerName || 'Customer Order'} • {o.createdAt ? new Date(o.createdAt).toLocaleDateString('en-ZA') : 'Today'}</span>
+                      <span className="text-[10px] text-white/50">{o.customerName || 'Customer Order'} • {resolveSastDateParts(o.createdAt)?.dateStr || '-'}</span>
                     </div>
                     <span className="font-mono font-bold text-emerald-400">+{formatCurrency(o.totalAmount || 0)}</span>
                   </div>
                 ))}
 
                 {/* Inflow Transactions from Bank Statements & ERP Sync */}
-                {bankTxs.filter(bt => bt.type === 'INFLOW' || bt.amount > 0).map((bt, idx) => (
+                {scopedBankTxs.filter(bt => bt.type === 'INFLOW' || bt.amount > 0).map((bt, idx) => (
                   <div key={`bank-inflow-${idx}`} className="p-3 bg-emerald-950/30 border border-emerald-500/30 rounded-xl flex items-center justify-between text-xs">
                     <div>
                       <div className="font-bold text-white flex items-center gap-2">
@@ -1805,14 +1992,14 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
                           #1010 Capitec Statement Inflow
                         </span>
                       </div>
-                      <span className="text-[10px] text-white/60">{bt.description} • {bt.date}</span>
+                      <span className="text-[10px] text-white/60">{bt.description} • {resolveSastDateParts(bt.date || bt.createdAt)?.dateStr || bt.date}</span>
                     </div>
                     <span className="font-mono font-bold text-emerald-300">+{formatCurrency(Math.abs(bt.amount))}</span>
                   </div>
                 ))}
 
-                {liveBookOrders.length === 0 && bankTxs.filter(bt => bt.type === 'INFLOW' || bt.amount > 0).length === 0 && (
-                  <p className="text-xs text-white/40 italic p-4 text-center">No live Paystack cash receipts or bank inflows recorded yet.</p>
+                {scopedLiveBookOrders.length === 0 && scopedBankTxs.filter(bt => bt.type === 'INFLOW' || bt.amount > 0).length === 0 && (
+                  <p className="text-xs text-white/40 italic p-4 text-center">No live Paystack cash receipts or bank inflows recorded in this period.</p>
                 )}
               </div>
             </div>
@@ -1826,14 +2013,14 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
                 <span className="text-[10px] font-mono font-bold text-white/60">
                   Total: {formatCurrency(
                     accountingSummary.totalExpenses + 
-                    bankTxs.filter(bt => bt.type === 'OUTFLOW' || bt.amount < 0).reduce((acc, bt) => acc + Math.abs(bt.amount), 0)
+                    scopedBankTxs.filter(bt => bt.type === 'OUTFLOW' || bt.amount < 0).reduce((acc, bt) => acc + Math.abs(bt.amount), 0)
                   )}
                 </span>
               </div>
 
               <div className="space-y-2 max-h-80 overflow-y-auto">
                 {/* Manual Expenses */}
-                {expenses.map((e, idx) => (
+                {scopedExpenses.map((e, idx) => (
                   <div key={`exp-${idx}`} className="p-3 bg-white/5 rounded-xl flex items-center justify-between text-xs">
                     <div>
                       <div className="font-bold text-white flex items-center gap-2">
@@ -1842,14 +2029,14 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
                           Physical Cash Receipt
                         </span>
                       </div>
-                      <span className="text-[10px] text-white/50">{e.referenceDoc} • {e.date}</span>
+                      <span className="text-[10px] text-white/50">{e.referenceDoc} • {resolveSastDateParts(e.date || e.createdAt)?.dateStr || e.date}</span>
                     </div>
                     <span className="font-mono font-bold text-amber-400">-{formatCurrency(e.amount)}</span>
                   </div>
                 ))}
 
                 {/* Bank Statement Outflows (EFT Payouts, Fees, Payroll) */}
-                {bankTxs.filter(bt => bt.type === 'OUTFLOW' || bt.amount < 0).map((bt, idx) => (
+                {scopedBankTxs.filter(bt => bt.type === 'OUTFLOW' || bt.amount < 0).map((bt, idx) => (
                   <div key={`bank-outflow-${idx}`} className="p-3 bg-amber-950/20 border border-amber-500/30 rounded-xl flex items-center justify-between text-xs">
                     <div>
                       <div className="font-bold text-white flex items-center gap-2">
@@ -1858,14 +2045,14 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
                           {bt.accountCode || '#2010'} Statement Outflow
                         </span>
                       </div>
-                      <span className="text-[10px] text-white/60">{bt.description} • {bt.date}</span>
+                      <span className="text-[10px] text-white/60">{bt.description} • {resolveSastDateParts(bt.date || bt.createdAt)?.dateStr || bt.date}</span>
                     </div>
                     <span className="font-mono font-bold text-amber-300">-{formatCurrency(Math.abs(bt.amount))}</span>
                   </div>
                 ))}
 
-                {expenses.length === 0 && bankTxs.filter(bt => bt.type === 'OUTFLOW' || bt.amount < 0).length === 0 && (
-                  <p className="text-xs text-white/40 italic p-4 text-center">No cash payments or bank outflows logged yet.</p>
+                {scopedExpenses.length === 0 && scopedBankTxs.filter(bt => bt.type === 'OUTFLOW' || bt.amount < 0).length === 0 && (
+                  <p className="text-xs text-white/40 italic p-4 text-center">No cash payments or bank outflows logged in this period.</p>
                 )}
               </div>
             </div>
@@ -1882,11 +2069,13 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
                 <Table className="text-emerald-400" size={20} />
                 General Journal (Double-Entry Postings)
               </h3>
-              <p className="text-xs text-white/50">Chronological list of raw transactions ensuring Debit = Credit.</p>
+              <p className="text-xs text-white/50">
+                Chronological list of transactions for {dashboardScope === 'month' ? selectedMonthPackage.period.displayName : 'All Periods'} ensuring Debit = Credit.
+              </p>
             </div>
-            {bankTxs.length > 0 && (
+            {scopedBankTxs.length > 0 && (
               <span className="px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-[11px] font-mono">
-                {bankTxs.length} Bank Statement Double-Entries Synced
+                {scopedBankTxs.length} Bank Statement Double-Entries Synced
               </span>
             )}
           </div>
@@ -1904,64 +2093,88 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/5">
-                <tr className="hover:bg-white/[0.02]">
-                  <td className="py-3 px-4 text-white/60">{new Date().toLocaleDateString('en-ZA')}</td>
-                  <td className="py-3 px-4 text-emerald-400">GJ-001</td>
-                  <td className="py-3 px-4 text-white font-bold">1000 Bank Account</td>
-                  <td className="py-3 px-4 text-right font-bold text-emerald-400">{formatCurrency(accountingSummary.grossCustomerPayments)}</td>
-                  <td className="py-3 px-4 text-right text-white/20">-</td>
-                  <td className="py-3 px-4 text-white/60">Total Customer Inflows Received</td>
-                </tr>
-                <tr className="hover:bg-white/[0.02]">
-                  <td className="py-3 px-4 text-white/60">{new Date().toLocaleDateString('en-ZA')}</td>
-                  <td className="py-3 px-4 text-emerald-400">GJ-001</td>
-                  <td className="py-3 px-4 text-white font-bold">4000 Platform Earned Revenue &amp; Fees</td>
-                  <td className="py-3 px-4 text-right text-white/20">-</td>
-                  <td className="py-3 px-4 text-right font-bold text-emerald-400">{formatCurrency(accountingSummary.totalRevenue)}</td>
-                  <td className="py-3 px-4 text-white/60">Service Fees, Commissions, 5% Del &amp; 15% Tip Fees</td>
-                </tr>
-                <tr className="hover:bg-white/[0.02]">
-                  <td className="py-3 px-4 text-white/60">{new Date().toLocaleDateString('en-ZA')}</td>
-                  <td className="py-3 px-4 text-amber-400">GJ-002</td>
-                  <td className="py-3 px-4 text-white font-bold">1020 Paystack Clearing (Agency Trust Funds)</td>
-                  <td className="py-3 px-4 text-right font-bold text-amber-400">{formatCurrency(accountingSummary.driverAgencyPassThrough)}</td>
-                  <td className="py-3 px-4 text-right text-white/20">-</td>
-                  <td className="py-3 px-4 text-white/60">Contractor Driver 95% Del + 85% Tips Held in Trust</td>
-                </tr>
-                <tr className="hover:bg-white/[0.02]">
-                  <td className="py-3 px-4 text-white/60">{new Date().toLocaleDateString('en-ZA')}</td>
-                  <td className="py-3 px-4 text-amber-400">GJ-002</td>
-                  <td className="py-3 px-4 text-white font-bold">2010 Driver &amp; Fleet Payables (SARS 3616)</td>
-                  <td className="py-3 px-4 text-right text-white/20">-</td>
-                  <td className="py-3 px-4 text-right font-bold text-amber-400">{formatCurrency(accountingSummary.driverAgencyPassThrough)}</td>
-                  <td className="py-3 px-4 text-white/60">Independent Contractor Thursday Batch Liability (Excl. PAYE)</td>
-                </tr>
-                <tr className="hover:bg-white/[0.02]">
-                  <td className="py-3 px-4 text-white/60">{new Date().toLocaleDateString('en-ZA')}</td>
-                  <td className="py-3 px-4 text-blue-400">GJ-003</td>
-                  <td className="py-3 px-4 text-white font-bold">5100 Cloud Run Hosting Expense</td>
-                  <td className="py-3 px-4 text-right font-bold text-blue-400">{formatCurrency(accountingSummary.cloudRunHostingExpense)}</td>
-                  <td className="py-3 px-4 text-right text-white/20">-</td>
-                  <td className="py-3 px-4 text-white/60">Google Cloud Run Infrastructure</td>
-                </tr>
-                <tr className="hover:bg-white/[0.02]">
-                  <td className="py-3 px-4 text-white/60">{new Date().toLocaleDateString('en-ZA')}</td>
-                  <td className="py-3 px-4 text-blue-400">GJ-003</td>
-                  <td className="py-3 px-4 text-white font-bold">1000 Bank Account</td>
-                  <td className="py-3 px-4 text-right text-white/20">-</td>
-                  <td className="py-3 px-4 text-right font-bold text-blue-400">{formatCurrency(accountingSummary.cloudRunHostingExpense)}</td>
-                  <td className="py-3 px-4 text-white/60">Payment for Hosting Charges</td>
-                </tr>
+                {dashboardScope === 'month' && selectedMonthPackage.openingBankBalance !== 0 && (
+                  <tr className="hover:bg-white/[0.02] bg-emerald-950/20">
+                    <td className="py-3 px-4 text-white/60">{selectedMonthPackage.period.startDateStr}</td>
+                    <td className="py-3 px-4 text-emerald-300">OBF-000</td>
+                    <td className="py-3 px-4 text-white font-bold">1010 Capitec Settled Bank Account (Opening B/F)</td>
+                    <td className="py-3 px-4 text-right font-bold text-emerald-400">
+                      {selectedMonthPackage.openingBankBalance > 0 ? formatCurrency(selectedMonthPackage.openingBankBalance) : '-'}
+                    </td>
+                    <td className="py-3 px-4 text-right font-bold text-amber-400">
+                      {selectedMonthPackage.openingBankBalance < 0 ? formatCurrency(Math.abs(selectedMonthPackage.openingBankBalance)) : '-'}
+                    </td>
+                    <td className="py-3 px-4 text-white/60">Continuous bank balance brought forward into {selectedMonthPackage.period.displayName}</td>
+                  </tr>
+                )}
+                {(() => {
+                  const journalPeriodDate = dashboardScope === 'month'
+                    ? selectedMonthPackage.period.endDateStr
+                    : new Date().toLocaleDateString('en-ZA');
+                  return (
+                    <>
+                      <tr className="hover:bg-white/[0.02]">
+                        <td className="py-3 px-4 text-white/60">{journalPeriodDate}</td>
+                        <td className="py-3 px-4 text-emerald-400">GJ-001</td>
+                        <td className="py-3 px-4 text-white font-bold">1000 Bank Account</td>
+                        <td className="py-3 px-4 text-right font-bold text-emerald-400">{formatCurrency(accountingSummary.grossCustomerPayments)}</td>
+                        <td className="py-3 px-4 text-right text-white/20">-</td>
+                        <td className="py-3 px-4 text-white/60">Total Customer Inflows Received</td>
+                      </tr>
+                      <tr className="hover:bg-white/[0.02]">
+                        <td className="py-3 px-4 text-white/60">{journalPeriodDate}</td>
+                        <td className="py-3 px-4 text-emerald-400">GJ-001</td>
+                        <td className="py-3 px-4 text-white font-bold">4000 Platform Earned Revenue &amp; Fees</td>
+                        <td className="py-3 px-4 text-right text-white/20">-</td>
+                        <td className="py-3 px-4 text-right font-bold text-emerald-400">{formatCurrency(accountingSummary.totalRevenue)}</td>
+                        <td className="py-3 px-4 text-white/60">Service Fees, Commissions, 5% Del &amp; 15% Tip Fees</td>
+                      </tr>
+                      <tr className="hover:bg-white/[0.02]">
+                        <td className="py-3 px-4 text-white/60">{journalPeriodDate}</td>
+                        <td className="py-3 px-4 text-amber-400">GJ-002</td>
+                        <td className="py-3 px-4 text-white font-bold">1020 Paystack Clearing (Agency Trust Funds)</td>
+                        <td className="py-3 px-4 text-right font-bold text-amber-400">{formatCurrency(accountingSummary.driverAgencyPassThrough)}</td>
+                        <td className="py-3 px-4 text-right text-white/20">-</td>
+                        <td className="py-3 px-4 text-white/60">Contractor Driver 95% Del + 85% Tips Held in Trust</td>
+                      </tr>
+                      <tr className="hover:bg-white/[0.02]">
+                        <td className="py-3 px-4 text-white/60">{journalPeriodDate}</td>
+                        <td className="py-3 px-4 text-amber-400">GJ-002</td>
+                        <td className="py-3 px-4 text-white font-bold">2010 Driver &amp; Fleet Payables (SARS 3616)</td>
+                        <td className="py-3 px-4 text-right text-white/20">-</td>
+                        <td className="py-3 px-4 text-right font-bold text-amber-400">{formatCurrency(accountingSummary.driverAgencyPassThrough)}</td>
+                        <td className="py-3 px-4 text-white/60">Independent Contractor Thursday Batch Liability (Excl. PAYE)</td>
+                      </tr>
+                      <tr className="hover:bg-white/[0.02]">
+                        <td className="py-3 px-4 text-white/60">{journalPeriodDate}</td>
+                        <td className="py-3 px-4 text-blue-400">GJ-003</td>
+                        <td className="py-3 px-4 text-white font-bold">5100 Cloud Run Hosting Expense</td>
+                        <td className="py-3 px-4 text-right font-bold text-blue-400">{formatCurrency(accountingSummary.cloudRunHostingExpense)}</td>
+                        <td className="py-3 px-4 text-right text-white/20">-</td>
+                        <td className="py-3 px-4 text-white/60">Google Cloud Run Infrastructure</td>
+                      </tr>
+                      <tr className="hover:bg-white/[0.02]">
+                        <td className="py-3 px-4 text-white/60">{journalPeriodDate}</td>
+                        <td className="py-3 px-4 text-blue-400">GJ-003</td>
+                        <td className="py-3 px-4 text-white font-bold">1000 Bank Account</td>
+                        <td className="py-3 px-4 text-right text-white/20">-</td>
+                        <td className="py-3 px-4 text-right font-bold text-blue-400">{formatCurrency(accountingSummary.cloudRunHostingExpense)}</td>
+                        <td className="py-3 px-4 text-white/60">Payment for Hosting Charges</td>
+                      </tr>
+                    </>
+                  );
+                })()}
 
-                {/* Dynamically Ingested Bank Statement Double-Entries */}
-                {bankTxs.map((bt, idx) => {
+                {/* Dynamically Ingested Bank Statement Double-Entries (strictly period-scoped) */}
+                {scopedBankTxs.map((bt, idx) => {
                   const isDeposit = bt.type === 'INFLOW' || bt.amount > 0;
                   const amt = Math.abs(bt.amount);
                   const refCode = `GJ-BNK-${String(idx + 1).padStart(3, '0')}`;
+                  const txDate = resolveSastDateParts(bt.date || bt.createdAt)?.dateStr || bt.date;
                   return (
                     <React.Fragment key={`gj-bank-${idx}`}>
                       <tr className="hover:bg-white/[0.02] bg-emerald-950/10">
-                        <td className="py-3 px-4 text-white/60">{bt.date}</td>
+                        <td className="py-3 px-4 text-white/60">{txDate}</td>
                         <td className="py-3 px-4 text-emerald-400">{refCode}</td>
                         <td className="py-3 px-4 text-white font-bold">
                           {isDeposit ? '#1010 Capitec Settled Bank Account' : (bt.accountCode || '#2010 Driver/Vendor Payables')}
@@ -1971,7 +2184,7 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
                         <td className="py-3 px-4 text-white/60">{bt.description} (Debit)</td>
                       </tr>
                       <tr className="hover:bg-white/[0.02] bg-amber-950/10">
-                        <td className="py-3 px-4 text-white/60">{bt.date}</td>
+                        <td className="py-3 px-4 text-white/60">{txDate}</td>
                         <td className="py-3 px-4 text-emerald-400">{refCode}</td>
                         <td className="py-3 px-4 text-white font-bold pl-8">
                           {isDeposit ? (bt.accountCode || '#1020 Paystack Undeposited Clearing') : '#1010 Capitec Settled Bank Account'}
@@ -2253,7 +2466,7 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
               </div>
               <div className="flex justify-between text-white/80">
                 <span>#2020 Salaried Staff Payroll (SARS EMP201)</span>
-                <span>{formatCurrency(accountingSummary.payrollRecords.reduce((acc, p) => acc + (p.netPay || 0), 0))}</span>
+                <span>{formatCurrency(accountingSummary.salariedStaffPayrollLiability)}</span>
               </div>
               <div className="flex justify-between text-white/80">
                 <span>#2100 SARS PAYE Tax Payable</span>
@@ -2269,7 +2482,7 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
               </div>
               <div className="flex justify-between font-black text-amber-400 pt-2 border-t border-white/10 text-sm">
                 <span>TOTAL LIABILITIES & EQUITY</span>
-                <span>{formatCurrency(accountingSummary.accruedDriverPayouts + accountingSummary.payrollRecords.reduce((acc, p) => acc + (p.netPay || 0), 0) + accountingSummary.payeTaxWithheld + accountingSummary.vatNetPayable + accountingSummary.retainedEarnings)}</span>
+                <span>{formatCurrency(accountingSummary.accruedDriverPayouts + accountingSummary.salariedStaffPayrollLiability + accountingSummary.payeTaxWithheld + accountingSummary.vatNetPayable + accountingSummary.retainedEarnings)}</span>
               </div>
             </div>
           </div>
@@ -2280,7 +2493,7 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
       {activeBookTab === 'sars_tax' && (
         <div className="space-y-6">
           <SarsTaxCompliancePanel 
-            orders={liveSettlementAndCodOrders} 
+            orders={scopedSettlementAndCodOrders} 
             expenses={accountingSummary.expenseRecords} 
             payrollRecords={accountingSummary.payrollRecords}
             bankTxs={accountingSummary.bankRecords}
@@ -2635,10 +2848,10 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
 
             {/* Equation Breakdown Grid */}
             {(() => {
-              const capitalInflows = accountingSummary.reconciliationAudit.ownerCapitalDeposits || 0;
+              const capitalInflows = allTimeAccountingSummary.reconciliationAudit.ownerCapitalDeposits || 0;
               const parsedStarting = parseFloat(startingCashInput) || 0;
-              const expectedBal = parsedStarting + capitalInflows + accountingSummary.reconciliationAudit.settledPaystackBatches - accountingSummary.reconciliationAudit.fleetSubcontractorEFTOutflows - accountingSummary.reconciliationAudit.staffPayrollOutflows - accountingSummary.reconciliationAudit.bankAndSpeedpointFees;
-              const actualBal = actualClosingBalanceInput !== '' ? (parseFloat(actualClosingBalanceInput) || 0) : accountingSummary.reconciliationAudit.actualStatementClosingBalance;
+              const expectedBal = parsedStarting + capitalInflows + allTimeAccountingSummary.reconciliationAudit.settledPaystackBatches - allTimeAccountingSummary.reconciliationAudit.fleetSubcontractorEFTOutflows - allTimeAccountingSummary.reconciliationAudit.staffPayrollOutflows - allTimeAccountingSummary.reconciliationAudit.bankAndSpeedpointFees;
+              const actualBal = actualClosingBalanceInput !== '' ? (parseFloat(actualClosingBalanceInput) || 0) : allTimeAccountingSummary.reconciliationAudit.actualStatementClosingBalance;
               const variance = Number((actualBal - expectedBal).toFixed(2));
               const isBalanced = Math.abs(variance) <= 0.01;
               const minReserveHold = 150.00;
@@ -2659,19 +2872,19 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
                     )}
                     <div className="bg-stone-900/60 p-3 rounded-xl border border-stone-800/80 space-y-1">
                       <span className="text-[9px] uppercase font-bold text-emerald-400 block">(+) Paystack Batches (#1020)</span>
-                      <span className="text-sm font-bold text-emerald-400">+{formatCurrency(accountingSummary.reconciliationAudit.settledPaystackBatches)}</span>
+                      <span className="text-sm font-bold text-emerald-400">+{formatCurrency(allTimeAccountingSummary.reconciliationAudit.settledPaystackBatches)}</span>
                     </div>
                     <div className="bg-stone-900/60 p-3 rounded-xl border border-stone-800/80 space-y-1">
                       <span className="text-[9px] uppercase font-bold text-amber-400 block">(-) Fleet Subcontractors (#2010)</span>
-                      <span className="text-sm font-bold text-amber-400">-{formatCurrency(accountingSummary.reconciliationAudit.fleetSubcontractorEFTOutflows)}</span>
+                      <span className="text-sm font-bold text-amber-400">-{formatCurrency(allTimeAccountingSummary.reconciliationAudit.fleetSubcontractorEFTOutflows)}</span>
                     </div>
                     <div className="bg-stone-900/60 p-3 rounded-xl border border-stone-800/80 space-y-1">
                       <span className="text-[9px] uppercase font-bold text-blue-400 block">(-) Staff Payroll (#2020)</span>
-                      <span className="text-sm font-bold text-blue-400">-{formatCurrency(accountingSummary.reconciliationAudit.staffPayrollOutflows)}</span>
+                      <span className="text-sm font-bold text-blue-400">-{formatCurrency(allTimeAccountingSummary.reconciliationAudit.staffPayrollOutflows)}</span>
                     </div>
                     <div className="bg-stone-900/60 p-3 rounded-xl border border-stone-800/80 space-y-1">
                       <span className="text-[9px] uppercase font-bold text-purple-400 block">(-) Bank Fees (#6010)</span>
-                      <span className="text-sm font-bold text-purple-400">-{formatCurrency(accountingSummary.reconciliationAudit.bankAndSpeedpointFees)}</span>
+                      <span className="text-sm font-bold text-purple-400">-{formatCurrency(allTimeAccountingSummary.reconciliationAudit.bankAndSpeedpointFees)}</span>
                     </div>
                     <div className="bg-emerald-950/40 p-3 rounded-xl border border-emerald-500/30 space-y-1 col-span-2 md:col-span-1">
                       <span className="text-[9px] uppercase font-black text-emerald-300 block">(=) Expected Closing Bal</span>
@@ -2689,7 +2902,7 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
                           <div>
                             <strong className="text-white text-sm">RECONCILIATION VERIFIED: DEPARTMENT LEDGER FULLY BALANCED (0.00 ZAR VARIANCE)</strong>
                             <p className="text-[11px] text-emerald-300/80 mt-0.5 leading-relaxed">
-                              Verified Bank Statement Opening ({formatCurrency(parsedStarting)}) {capitalInflows > 0 ? `+ Founder Capital (${formatCurrency(capitalInflows)}) ` : ''}+ Paystack Inflows ({formatCurrency(accountingSummary.reconciliationAudit.settledPaystackBatches)}) - Outflows ({formatCurrency(accountingSummary.reconciliationAudit.fleetSubcontractorEFTOutflows + accountingSummary.reconciliationAudit.staffPayrollOutflows + accountingSummary.reconciliationAudit.bankAndSpeedpointFees)}) = Closing Balance ({formatCurrency(actualBal)}) with 0.00 ZAR variance.
+                              Verified Bank Statement Opening ({formatCurrency(parsedStarting)}) {capitalInflows > 0 ? `+ Founder Capital (${formatCurrency(capitalInflows)}) ` : ''}+ Paystack Inflows ({formatCurrency(allTimeAccountingSummary.reconciliationAudit.settledPaystackBatches)}) - Outflows ({formatCurrency(allTimeAccountingSummary.reconciliationAudit.fleetSubcontractorEFTOutflows + allTimeAccountingSummary.reconciliationAudit.staffPayrollOutflows + allTimeAccountingSummary.reconciliationAudit.bankAndSpeedpointFees)}) = Closing Balance ({formatCurrency(actualBal)}) with 0.00 ZAR variance.
                             </p>
                           </div>
                         </div>
@@ -3497,6 +3710,47 @@ ${today}, CAPITEC SPEEDPOINT MONTHLY SERVICE FEE, FEE-8821, -150.00, 17900.00`
           fetchRecords();
         }}
       />
+
+      {/* Reset Drive Export Status Confirmation Modal */}
+      {isResetConfirmOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+          <div className="w-full max-w-md rounded-3xl bg-[#161311] border border-red-500/40 p-6 space-y-4 shadow-2xl">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-2xl bg-red-500/15 border border-red-500/30 text-red-400 flex items-center justify-center shrink-0">
+                <Trash2 size={18} />
+              </div>
+              <div className="space-y-1">
+                <h4 className="text-base font-black text-white uppercase tracking-tight">
+                  Reset Drive Export Statuses?
+                </h4>
+                <p className="text-xs text-white/70 leading-relaxed">
+                  This resets every month&apos;s export status back to <strong className="text-white">Pending</strong> in the dashboard so you can delete your old Google Sheets and re-export every month cleanly from scratch. Your orders, bank statements, expenses, and payroll records will NOT be affected.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setIsResetConfirmOpen(false)}
+                disabled={isResettingExports}
+                className="px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-white/80 text-xs font-bold border border-white/10 cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmResetDriveExports}
+                disabled={isResettingExports}
+                className="px-4 py-2 rounded-xl bg-red-500 hover:bg-red-400 text-stone-950 text-xs font-black uppercase tracking-wider flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                {isResettingExports ? <RefreshCw size={13} className="animate-spin" /> : <Trash2 size={13} />}
+                <span>{isResettingExports ? 'Resetting...' : 'Yes, Reset Statuses'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

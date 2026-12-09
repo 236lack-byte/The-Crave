@@ -396,65 +396,241 @@ export function getExtraPricingWithTenPercentFee(extra?: { price?: number; origi
   };
 }
 
+export const MENU_WEEKDAYS = [
+  { value: 1, short: 'Mon', full: 'Monday' },
+  { value: 2, short: 'Tue', full: 'Tuesday' },
+  { value: 3, short: 'Wed', full: 'Wednesday' },
+  { value: 4, short: 'Thu', full: 'Thursday' },
+  { value: 5, short: 'Fri', full: 'Friday' },
+  { value: 6, short: 'Sat', full: 'Saturday' },
+  { value: 0, short: 'Sun', full: 'Sunday' },
+] as const;
+
+const WEEKDAY_ORDER_MAP: Record<number, number> = {
+  1: 0,
+  2: 1,
+  3: 2,
+  4: 3,
+  5: 4,
+  6: 5,
+  0: 6,
+};
+
+const WEEKDAY_META_BY_VALUE: Record<number, { short: string; full: string }> = {
+  0: { short: 'Sun', full: 'Sunday' },
+  1: { short: 'Mon', full: 'Monday' },
+  2: { short: 'Tue', full: 'Tuesday' },
+  3: { short: 'Wed', full: 'Wednesday' },
+  4: { short: 'Thu', full: 'Thursday' },
+  5: { short: 'Fri', full: 'Friday' },
+  6: { short: 'Sat', full: 'Saturday' },
+};
+
+export function normalizeAvailableDays(days?: number[] | null): number[] {
+  if (!Array.isArray(days)) return [];
+  const unique = new Set<number>();
+  for (const d of days) {
+    const n = Number(d);
+    if (Number.isInteger(n) && n >= 0 && n <= 6) {
+      unique.add(n);
+    }
+  }
+  return Array.from(unique).sort((a, b) => (WEEKDAY_ORDER_MAP[a] ?? 99) - (WEEKDAY_ORDER_MAP[b] ?? 99));
+}
+
+export function formatMenuDaysSummary(days?: number[] | null): string {
+  const normalized = normalizeAvailableDays(days);
+  if (normalized.length === 0) return '';
+  if (normalized.length === 7) return 'Every day';
+  if (
+    normalized.length === 5 &&
+    normalized[0] === 1 &&
+    normalized[1] === 2 &&
+    normalized[2] === 3 &&
+    normalized[3] === 4 &&
+    normalized[4] === 5
+  ) {
+    return 'Mon–Fri';
+  }
+  if (normalized.length === 2 && normalized[0] === 6 && normalized[1] === 0) {
+    return 'Sat & Sun';
+  }
+  return normalized.map((d) => WEEKDAY_META_BY_VALUE[d]?.short || '').filter(Boolean).join(', ');
+}
+
 export interface MenuPageAvailability {
   isAvailable: boolean;
   hasSchedule: boolean;
+  hasDaySchedule: boolean;
+  hasTimeSchedule: boolean;
+  availableDays?: number[];
+  daysLabel?: string;
+  timeLabel?: string;
   startTime?: string;
   endTime?: string;
   statusLabel: string;
   windowLabel?: string;
+  nextUnlockLabel?: string;
+  buttonLabel: string;
 }
 
 export function getMenuPageAvailability(
-  menu?: Pick<RestaurantMenu, 'availabilityEnabled' | 'availableFrom' | 'availableUntil'> | null,
+  menu?: Pick<
+    RestaurantMenu,
+    'availabilityEnabled' | 'availableFrom' | 'availableUntil' | 'dayScheduleEnabled' | 'availableDays'
+  > | null,
   nowDate: Date = new Date()
 ): MenuPageAvailability {
-  if (!menu || !menu.availabilityEnabled) {
+  if (!menu) {
     return {
       isAvailable: true,
       hasSchedule: false,
+      hasDaySchedule: false,
+      hasTimeSchedule: false,
       statusLabel: 'Always available',
+      buttonLabel: 'Add to Selection',
     };
   }
 
-  const startMin = parseTimeToMinutes(menu.availableFrom);
-  const endMin = parseTimeToMinutes(menu.availableUntil);
-  if (startMin === null || endMin === null) {
+  const startMin = menu.availabilityEnabled ? parseTimeToMinutes(menu.availableFrom) : null;
+  const endMin = menu.availabilityEnabled ? parseTimeToMinutes(menu.availableUntil) : null;
+  const hasTimeSchedule = Boolean(menu.availabilityEnabled && startMin !== null && endMin !== null);
+
+  const normalizedDays = normalizeAvailableDays(menu.availableDays);
+  const hasDaySchedule = Boolean(menu.dayScheduleEnabled);
+
+  if (!hasTimeSchedule && !hasDaySchedule) {
     return {
       isAvailable: true,
       hasSchedule: false,
+      hasDaySchedule: false,
+      hasTimeSchedule: false,
       statusLabel: 'Always available',
+      buttonLabel: 'Add to Selection',
     };
   }
 
-  const windowLabel = `${menu.availableFrom} – ${menu.availableUntil}`;
+  const daySet = new Set(normalizedDays);
+  const daysLabel = hasDaySchedule ? (formatMenuDaysSummary(normalizedDays) || 'No days selected') : undefined;
+  const timeLabel = hasTimeSchedule ? `${menu.availableFrom} – ${menu.availableUntil}` : undefined;
+  const windowLabel = [daysLabel, timeLabel].filter(Boolean).join(' · ') || undefined;
+
+  const todayDay = nowDate.getDay();
+  const yesterdayDay = (todayDay + 6) % 7;
   const currentTime = nowDate.getHours() * 60 + nowDate.getMinutes();
 
   let isAvailable = true;
-  if (startMin !== endMin) {
-    if (endMin < startMin) {
-      // Overnight availability window (e.g. 22:00 – 04:00)
-      isAvailable = currentTime >= startMin || currentTime < endMin;
+
+  if (hasDaySchedule && daySet.size === 0) {
+    isAvailable = false;
+  } else if (hasDaySchedule && !hasTimeSchedule) {
+    isAvailable = daySet.has(todayDay);
+  } else if (!hasDaySchedule && hasTimeSchedule && startMin !== null && endMin !== null) {
+    if (startMin !== endMin) {
+      if (endMin < startMin) {
+        isAvailable = currentTime >= startMin || currentTime < endMin;
+      } else {
+        isAvailable = currentTime >= startMin && currentTime < endMin;
+      }
+    }
+  } else if (hasDaySchedule && hasTimeSchedule && startMin !== null && endMin !== null) {
+    if (startMin === endMin) {
+      isAvailable = daySet.has(todayDay);
+    } else if (endMin < startMin) {
+      // Overnight window opened on an enabled day
+      isAvailable = (daySet.has(todayDay) && currentTime >= startMin) || (daySet.has(yesterdayDay) && currentTime < endMin);
     } else {
-      // Standard same-day window (e.g. 06:00 – 11:00)
-      isAvailable = currentTime >= startMin && currentTime < endMin;
+      isAvailable = daySet.has(todayDay) && currentTime >= startMin && currentTime < endMin;
+    }
+  }
+
+  let nextUnlockLabel: string | undefined;
+  let buttonLabel = 'Add to Selection';
+
+  if (!isAvailable) {
+    if (hasDaySchedule && daySet.size === 0) {
+      nextUnlockLabel = 'No unlock days selected';
+      buttonLabel = 'Locked • Unavailable';
+    } else {
+      let foundUnlock: { offset: number; day: number } | null = null;
+      for (let offset = 0; offset <= 7; offset++) {
+        const candDay = (todayDay + offset) % 7;
+        if (hasDaySchedule && !daySet.has(candDay)) continue;
+
+        if (offset === 0) {
+          if (hasTimeSchedule && startMin !== null && endMin !== null && startMin !== endMin) {
+            const canOpenLaterToday =
+              endMin > startMin
+                ? currentTime < startMin
+                : currentTime >= endMin && currentTime < startMin;
+            if (canOpenLaterToday) {
+              foundUnlock = { offset: 0, day: candDay };
+              break;
+            }
+          }
+          continue;
+        }
+
+        foundUnlock = { offset, day: candDay };
+        break;
+      }
+
+      if (foundUnlock) {
+        const meta = WEEKDAY_META_BY_VALUE[foundUnlock.day];
+        const hasSpecificTime = Boolean(hasTimeSchedule && startMin !== null && endMin !== null && startMin !== endMin);
+        if (foundUnlock.offset === 0 && hasSpecificTime) {
+          nextUnlockLabel = `Unlocks today at ${menu.availableFrom}`;
+          buttonLabel = `Locked • ${timeLabel}`;
+        } else if (foundUnlock.offset === 1) {
+          nextUnlockLabel = hasSpecificTime
+            ? `Unlocks tomorrow (${meta.full}) at ${menu.availableFrom}`
+            : `Unlocks tomorrow (${meta.full})`;
+          buttonLabel = hasSpecificTime
+            ? `Locked • Tomorrow ${menu.availableFrom}`
+            : `Locked • Unlocks Tomorrow`;
+        } else {
+          nextUnlockLabel = hasSpecificTime
+            ? `Unlocks ${meta.full} at ${menu.availableFrom}`
+            : `Unlocks ${meta.full}`;
+          buttonLabel = hasSpecificTime
+            ? `Locked • ${meta.short} ${menu.availableFrom}`
+            : `Locked • Unlocks ${meta.short}`;
+        }
+      } else {
+        nextUnlockLabel = windowLabel ? `Available ${windowLabel}` : 'Currently locked';
+        buttonLabel = windowLabel ? `Locked • ${windowLabel}` : 'Locked';
+      }
     }
   }
 
   return {
     isAvailable,
     hasSchedule: true,
-    startTime: menu.availableFrom,
-    endTime: menu.availableUntil,
+    hasDaySchedule,
+    hasTimeSchedule,
+    availableDays: hasDaySchedule ? normalizedDays : undefined,
+    daysLabel,
+    timeLabel,
+    startTime: hasTimeSchedule ? menu.availableFrom : undefined,
+    endTime: hasTimeSchedule ? menu.availableUntil : undefined,
     windowLabel,
+    nextUnlockLabel,
+    buttonLabel,
     statusLabel: isAvailable
-      ? `Active now • Until ${menu.availableUntil}`
-      : `Locked • Available ${windowLabel}`,
+      ? hasTimeSchedule && hasDaySchedule
+        ? `Unlocked today (${daysLabel}) • Until ${menu.availableUntil}`
+        : hasTimeSchedule
+          ? `Active now • Until ${menu.availableUntil}`
+          : `Unlocked today • ${daysLabel}`
+      : `Locked • ${nextUnlockLabel}`,
   };
 }
 
 export function isMenuPageAvailable(
-  menu?: Pick<RestaurantMenu, 'availabilityEnabled' | 'availableFrom' | 'availableUntil'> | null,
+  menu?: Pick<
+    RestaurantMenu,
+    'availabilityEnabled' | 'availableFrom' | 'availableUntil' | 'dayScheduleEnabled' | 'availableDays'
+  > | null,
   nowDate: Date = new Date()
 ): boolean {
   return getMenuPageAvailability(menu, nowDate).isAvailable;
