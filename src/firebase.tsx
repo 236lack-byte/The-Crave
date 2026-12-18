@@ -3,7 +3,8 @@ import { determineWelcomeCredits, registerClaimedUser } from './utils/fingerprin
 import { resetPushTokenSyncState } from './services/pushNotificationService';
 import { 
   getAuth, 
-  onAuthStateChanged, 
+  onAuthStateChanged,
+  onIdTokenChanged,
   signInWithPopup, 
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
@@ -678,6 +679,60 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  // Keep the Expo / React Native WebView wrapper supplied with a fresh Firebase ID token
+  // so background Accept / Reject notification actions can authenticate while closed/locked.
+  useEffect(() => {
+    const postAuthTokenToWebView = async (firebaseUser: User | null, explicitRole?: string) => {
+      if (typeof window === 'undefined' || !window.ReactNativeWebView?.postMessage) return;
+      if (!firebaseUser) return;
+      try {
+        const firebaseIdToken = await firebaseUser.getIdToken();
+        const resolvedRole = explicitRole || localStorage.getItem('crave_last_role') || '';
+        window.ReactNativeWebView.postMessage(
+          JSON.stringify({
+            type: 'AUTH_TOKEN_SYNC',
+            firebaseIdToken,
+            uid: firebaseUser.uid,
+            email: firebaseUser.email || '',
+            role: resolvedRole
+          })
+        );
+      } catch (err) {
+        console.warn('Unable to sync Firebase ID token to WebView:', err);
+      }
+    };
+
+    const unsubToken = onIdTokenChanged(auth, (firebaseUser) => {
+      void postAuthTokenToWebView(firebaseUser);
+    });
+
+    return () => {
+      unsubToken();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!user || typeof window === 'undefined' || !window.ReactNativeWebView?.postMessage) return;
+    let cancelled = false;
+    user.getIdToken()
+      .then((firebaseIdToken) => {
+        if (cancelled || !window.ReactNativeWebView?.postMessage) return;
+        window.ReactNativeWebView.postMessage(
+          JSON.stringify({
+            type: 'AUTH_TOKEN_SYNC',
+            firebaseIdToken,
+            uid: user.uid,
+            email: user.email || '',
+            role: profile?.role || localStorage.getItem('crave_last_role') || ''
+          })
+        );
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [user, profile?.role]);
+
   useEffect(() => {
     if (!authReady || !graceDone || nativeAuthBusy) return;
     if (!auth.currentUser && !user) {
@@ -1184,6 +1239,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               endNativeAuth();
             }
           }
+        } else if (payload.type === 'REQUEST_AUTH_TOKEN') {
+          if (auth.currentUser && typeof window !== 'undefined' && window.ReactNativeWebView?.postMessage) {
+            try {
+              const firebaseIdToken = await auth.currentUser.getIdToken(true);
+              window.ReactNativeWebView.postMessage(
+                JSON.stringify({
+                  type: 'AUTH_TOKEN_SYNC',
+                  firebaseIdToken,
+                  uid: auth.currentUser.uid,
+                  email: auth.currentUser.email || '',
+                  role: localStorage.getItem('crave_last_role') || ''
+                })
+              );
+            } catch {}
+          }
         }
       } catch (err) {
         console.error('Error handling native auth message:', err);
@@ -1421,6 +1491,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         localStorage.removeItem('driver_tracking_active');
         window.__driverSessionState = { isOnline: false, trackingActive: false };
         window.dispatchEvent(new Event('driver_online_changed'));
+
+        if (window.ReactNativeWebView?.postMessage) {
+          try {
+            window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'AUTH_TOKEN_LOGOUT' }));
+          } catch {}
+        }
       }
     } catch (e) {
       console.warn('Notice during GIS disableAutoSelect:', e);

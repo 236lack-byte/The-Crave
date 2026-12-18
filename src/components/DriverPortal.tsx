@@ -1254,6 +1254,34 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
     }
   };
 
+  const handledDeepLinkOfferRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const deepOrderId = params.get('orderId')?.trim();
+    const deepAction = params.get('offerAction')?.trim().toLowerCase();
+    if (!deepOrderId || (deepAction !== 'accept' && deepAction !== 'reject')) return;
+
+    const actionKey = `${deepOrderId}:${deepAction}`;
+    if (handledDeepLinkOfferRef.current === actionKey) return;
+
+    const matchedOffer = activeOffer && activeOffer.id === deepOrderId ? activeOffer : null;
+    if (!matchedOffer) return;
+
+    handledDeepLinkOfferRef.current = actionKey;
+    try {
+      params.delete('offerAction');
+      const nextSearch = params.toString();
+      window.history.replaceState({}, '', `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`);
+    } catch {}
+
+    if (deepAction === 'accept') {
+      void handleAcceptOffer(deepOrderId);
+    } else {
+      void handleRejectOffer(deepOrderId);
+    }
+  }, [activeOffer, orders]);
+
   useEffect(() => {
     if (!activeOffer || !activeOffer.assignmentOfferTime) {
       setOfferRemainingSeconds(null);

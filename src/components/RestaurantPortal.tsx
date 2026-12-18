@@ -2831,13 +2831,15 @@ export default function RestaurantPortal() {
     [orders, chatOrderId]
   );
 
-  // Support deep-links such as /restaurant?orderId=...&openChat=1 from push notifications
+  // Support deep-links such as /restaurant?orderId=...&openChat=1 or &orderAction=accept|reject from push notifications
+  const handledOrderActionRef = useRef<string | null>(null);
   useEffect(() => {
     if (orders.length === 0) return;
     const params = new URLSearchParams(routeLocation.search);
     const paramOrderId = params.get('orderId');
     const openChat = params.get('openChat') === '1';
-    const key = `${paramOrderId || ''}|${openChat ? '1' : '0'}`;
+    const orderAction = params.get('orderAction')?.trim().toLowerCase();
+    const key = `${paramOrderId || ''}|${openChat ? '1' : '0'}|${orderAction || ''}`;
     if (!paramOrderId || handledChatQueryRef.current === key) return;
 
     const matchedOrder = orders.find(o => o.id === paramOrderId);
@@ -2853,6 +2855,20 @@ export default function RestaurantPortal() {
     if (openChat) {
       setChatOrderId(matchedOrder.id);
       setOrderChatFeedback(null);
+    }
+
+    if (orderAction === 'accept' || orderAction === 'reject' || orderAction === 'cancel') {
+      const actionKey = `${matchedOrder.id}:${orderAction}`;
+      const statusLower = String(matchedOrder.status || '').toLowerCase();
+      if (handledOrderActionRef.current !== actionKey && (statusLower === 'pending' || statusLower === 'paid')) {
+        handledOrderActionRef.current = actionKey;
+        try {
+          params.delete('orderAction');
+          const nextSearch = params.toString();
+          window.history.replaceState({}, '', `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`);
+        } catch {}
+        void updateOrderStatus(matchedOrder.id, orderAction === 'accept' ? 'preparing' : 'cancelled');
+      }
     }
   }, [orders, routeLocation.search]);
 

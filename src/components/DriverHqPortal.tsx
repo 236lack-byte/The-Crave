@@ -753,6 +753,34 @@ export default function DriverHqPortal() {
     }
   };
 
+  const handledHqDeepLinkRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (typeof window === 'undefined' || processingOrderId) return;
+    const params = new URLSearchParams(window.location.search);
+    const deepOrderId = params.get('orderId')?.trim();
+    const deepAction = params.get('offerAction')?.trim().toLowerCase();
+    if (!deepOrderId || (deepAction !== 'accept' && deepAction !== 'reject')) return;
+
+    const actionKey = `${deepOrderId}:${deepAction}`;
+    if (handledHqDeepLinkRef.current === actionKey) return;
+
+    const targetOffer = incomingOffers.find(o => o.id === deepOrderId);
+    if (!targetOffer) return;
+
+    handledHqDeepLinkRef.current = actionKey;
+    try {
+      params.delete('offerAction');
+      const nextSearch = params.toString();
+      window.history.replaceState({}, '', `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`);
+    } catch {}
+
+    if (deepAction === 'accept') {
+      void handleHqAcceptOffer(targetOffer);
+    } else {
+      void handleHqDeclineOffer(targetOffer);
+    }
+  }, [incomingOffers, processingOrderId]);
+
   // Register or update an HQ driver
   const handleSaveDriver = async (e: React.FormEvent) => {
     e.preventDefault();

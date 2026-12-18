@@ -916,6 +916,9 @@ EXTRACT THE FOLLOWING STRUCTURE:
     channelId?: string;
     priority?: "default" | "normal" | "high";
     mutableContent?: boolean;
+    categoryId?: string;
+    _contentAvailable?: boolean;
+    interruptionLevel?: "active" | "critical" | "passive" | "time-sensitive";
     ttl?: number;
     imageUrl?: string;
     image?: string;
@@ -969,6 +972,9 @@ EXTRACT THE FOLLOWING STRUCTURE:
         ttl: params.ttl ?? 3600,
         mutableContent: params.mutableContent ?? true,
         _displayInForeground: true,
+        ...(params.categoryId ? { categoryId: params.categoryId } : {}),
+        ...(params._contentAvailable !== undefined ? { _contentAvailable: params._contentAvailable } : {}),
+        ...(params.interruptionLevel ? { interruptionLevel: params.interruptionLevel } : {}),
         ...(img ? { imageUrl: img, image: img } : {}),
         data: {
           ...(params.data || {}),
@@ -1439,7 +1445,11 @@ EXTRACT THE FOLLOWING STRUCTURE:
   const orderPushHandled = new Set<string>();
   const pendingBackupOrderTimers = new Map<string, NodeJS.Timeout>();
 
-  async function collectRestaurantPushTokens(restaurantId: string): Promise<string[]> {
+  async function resolveRestaurantRecipients(
+    restaurantId: string,
+    options?: { includeFranchiseHq?: boolean }
+  ): Promise<{ tokens: string[]; emailsLower: Set<string>; userIds: Set<string> }> {
+    const includeFranchiseHq = options?.includeFranchiseHq ?? false;
     const OWNER_EMAIL_LOWER = '236lack@gmail.com';
     const restaurantIdsToCheck = new Set<string>([restaurantId]);
     const userIds = new Set<string>();
@@ -1489,8 +1499,8 @@ EXTRACT THE FOLLOWING STRUCTURE:
       if (typeof value === 'string' && value && !value.includes('@')) userIds.add(value);
     });
 
-    // If this restaurant is a franchise outlet, also notify its Franchise HQ owners/managers
-    if (typeof restaurant.franchiseId === 'string' && restaurant.franchiseId.trim()) {
+    // Optional Franchise HQ escalation (disabled for strict assigned-restaurant order ringing)
+    if (includeFranchiseHq && typeof restaurant.franchiseId === 'string' && restaurant.franchiseId.trim()) {
       const hqId = restaurant.franchiseId.trim();
       restaurantIdsToCheck.add(hqId);
       const hqSnap = await db.collection('restaurants').doc(hqId).get();
@@ -1548,6 +1558,7 @@ EXTRACT THE FOLLOWING STRUCTURE:
       const directRestTokensSnap = await db.collection('push_tokens').where('restaurantId', '==', rid).get();
       directRestTokensSnap.forEach((docSnap: any) => {
         const d = docSnap.data() || {};
+        if (d.loggedOutAt) return;
         if (
           excludeOwnerAccount &&
           (isOwnerEmailStr(d.userEmail) || isOwnerEmailStr(d.userEmailLower) || ownerUserIds.has(String(d.userId || '')))
@@ -1586,6 +1597,7 @@ EXTRACT THE FOLLOWING STRUCTURE:
       const tokenSnap = await db.collection('push_tokens').where('userId', '==', userId).get();
       tokenSnap.forEach((docSnap: any) => {
         const d = docSnap.data() || {};
+        if (d.loggedOutAt) return;
         if (excludeOwnerAccount && (isOwnerEmailStr(d.userEmail) || isOwnerEmailStr(d.userEmailLower))) return;
         addToken(d.pushToken);
       });
@@ -1595,6 +1607,7 @@ EXTRACT THE FOLLOWING STRUCTURE:
       const tokenSnap = await db.collection('push_tokens').where('userEmail', '==', email).get();
       tokenSnap.forEach((docSnap: any) => {
         const d = docSnap.data() || {};
+        if (d.loggedOutAt) return;
         if (excludeOwnerAccount && (isOwnerEmailStr(d.userEmail) || ownerUserIds.has(String(d.userId || '')))) return;
         addToken(d.pushToken);
       });
@@ -1604,6 +1617,7 @@ EXTRACT THE FOLLOWING STRUCTURE:
       const tokenLowerSnap = await db.collection('push_tokens').where('userEmailLower', '==', lower).get();
       tokenLowerSnap.forEach((docSnap: any) => {
         const d = docSnap.data() || {};
+        if (d.loggedOutAt) return;
         if (excludeOwnerAccount && (isOwnerEmailStr(d.userEmailLower) || ownerUserIds.has(String(d.userId || '')))) return;
         addToken(d.pushToken);
       });
@@ -1615,6 +1629,7 @@ EXTRACT THE FOLLOWING STRUCTURE:
         const allPushSnap = await db.collection('push_tokens').get();
         allPushSnap.forEach((docSnap: any) => {
           const d = docSnap.data() || {};
+          if (d.loggedOutAt) return;
           const em = typeof d.userEmail === 'string' ? d.userEmail.trim().toLowerCase() : '';
           if (excludeOwnerAccount && (em === OWNER_EMAIL_LOWER || ownerUserIds.has(String(d.userId || '')))) return;
           if (em && emailsLower.has(em)) {
@@ -1624,7 +1639,19 @@ EXTRACT THE FOLLOWING STRUCTURE:
       } catch {}
     }
 
-    return Array.from(tokens);
+    return {
+      tokens: Array.from(tokens),
+      emailsLower,
+      userIds
+    };
+  }
+
+  async function collectRestaurantPushTokens(
+    restaurantId: string,
+    options?: { includeFranchiseHq?: boolean }
+  ): Promise<string[]> {
+    const resolved = await resolveRestaurantRecipients(restaurantId, options);
+    return resolved.tokens;
   }
 
   async function dispatchRestaurantNewOrderPush(orderId: string, existingOrderData?: any, source: 'api' | 'watcher' = 'api') {
@@ -1651,7 +1678,7 @@ EXTRACT THE FOLLOWING STRUCTURE:
       };
     }
 
-    const targetTokens = await collectRestaurantPushTokens(restaurantId);
+    const targetTokens = await collectRestaurantPushTokens(restaurantId, { includeFranchiseHq: false });
     if (targetTokens.length === 0) {
       console.warn(`[Expo Push] (${source}) No registered device tokens found for restaurant ${restaurantId} (order ${orderId}).`);
       return {
@@ -1671,14 +1698,19 @@ EXTRACT THE FOLLOWING STRUCTURE:
     const result = await sendExpoPushNotification({
       to: targetTokens,
       title: isPickupOrder ? "🔔 NEW PICK UP ORDER!" : "🔔 NEW DELIVERY ORDER!",
-      body: `${customerLabel}[${fulfillmentLabel}] Order #${shortId} (R${order.totalAmount ?? ''}) needs confirmation. Tap to view.`,
-      sound: "default",
-      channelId: "order_alerts",
+      body: `${customerLabel}[${fulfillmentLabel}] Order #${shortId} (R${order.totalAmount ?? ''}) — Tap Accept or Reject/Cancel.`,
+      sound: "driver_offer_ring.wav",
+      channelId: "driver_offer_ring",
       priority: "high",
+      categoryId: "RESTAURANT_ORDER",
+      _contentAvailable: true,
+      interruptionLevel: "time-sensitive",
       data: {
         type: 'NEW_ORDER',
+        actorType: 'restaurant',
         orderType: isPickupOrder ? 'collection' : 'delivery',
         isCollection: isPickupOrder,
+        ringtone: 'driver_offer_ring.wav',
         path: `/restaurant?orderId=${encodeURIComponent(orderId)}`,
         url: `/restaurant?orderId=${encodeURIComponent(orderId)}`,
         fullUrl: `https://thecrave.co.za/restaurant?orderId=${encodeURIComponent(orderId)}`,
@@ -2516,7 +2548,11 @@ EXTRACT THE FOLLOWING STRUCTURE:
       } catch {}
       try {
         const ptSnap = await db.collection('push_tokens').where('userId', '==', userId).get();
-        ptSnap.forEach((docSnap: any) => addToken(docSnap.data()?.pushToken));
+        ptSnap.forEach((docSnap: any) => {
+          const d = docSnap.data();
+          if (d?.loggedOutAt) return;
+          addToken(d?.pushToken);
+        });
       } catch {}
     }
 
@@ -2532,7 +2568,11 @@ EXTRACT THE FOLLOWING STRUCTURE:
       } catch {}
       try {
         const ptByEmailSnap = await db.collection('push_tokens').where('userEmail', '==', cleanEmail).get();
-        ptByEmailSnap.forEach((docSnap: any) => addToken(docSnap.data()?.pushToken));
+        ptByEmailSnap.forEach((docSnap: any) => {
+          const d = docSnap.data();
+          if (d?.loggedOutAt) return;
+          addToken(d?.pushToken);
+        });
       } catch {}
     }
 
@@ -2801,6 +2841,616 @@ EXTRACT THE FOLLOWING STRUCTURE:
     }
   });
 
+  async function dispatchDriverOfferNotification(orderId: string, driverId: string, existingOrder?: any, existingRestaurant?: any) {
+    if (!db || !orderId || !driverId) {
+      return { success: false, statusCode: 400, error: "orderId and driverId are required" };
+    }
+    const order = existingOrder || (await db.collection('orders').doc(orderId).get()).data();
+    if (!order) {
+      return { success: false, statusCode: 404, error: "Order not found" };
+    }
+    const restaurant = existingRestaurant || (
+      order.restaurantId ? ((await db.collection('restaurants').doc(order.restaurantId).get()).data() || {}) : {}
+    );
+
+    const driverSnap = await db.collection('users').doc(driverId).get();
+    const driver = driverSnap.exists ? driverSnap.data() || {} : {};
+    const driverLocSnap = await db.collection('driver_locations').doc(driverId).get();
+    const driverLoc = driverLocSnap.exists ? driverLocSnap.data() || {} : {};
+    const driverEmailLower = String(driver.email || driverLoc.driverEmail || order.assignmentCandidateEmail || '').trim().toLowerCase();
+    const restIdLower = String(order.restaurantId || '').trim().toLowerCase();
+    const restNameLower = String(restaurant.name || order.restaurantName || '').trim().toLowerCase();
+    const isCraveOrder = restIdLower === 'the-crave' || restNameLower === 'the crave';
+    if (!isCraveOrder && driverEmailLower === '236lack@gmail.com') {
+      return {
+        success: false,
+        statusCode: 200,
+        skipped: true,
+        reason: "Owner account 236lack@gmail.com only receives delivery offers from The Crave"
+      };
+    }
+
+    const driverTokens = await collectUserExpoTokens(driverId, driverEmailLower);
+
+    const hqId = String(order.assignmentCandidateHqId || driver.driverHqId || driverLoc.hqId || '').trim();
+    let hqTokens: string[] = [];
+    let hqDocData: any = null;
+    if (hqId) {
+      try {
+        const hqSnap = await db.collection('driver_hqs').doc(hqId).get();
+        if (hqSnap.exists) hqDocData = hqSnap.data() || {};
+      } catch {}
+      hqTokens = await collectUserExpoTokens(
+        hqDocData?.adminUid,
+        hqDocData?.adminEmail || order.assignmentCandidateHqEmail || driver.driverHqEmail
+      );
+    }
+
+    if (driverTokens.length === 0 && hqTokens.length === 0) {
+      return {
+        success: false,
+        statusCode: 404,
+        error: "No push token is registered for the selected driver or HQ"
+      };
+    }
+
+    const shortId = orderId.slice(-6).toUpperCase();
+    const restaurantLabel = order.restaurantName || restaurant.name || 'a restaurant';
+    const statusPhrase = order.status === 'preparing' ? 'is being prepared and needs a driver' : 'is ready for collection';
+    const candidateDisplayName =
+      order.assignmentCandidateName ||
+      (driver.firstName ? `${driver.firstName} ${driver.lastName || ''}`.trim() : '') ||
+      driverLoc.driverName ||
+      driverEmailLower ||
+      'Fleet Driver';
+    const pickupAddress = restaurant.address || order.pickupAddress || '';
+    const dropoffAddress = order.location?.address || order.deliveryAddress || '';
+    const ttlSeconds = Number(order.assignmentOfferDurationSeconds || (hqId ? 120 : 60));
+
+    let driverPushResult: any = { success: true, skipped: true };
+    if (driverTokens.length > 0) {
+      const driverPath = `/driver?orderId=${encodeURIComponent(orderId)}`;
+      driverPushResult = await sendExpoPushNotification({
+        to: driverTokens,
+        title: "🛵 New Delivery Offer",
+        body: `A nearby order from ${restaurantLabel} ${statusPhrase}. Tap Accept or Reject for Order #${shortId}.`,
+        sound: "driver_offer_ring.wav",
+        channelId: "driver_offer_ring",
+        priority: "high",
+        categoryId: "DRIVER_OFFER",
+        _contentAvailable: true,
+        interruptionLevel: "time-sensitive",
+        ttl: ttlSeconds,
+        data: {
+          type: 'DRIVER_OFFER',
+          orderId,
+          restaurantId: order.restaurantId,
+          restaurantName: restaurantLabel,
+          actorType: 'driver',
+          candidateId: driverId,
+          candidateName: candidateDisplayName,
+          hqId: hqId || undefined,
+          pickupAddress,
+          dropoffAddress,
+          ringtone: 'driver_offer_ring.wav',
+          path: driverPath,
+          url: driverPath,
+          fullUrl: `https://thecrave.co.za${driverPath}`
+        }
+      });
+    }
+
+    let hqPushResult: any = { success: true, skipped: true };
+    if (hqTokens.length > 0) {
+      const hqPath = `/driver-hq?orderId=${encodeURIComponent(orderId)}`;
+      hqPushResult = await sendExpoPushNotification({
+        to: hqTokens,
+        title: "🏢 HQ Delivery Request (2 Min)",
+        body: `Order #${shortId} from ${restaurantLabel} matched ${candidateDisplayName}. Tap Accept or Reject from HQ.`,
+        sound: "driver_offer_ring.wav",
+        channelId: "driver_offer_ring",
+        priority: "high",
+        categoryId: "DRIVER_OFFER",
+        _contentAvailable: true,
+        interruptionLevel: "time-sensitive",
+        ttl: Number(order.assignmentOfferDurationSeconds || 120),
+        data: {
+          type: 'DRIVER_HQ_OFFER',
+          orderId,
+          restaurantId: order.restaurantId,
+          restaurantName: restaurantLabel,
+          actorType: 'hq',
+          hqId,
+          candidateId: driverId,
+          candidateName: candidateDisplayName,
+          pickupAddress,
+          dropoffAddress,
+          ringtone: 'driver_offer_ring.wav',
+          path: hqPath,
+          url: hqPath,
+          fullUrl: `https://thecrave.co.za${hqPath}`
+        }
+      });
+    }
+
+    const anySuccess = Boolean(driverPushResult?.success || hqPushResult?.success || driverPushResult?.fcmCredentialsMissing || hqPushResult?.fcmCredentialsMissing);
+    return {
+      success: anySuccess,
+      statusCode: anySuccess ? 200 : 502,
+      orderId,
+      driverId,
+      hqId: hqId || undefined,
+      driverPushResult,
+      hqPushResult
+    };
+  }
+
+  const serverIsValidCoords = (lat: any, lng: any): boolean =>
+    typeof lat === 'number' &&
+    typeof lng === 'number' &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    (lat !== 0 || lng !== 0);
+
+  const serverHaversineKm = (a: { lat: number; lng: number }, b: { lat: number; lng: number }): number => {
+    const R = 6371;
+    const dLat = ((b.lat - a.lat) * Math.PI) / 180;
+    const dLng = ((b.lng - a.lng) * Math.PI) / 180;
+    const sinLat = Math.sin(dLat / 2);
+    const sinLng = Math.sin(dLng / 2);
+    const h = sinLat * sinLat + Math.cos((a.lat * Math.PI) / 180) * Math.cos((b.lat * Math.PI) / 180) * sinLng * sinLng;
+    return 2 * R * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+  };
+
+  const serverBearingDeg = (start: { lat: number; lng: number }, dest: { lat: number; lng: number }): number => {
+    const lat1 = (start.lat * Math.PI) / 180;
+    const lat2 = (dest.lat * Math.PI) / 180;
+    const dLng = ((dest.lng - start.lng) * Math.PI) / 180;
+    const y = Math.sin(dLng) * Math.cos(lat2);
+    const x = Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLng);
+    return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+  };
+
+  const serverBearingDiffDeg = (b1: number, b2: number): number => {
+    let diff = Math.abs(b1 - b2) % 360;
+    if (diff > 180) diff = 360 - diff;
+    return diff;
+  };
+
+  const serverNormalizeVehicle = (v: unknown): 'bicycle' | 'scooter' | 'motorcycle' | 'car' => {
+    const s = typeof v === 'string' ? v.trim().toLowerCase() : '';
+    if (s === 'bicycle' || s === 'bike') return 'bicycle';
+    if (s === 'scooter') return 'scooter';
+    if (s === 'car' || s === 'sedan' || s === 'suv' || s === 'bakki' || s === 'bakkie' || s === 'van') return 'car';
+    return 'motorcycle';
+  };
+
+  async function rotateOrQueueOfferServer(
+    orderId: string,
+    options: { reason: 'declined' | 'queue_new'; declinedDriverId?: string; expectedOfferTime?: string }
+  ): Promise<{
+    nextDriverId: string | null;
+    nextDriverName: string | null;
+    noDriversAvailable: boolean;
+    notifiedNext: boolean;
+  }> {
+    if (!db || !orderId) {
+      return { nextDriverId: null, nextDriverName: null, noDriversAvailable: true, notifiedNext: false };
+    }
+
+    const orderRef = db.collection('orders').doc(orderId);
+    const orderSnap = await orderRef.get();
+    if (!orderSnap.exists) {
+      return { nextDriverId: null, nextDriverName: null, noDriversAvailable: true, notifiedNext: false };
+    }
+    const freshOrder = { id: orderSnap.id, ...(orderSnap.data() || {}) } as any;
+
+    if (freshOrder.driverId || (freshOrder.status !== 'preparing' && freshOrder.status !== 'ready_for_collection')) {
+      return { nextDriverId: null, nextDriverName: null, noDriversAvailable: false, notifiedNext: false };
+    }
+    if (options.reason === 'declined') {
+      if (freshOrder.assignmentStatus !== 'offered') {
+        return { nextDriverId: null, nextDriverName: null, noDriversAvailable: false, notifiedNext: false };
+      }
+      if (options.expectedOfferTime && freshOrder.assignmentOfferTime && options.expectedOfferTime !== freshOrder.assignmentOfferTime) {
+        return { nextDriverId: null, nextDriverName: null, noDriversAvailable: false, notifiedNext: false };
+      }
+    }
+
+    const currentCandidateId = options.declinedDriverId || freshOrder.assignmentCandidateId || '';
+    const declinedSet = new Set<string>(
+      Array.isArray(freshOrder.declinedDriverIds) ? freshOrder.declinedDriverIds : []
+    );
+    if (options.reason === 'declined' && currentCandidateId) {
+      declinedSet.add(currentCandidateId);
+    }
+    const declinedDriverIds = Array.from(declinedSet);
+
+    let restaurant: any = {};
+    if (freshOrder.restaurantId) {
+      try {
+        const restSnap = await db.collection('restaurants').doc(freshOrder.restaurantId).get();
+        if (restSnap.exists) restaurant = { id: restSnap.id, ...(restSnap.data() || {}) };
+      } catch {}
+    }
+
+    const restId = restaurant.id || freshOrder.restaurantId || '';
+    const restIdLower = String(restId).trim().toLowerCase();
+    const restNameLower = String(restaurant.name || freshOrder.restaurantName || '').trim().toLowerCase();
+    const isCraveTestOrder = restIdLower === 'the-crave' || restNameLower === 'the crave';
+    const isEmergencyCarsOnly = Boolean(restaurant.weatherEmergencyCarsOnly);
+
+    const restaurantLoc = freshOrder.pickupLocation && serverIsValidCoords(freshOrder.pickupLocation.lat, freshOrder.pickupLocation.lng)
+      ? freshOrder.pickupLocation
+      : {
+          lat: Number(restaurant.lat || freshOrder.location?.lat || 0),
+          lng: Number(restaurant.lng || freshOrder.location?.lng || 0)
+        };
+
+    const dropoffLoc = freshOrder.location && serverIsValidCoords(freshOrder.location.lat, freshOrder.location.lng)
+      ? { lat: Number(freshOrder.location.lat), lng: Number(freshOrder.location.lng) }
+      : restaurantLoc;
+
+    let deliveryDistanceKm = typeof freshOrder.osmDistance === 'number' && Number.isFinite(freshOrder.osmDistance) && freshOrder.osmDistance > 0
+      ? freshOrder.osmDistance
+      : (serverIsValidCoords(restaurantLoc.lat, restaurantLoc.lng) && serverIsValidCoords(dropoffLoc.lat, dropoffLoc.lng)
+        ? serverHaversineKm(restaurantLoc, dropoffLoc)
+        : 0);
+    const isShortDelivery = deliveryDistanceKm <= 3;
+
+    const driversSnap = await db.collection('driver_locations').where('status', '==', 'online').get();
+    const onlineDrivers = driversSnap.docs.map((d: any) => ({ driverId: d.id, ...(d.data() || {}) }));
+
+    const inHouseRoster = Array.isArray(restaurant.inHouseDrivers) ? restaurant.inHouseDrivers : [];
+    const hasInHouse = inHouseRoster.length > 0;
+    const onlyInHouseBicycles = hasInHouse && inHouseRoster.every((ih: any) => serverNormalizeVehicle(ih.vehicleType) === 'bicycle');
+    const isRestInHouseDoc = (d: any) => {
+      const dId = String(d.driverId || '');
+      return Boolean(
+        (d.inHouseRestaurantId && restId && d.inHouseRestaurantId === restId) ||
+        (restId && dId.startsWith(`inhouse_${restId}_`))
+      );
+    };
+    const isOtherRestInHouseDoc = (d: any) => {
+      const dId = String(d.driverId || '');
+      return Boolean(
+        (d.inHouseRestaurantId && restId && d.inHouseRestaurantId !== restId) ||
+        (dId.startsWith('inhouse_') && restId && !dId.startsWith(`inhouse_${restId}_`))
+      );
+    };
+    const isMarkedInHouse = (d: any) => Boolean(d.isInHouseDriver || d.inHouseRestaurantId || String(d.driverId || '').startsWith('inhouse_'));
+    const hasOnlineRestInHouse = hasInHouse && onlineDrivers.some(isRestInHouseDoc);
+    const routeToPlatformDrivers = !hasInHouse || !hasOnlineRestInHouse || (!isShortDelivery && onlyInHouseBicycles);
+
+    const activeOrdersSnap = await db.collection('orders').where('status', '==', 'out_for_delivery').get();
+    const activeOrders = activeOrdersSnap.docs.map((d: any) => ({ id: d.id, ...(d.data() || {}) }));
+
+    let isThreeOrderBatch = false;
+    if (freshOrder.batchId) {
+      try {
+        const batchSnap = await db.collection('orders').where('batchId', '==', freshOrder.batchId).get();
+        const activeCount = batchSnap.docs.filter((d: any) => {
+          const data = d.data() || {};
+          return data.status !== 'cancelled' && data.status !== 'delivered';
+        }).length;
+        if (activeCount === 3) isThreeOrderBatch = true;
+      } catch {}
+    }
+
+    const driverProfiles: Record<string, any> = {};
+    type ServerCandidate = {
+      driverId: string;
+      driverName: string;
+      driverEmail?: string;
+      driverPhone?: string;
+      hqId?: string;
+      hqName?: string;
+      hqEmail?: string;
+      vehicleType: 'bicycle' | 'scooter' | 'motorcycle' | 'car';
+      lat: number;
+      lng: number;
+      distance: number;
+      durationSeconds: number;
+      inHouseDriverId?: string;
+      isInHouse: boolean;
+      isBusyDelivering?: boolean;
+    };
+
+    const hydratePool = async (pool: ServerCandidate[]) => {
+      for (const c of pool) {
+        if (!c.driverId.startsWith('inhouse_') && !driverProfiles[c.driverId]) {
+          try {
+            const uDoc = await db.collection('users').doc(c.driverId).get();
+            if (uDoc.exists) driverProfiles[c.driverId] = uDoc.data() || {};
+          } catch {}
+        }
+        const prof = driverProfiles[c.driverId] || {};
+        const resolvedEmail = String(c.driverEmail || prof.email || '').trim().toLowerCase();
+        if (resolvedEmail && !c.driverEmail) c.driverEmail = resolvedEmail;
+
+        const matchedInHouse = inHouseRoster.find((ih: any) =>
+          ih.id === c.driverId ||
+          (c.inHouseDriverId && ih.id === c.inHouseDriverId) ||
+          (resolvedEmail && typeof ih.email === 'string' && ih.email.toLowerCase() === resolvedEmail)
+        );
+        if (matchedInHouse || prof.role === 'in_house_driver') c.isInHouse = true;
+        if (prof.firstName && (!c.driverName || c.driverName === 'Courier' || c.driverName === 'Platform Driver')) {
+          c.driverName = `${prof.firstName} ${prof.lastName || ''}`.trim();
+        }
+        if (!c.driverPhone && (prof.phone || matchedInHouse?.phone)) c.driverPhone = prof.phone || matchedInHouse?.phone;
+        if (!c.hqId && prof.driverHqId) c.hqId = prof.driverHqId;
+        if (!c.hqName && prof.driverHqName) c.hqName = prof.driverHqName;
+        if (!c.hqEmail && prof.driverHqEmail) c.hqEmail = prof.driverHqEmail;
+        if (matchedInHouse?.vehicleType) c.vehicleType = serverNormalizeVehicle(matchedInHouse.vehicleType);
+        else if (prof.vehicleType) c.vehicleType = serverNormalizeVehicle(prof.vehicleType);
+      }
+    };
+
+    const newOrderBearing = serverBearingDeg(restaurantLoc, dropoffLoc);
+    const filterEligible = (pool: ServerCandidate[]): ServerCandidate[] => {
+      const results: ServerCandidate[] = [];
+      for (const d of pool) {
+        if (declinedSet.has(d.driverId)) continue;
+        const emailLower = String(d.driverEmail || driverProfiles[d.driverId]?.email || '').toLowerCase();
+        if (!isCraveTestOrder && emailLower === '236lack@gmail.com') continue;
+        if (routeToPlatformDrivers && d.isInHouse) continue;
+
+        const dProfile = driverProfiles[d.driverId] || {};
+        if (dProfile.isDriverHq || dProfile.driverHqSuspended) continue;
+
+        if (isEmergencyCarsOnly) {
+          if (d.vehicleType !== 'car') continue;
+        } else if (!isShortDelivery && d.vehicleType === 'bicycle') {
+          continue;
+        }
+
+        const activeDeliveries = activeOrders.filter((o: any) =>
+          o.driverId === d.driverId || (emailLower && String(o.driverEmail || '').toLowerCase() === emailLower)
+        );
+        d.isBusyDelivering = activeDeliveries.length > 0;
+
+        if (activeDeliveries.length > 0) {
+          if (d.distance > 1) continue;
+          const within25 = activeDeliveries.every((act: any) => {
+            if (!act.location || !serverIsValidCoords(act.location.lat, act.location.lng)) return false;
+            return serverHaversineKm(dropoffLoc, act.location) <= 2.5;
+          });
+          if (!within25) continue;
+          const sameDir = activeDeliveries.every((act: any) => {
+            if (!act.location || !serverIsValidCoords(act.location.lat, act.location.lng)) return false;
+            return serverBearingDiffDeg(newOrderBearing, serverBearingDeg(restaurantLoc, act.location)) <= 60;
+          });
+          if (!sameDir) continue;
+          results.push(d);
+        } else if (d.vehicleType === 'car') {
+          const op1 = Boolean(dProfile.prefOption1);
+          const op2 = Boolean(dProfile.prefOption2);
+          const op3 = Boolean(dProfile.prefOption3);
+          const orderSubtotal = Array.isArray(freshOrder.items)
+            ? freshOrder.items.reduce((sum: number, item: any) => sum + Number(item.price || 0) * Number(item.quantity || 1), 0)
+            : 0;
+          if (op1) results.push(d);
+          else if (op2) {
+            if (orderSubtotal >= 150) results.push(d);
+          } else if (op3) {
+            // Option 3 only receives batch deliveries
+          } else {
+            results.push(d);
+          }
+        } else {
+          results.push(d);
+        }
+      }
+      return results;
+    };
+
+    const nearbyPool: ServerCandidate[] = [];
+    for (const d of onlineDrivers) {
+      const dId = String(d.driverId || '');
+      if (!dId || declinedSet.has(dId)) continue;
+      if (!isCraveTestOrder && String(d.driverEmail || '').toLowerCase() === '236lack@gmail.com') continue;
+      if (isOtherRestInHouseDoc(d)) continue;
+      const dIsInHouse = isMarkedInHouse(d);
+      if (routeToPlatformDrivers && dIsInHouse) continue;
+      if (!serverIsValidCoords(d.lat, d.lng) || d.trackingActive === false) continue;
+
+      const dist = serverHaversineKm(restaurantLoc, { lat: Number(d.lat), lng: Number(d.lng) });
+      if (dist <= 5) {
+        nearbyPool.push({
+          driverId: dId,
+          driverName: d.driverName || 'Courier',
+          driverEmail: typeof d.driverEmail === 'string' ? d.driverEmail.toLowerCase() : undefined,
+          driverPhone: typeof d.driverPhone === 'string' ? d.driverPhone : undefined,
+          hqId: typeof d.hqId === 'string' ? d.hqId : undefined,
+          hqName: typeof d.hqName === 'string' ? d.hqName : undefined,
+          hqEmail: typeof d.hqEmail === 'string' ? d.hqEmail : undefined,
+          vehicleType: serverNormalizeVehicle(d.vehicleType),
+          lat: Number(d.lat),
+          lng: Number(d.lng),
+          distance: dist,
+          durationSeconds: (dist / 30) * 3600,
+          inHouseDriverId: typeof d.inHouseDriverId === 'string' ? d.inHouseDriverId : undefined,
+          isInHouse: dIsInHouse
+        });
+      }
+    }
+
+    await hydratePool(nearbyPool);
+    let eligibleCandidates = filterEligible(nearbyPool);
+
+    // Mid-range 5–8km idle pool if nearby candidates are busy
+    if (eligibleCandidates.length > 0 && eligibleCandidates.every((c) => c.isBusyDelivering)) {
+      const seen = new Set(nearbyPool.map((c) => c.driverId));
+      const midPool: ServerCandidate[] = [];
+      for (const d of onlineDrivers) {
+        const dId = String(d.driverId || '');
+        if (!dId || seen.has(dId) || declinedSet.has(dId)) continue;
+        if (!isCraveTestOrder && String(d.driverEmail || '').toLowerCase() === '236lack@gmail.com') continue;
+        if (isOtherRestInHouseDoc(d)) continue;
+        const dIsInHouse = isMarkedInHouse(d);
+        if (routeToPlatformDrivers && dIsInHouse) continue;
+        if (!serverIsValidCoords(d.lat, d.lng) || d.trackingActive === false) continue;
+        const dist = serverHaversineKm(restaurantLoc, { lat: Number(d.lat), lng: Number(d.lng) });
+        if (dist > 5 && dist <= 8) {
+          midPool.push({
+            driverId: dId,
+            driverName: d.driverName || 'Courier',
+            driverEmail: typeof d.driverEmail === 'string' ? d.driverEmail.toLowerCase() : undefined,
+            driverPhone: typeof d.driverPhone === 'string' ? d.driverPhone : undefined,
+            hqId: typeof d.hqId === 'string' ? d.hqId : undefined,
+            hqName: typeof d.hqName === 'string' ? d.hqName : undefined,
+            hqEmail: typeof d.hqEmail === 'string' ? d.hqEmail : undefined,
+            vehicleType: serverNormalizeVehicle(d.vehicleType),
+            lat: Number(d.lat),
+            lng: Number(d.lng),
+            distance: dist,
+            durationSeconds: (dist / 30) * 3600,
+            inHouseDriverId: typeof d.inHouseDriverId === 'string' ? d.inHouseDriverId : undefined,
+            isInHouse: dIsInHouse
+          });
+        }
+      }
+      if (midPool.length > 0) {
+        await hydratePool(midPool);
+        const midEligible = filterEligible(midPool).filter((c) => !c.isBusyDelivering && c.durationSeconds <= 600);
+        if (midEligible.length > 0) eligibleCandidates = [...eligibleCandidates, ...midEligible];
+      }
+    }
+
+    // Extended 25km platform pool if still empty
+    if (routeToPlatformDrivers && eligibleCandidates.length === 0) {
+      const seen = new Set(nearbyPool.map((c) => c.driverId));
+      const extPool: ServerCandidate[] = [];
+      for (const d of onlineDrivers) {
+        const dId = String(d.driverId || '');
+        if (!dId || seen.has(dId) || declinedSet.has(dId)) continue;
+        if (isOtherRestInHouseDoc(d) || isMarkedInHouse(d)) continue;
+        if (!dId.startsWith('inhouse_') && !driverProfiles[dId]) {
+          try {
+            const uDoc = await db.collection('users').doc(dId).get();
+            if (uDoc.exists) driverProfiles[dId] = uDoc.data() || {};
+          } catch {}
+        }
+        const prof = driverProfiles[dId] || {};
+        if (prof.role && prof.role !== 'driver') continue;
+        if (!isCraveTestOrder && String(d.driverEmail || prof.email || '').toLowerCase() === '236lack@gmail.com') continue;
+
+        const lat = serverIsValidCoords(d.lat, d.lng) ? Number(d.lat) : (serverIsValidCoords(prof.location?.lat, prof.location?.lng) ? Number(prof.location.lat) : 0);
+        const lng = serverIsValidCoords(d.lat, d.lng) ? Number(d.lng) : (serverIsValidCoords(prof.location?.lat, prof.location?.lng) ? Number(prof.location.lng) : 0);
+        const hasCoords = serverIsValidCoords(lat, lng);
+        const dist = hasCoords ? serverHaversineKm(restaurantLoc, { lat, lng }) : 25;
+        if (hasCoords && dist > 25) continue;
+
+        extPool.push({
+          driverId: dId,
+          driverName: d.driverName || (prof.firstName ? `${prof.firstName} ${prof.lastName || ''}`.trim() : 'Platform Driver'),
+          driverEmail: String(d.driverEmail || prof.email || '').toLowerCase() || undefined,
+          driverPhone: typeof (d.driverPhone || prof.phone) === 'string' ? String(d.driverPhone || prof.phone) : undefined,
+          hqId: typeof (prof.driverHqId || d.hqId) === 'string' ? String(prof.driverHqId || d.hqId) : undefined,
+          hqName: typeof (prof.driverHqName || d.hqName) === 'string' ? String(prof.driverHqName || d.hqName) : undefined,
+          hqEmail: typeof (prof.driverHqEmail || d.hqEmail) === 'string' ? String(prof.driverHqEmail || d.hqEmail) : undefined,
+          vehicleType: serverNormalizeVehicle(prof.vehicleType || d.vehicleType),
+          lat,
+          lng,
+          distance: dist,
+          durationSeconds: (dist / 30) * 3600,
+          isInHouse: false
+        });
+      }
+      if (extPool.length > 0) {
+        await hydratePool(extPool);
+        eligibleCandidates = filterEligible(extPool);
+      }
+    }
+
+    const hasIdleWithinTen = eligibleCandidates.some((c) => !c.isBusyDelivering && c.durationSeconds <= 600);
+    eligibleCandidates.sort((a, b) => {
+      if (hasIdleWithinTen) {
+        const aIdle = !a.isBusyDelivering && a.durationSeconds <= 600;
+        const bIdle = !b.isBusyDelivering && b.durationSeconds <= 600;
+        if (aIdle !== bIdle) return aIdle ? -1 : 1;
+        if (Boolean(a.isBusyDelivering) !== Boolean(b.isBusyDelivering)) return a.isBusyDelivering ? 1 : -1;
+      }
+      if (isThreeOrderBatch) {
+        const aCar = a.vehicleType === 'car';
+        const bCar = b.vehicleType === 'car';
+        if (aCar !== bCar) return aCar ? -1 : 1;
+      }
+      return a.distance - b.distance;
+    });
+
+    const otherCandidates = eligibleCandidates.filter((c) => c.driverId !== currentCandidateId);
+    if (otherCandidates.length > 0) {
+      const prevQueue = Array.isArray(freshOrder.candidateDriversQueue) ? freshOrder.candidateDriversQueue : [];
+      const prevIdx = Number(freshOrder.candidateDriversIndex ?? 0);
+      const laterQueuedIds = new Set(prevQueue.slice(prevIdx + 1));
+      const reordered = [
+        ...otherCandidates.filter((c) => laterQueuedIds.has(c.driverId)),
+        ...otherCandidates.filter((c) => !laterQueuedIds.has(c.driverId))
+      ];
+      const nextCandidate = reordered[0];
+      const offerDurationSeconds = nextCandidate.hqId ? 120 : 60;
+      const offerUpdates: Record<string, any> = {
+        assignmentCandidateId: nextCandidate.driverId,
+        assignmentCandidateEmail: nextCandidate.driverEmail || null,
+        assignmentCandidateName: nextCandidate.driverName || null,
+        assignmentCandidatePhone: nextCandidate.driverPhone || null,
+        assignmentCandidateVehicleType: nextCandidate.vehicleType || null,
+        assignmentCandidateHqId: nextCandidate.hqId || null,
+        assignmentCandidateHqName: nextCandidate.hqName || null,
+        assignmentCandidateHqEmail: nextCandidate.hqEmail || null,
+        assignmentCandidateDistanceKm: Number(nextCandidate.distance.toFixed(2)),
+        assignmentOfferDurationSeconds: offerDurationSeconds,
+        assignmentHqReminderSent: false,
+        assignmentHqReminderSentAt: null,
+        assignmentHqReminderTargetDriverId: null,
+        assignmentHqReminderTargetDriverName: null,
+        assignmentHqReminderCheckedNoPeer: false,
+        assignmentAcceptedByHq: false,
+        assignmentStatus: 'offered',
+        assignmentOfferTime: new Date().toISOString(),
+        candidateDriversQueue: reordered.map((c) => c.driverId),
+        candidateDriversIndex: 0,
+        declinedDriverIds,
+        assignmentRetryCount: 0,
+        ...(routeToPlatformDrivers ? { dispatchedToPlatformDriver: true, driverType: 'platform_fleet' } : {})
+      };
+      await orderRef.update(offerUpdates);
+      const pushRes = await dispatchDriverOfferNotification(orderId, nextCandidate.driverId, { ...freshOrder, ...offerUpdates }, restaurant);
+      return {
+        nextDriverId: nextCandidate.driverId,
+        nextDriverName: nextCandidate.driverName || null,
+        noDriversAvailable: false,
+        notifiedNext: Boolean(pushRes.success)
+      };
+    }
+
+    await orderRef.update({
+      assignmentCandidateId: null,
+      assignmentCandidateEmail: null,
+      assignmentCandidateName: null,
+      assignmentCandidatePhone: null,
+      assignmentCandidateVehicleType: null,
+      assignmentCandidateHqId: null,
+      assignmentCandidateHqName: null,
+      assignmentCandidateHqEmail: null,
+      assignmentCandidateDistanceKm: null,
+      assignmentOfferDurationSeconds: null,
+      assignmentHqReminderSent: false,
+      assignmentHqReminderSentAt: null,
+      assignmentHqReminderTargetDriverId: null,
+      assignmentHqReminderTargetDriverName: null,
+      assignmentHqReminderCheckedNoPeer: false,
+      assignmentAcceptedByHq: false,
+      assignmentStatus: 'no_drivers_available',
+      candidateDriversQueue: [],
+      candidateDriversIndex: 0,
+      declinedDriverIds,
+      assignmentRetryCount: 0
+    });
+    return { nextDriverId: null, nextDriverName: null, noDriversAvailable: true, notifiedNext: false };
+  }
+
   app.post("/api/notify-driver-offer", async (req: express.Request, res: express.Response) => {
     const orderId = typeof req.body?.orderId === 'string' ? req.body.orderId.trim() : '';
     const driverId = typeof req.body?.driverId === 'string' ? req.body.driverId.trim() : '';
@@ -2844,108 +3494,572 @@ EXTRACT THE FOLLOWING STRUCTURE:
         return res.status(403).json({ success: false, error: "You are not authorized to dispatch this offer" });
       }
 
-      const driverSnap = await db.collection('users').doc(driverId).get();
-      const driver = driverSnap.exists ? driverSnap.data() || {} : {};
-      const driverLocSnap = await db.collection('driver_locations').doc(driverId).get();
-      const driverLoc = driverLocSnap.exists ? driverLocSnap.data() || {} : {};
-      const driverEmailLower = String(driver.email || driverLoc.driverEmail || '').trim().toLowerCase();
-      const restIdLower = String(order.restaurantId || '').trim().toLowerCase();
-      const restNameLower = String(restaurant.name || order.restaurantName || '').trim().toLowerCase();
-      const isCraveOrder = restIdLower === 'the-crave' || restNameLower === 'the crave';
-      if (!isCraveOrder && driverEmailLower === '236lack@gmail.com') {
-        return res.status(200).json({
-          success: false,
-          skipped: true,
-          reason: "Owner account 236lack@gmail.com only receives delivery offers from The Crave"
-        });
+      const dispatchOutcome = await dispatchDriverOfferNotification(orderId, driverId, order, restaurant);
+      return res.status(dispatchOutcome.statusCode).json(dispatchOutcome);
+    } catch (error: any) {
+      console.error(`[Expo Push] Driver offer notification failed for ${orderId}:`, error?.message || error);
+      const authError = typeof error?.code === 'string' && error.code.startsWith('auth/');
+      return res.status(authError ? 401 : 500).json({ success: false, error: error?.message || "Failed to notify driver" });
+    }
+  });
+
+  app.post("/api/driver-offer/respond", async (req: express.Request, res: express.Response) => {
+    const orderId = typeof req.body?.orderId === 'string' ? req.body.orderId.trim() : '';
+    const rawAction = typeof req.body?.action === 'string' ? req.body.action.trim().toLowerCase() : '';
+    const action = rawAction === 'accept' ? 'accept' : (rawAction === 'reject' || rawAction === 'decline' ? 'reject' : '');
+    const requestedActor = typeof req.body?.actorType === 'string' ? req.body.actorType.trim().toLowerCase() : '';
+    const rawExpoToken = typeof req.body?.expoPushToken === 'string'
+      ? req.body.expoPushToken.trim()
+      : (typeof req.body?.pushToken === 'string' ? req.body.pushToken.trim() : '');
+    const requestedDriverId = typeof req.body?.driverId === 'string' ? req.body.driverId.trim() : '';
+
+    if (!orderId || !action) {
+      return res.status(400).json({ success: false, error: "orderId and action ('accept' | 'reject') are required" });
+    }
+    if (!db) {
+      return res.status(503).json({ success: false, error: "Database is unavailable" });
+    }
+
+    try {
+      const orderRef = db.collection('orders').doc(orderId);
+      const orderSnap = await orderRef.get();
+      if (!orderSnap.exists) {
+        return res.status(404).json({ success: false, error: "Order not found" });
       }
+      const order = orderSnap.data() || {};
 
-      const driverTokens = await collectUserExpoTokens(driverId, driverEmailLower);
-
-      const hqId = String(order.assignmentCandidateHqId || driver.driverHqId || driverLoc.hqId || '').trim();
-      let hqTokens: string[] = [];
+      const candidateId = typeof order.assignmentCandidateId === 'string' ? order.assignmentCandidateId.trim() : '';
+      const candidateEmailLower = typeof order.assignmentCandidateEmail === 'string' ? order.assignmentCandidateEmail.trim().toLowerCase() : '';
+      const hqId = typeof order.assignmentCandidateHqId === 'string' ? order.assignmentCandidateHqId.trim() : '';
       let hqDocData: any = null;
       if (hqId) {
         try {
           const hqSnap = await db.collection('driver_hqs').doc(hqId).get();
           if (hqSnap.exists) hqDocData = hqSnap.data() || {};
         } catch {}
-        hqTokens = await collectUserExpoTokens(
-          hqDocData?.adminUid,
-          hqDocData?.adminEmail || order.assignmentCandidateHqEmail || driver.driverHqEmail
+      }
+
+      // Authenticate caller via strict Firebase ID token OR verified active Expo push token fallback
+      let resolvedActor: 'driver' | 'hq' | null = null;
+      let authMethod: 'firebase_id_token' | 'expo_push_token' | null = null;
+      const idToken = extractFirebaseIdToken(req);
+
+      if (idToken) {
+        try {
+          const decoded = await admin.auth().verifyIdToken(idToken);
+          const callerUid = decoded.uid;
+          const callerEmail = String(decoded.email || '').trim().toLowerCase();
+          const callerSnap = await db.collection('users').doc(callerUid).get();
+          const callerProfile = callerSnap.exists ? callerSnap.data() || {} : {};
+
+          const matchesDriver = Boolean(
+            (candidateId && callerUid === candidateId) ||
+            (candidateEmailLower && callerEmail && callerEmail === candidateEmailLower)
+          );
+          const matchesHq = Boolean(
+            hqId && (
+              (callerProfile.isDriverHq && callerProfile.driverHqId === hqId) ||
+              (hqDocData?.adminUid && hqDocData.adminUid === callerUid) ||
+              (hqDocData?.adminEmail && callerEmail && String(hqDocData.adminEmail).toLowerCase() === callerEmail) ||
+              ['admin', 'admin_senior', 'owner'].includes(callerProfile.role)
+            )
+          );
+
+          if (requestedActor === 'hq' && matchesHq) {
+            resolvedActor = 'hq';
+            authMethod = 'firebase_id_token';
+          } else if (requestedActor === 'driver' && matchesDriver) {
+            resolvedActor = 'driver';
+            authMethod = 'firebase_id_token';
+          } else if (!requestedActor && matchesDriver) {
+            resolvedActor = 'driver';
+            authMethod = 'firebase_id_token';
+          } else if (!requestedActor && matchesHq) {
+            resolvedActor = 'hq';
+            authMethod = 'firebase_id_token';
+          }
+        } catch (tokenErr: any) {
+          console.log(`[Driver Offer Respond] Firebase ID token failed/expired for ${orderId}; trying Expo push token fallback.`, tokenErr?.message || tokenErr);
+        }
+      }
+
+      if (!resolvedActor && rawExpoToken && isValidExpoPushToken(rawExpoToken)) {
+        const tokenDocSnap = await db.collection('push_tokens').doc(encodeURIComponent(rawExpoToken)).get();
+        const tokenDoc = tokenDocSnap.exists ? tokenDocSnap.data() || {} : null;
+        if (tokenDoc && tokenDoc.loggedOutAt) {
+          return res.status(401).json({ success: false, error: "Push token has been logged out. Please sign in again." });
+        }
+
+        const driverTokens = candidateId || candidateEmailLower
+          ? await collectUserExpoTokens(candidateId || undefined, candidateEmailLower || undefined)
+          : [];
+        const hqTokens = hqId
+          ? await collectUserExpoTokens(
+              hqDocData?.adminUid,
+              hqDocData?.adminEmail || order.assignmentCandidateHqEmail
+            )
+          : [];
+
+        const tokenUid = typeof tokenDoc?.userId === 'string' ? tokenDoc.userId.trim() : '';
+        const tokenEmailLower = String(tokenDoc?.userEmailLower || tokenDoc?.userEmail || '').trim().toLowerCase();
+
+        const tokenMatchesDriver = Boolean(
+          driverTokens.includes(rawExpoToken) ||
+          (tokenDoc && !tokenDoc.loggedOutAt && (
+            (candidateId && tokenUid === candidateId) ||
+            (candidateEmailLower && tokenEmailLower === candidateEmailLower)
+          ))
+        );
+        const hqAdminEmailLower = String(hqDocData?.adminEmail || order.assignmentCandidateHqEmail || '').trim().toLowerCase();
+        const tokenMatchesHq = Boolean(
+          hqId && (
+            hqTokens.includes(rawExpoToken) ||
+            (tokenDoc && !tokenDoc.loggedOutAt && (
+              (hqDocData?.adminUid && tokenUid === hqDocData.adminUid) ||
+              (hqAdminEmailLower && tokenEmailLower === hqAdminEmailLower)
+            ))
+          )
+        );
+
+        if (requestedActor === 'hq' && tokenMatchesHq) {
+          resolvedActor = 'hq';
+          authMethod = 'expo_push_token';
+        } else if (requestedActor === 'driver' && tokenMatchesDriver) {
+          resolvedActor = 'driver';
+          authMethod = 'expo_push_token';
+        } else if (!requestedActor && tokenMatchesDriver) {
+          resolvedActor = 'driver';
+          authMethod = 'expo_push_token';
+        } else if (!requestedActor && tokenMatchesHq) {
+          resolvedActor = 'hq';
+          authMethod = 'expo_push_token';
+        } else if (!tokenMatchesDriver && !tokenMatchesHq) {
+          return res.status(403).json({ success: false, error: "This device token is not authorized for the active delivery offer" });
+        }
+      }
+
+      if (!resolvedActor) {
+        return res.status(401).json({ success: false, error: "Valid authentication (Firebase token or registered Expo push token) is required" });
+      }
+
+      if (requestedDriverId && candidateId && requestedDriverId !== candidateId && resolvedActor === 'driver') {
+        return res.status(409).json({ success: false, error: "This delivery offer has moved to another driver" });
+      }
+
+      // Idempotent guard if the exact same candidate driver already accepted
+      if (action === 'accept' && order.assignmentStatus === 'accepted' && order.driverId && candidateId && order.driverId === candidateId) {
+        return res.status(200).json({
+          success: true,
+          alreadyAccepted: true,
+          action: 'accept',
+          orderId,
+          actorType: resolvedActor,
+          authMethod,
+          driverId: order.driverId
+        });
+      }
+
+      if (order.assignmentStatus !== 'offered' || order.driverId || !candidateId) {
+        return res.status(409).json({
+          success: false,
+          error: "This delivery offer has expired or was already claimed"
+        });
+      }
+
+      if (action === 'reject') {
+        const rotation = await rotateOrQueueOfferServer(orderId, {
+          reason: 'declined',
+          declinedDriverId: candidateId,
+          expectedOfferTime: order.assignmentOfferTime
+        });
+        return res.status(200).json({
+          success: true,
+          action: 'reject',
+          orderId,
+          actorType: resolvedActor,
+          authMethod,
+          declinedDriverId: candidateId,
+          nextDriverId: rotation.nextDriverId,
+          nextDriverName: rotation.nextDriverName,
+          noDriversAvailable: rotation.noDriversAvailable,
+          notifiedNext: rotation.notifiedNext
+        });
+      }
+
+      // action === 'accept'
+      const driverSnap = !candidateId.startsWith('inhouse_') ? await db.collection('users').doc(candidateId).get() : null;
+      const driverProfile = driverSnap?.exists ? driverSnap.data() || {} : {};
+      const driverLocSnap = await db.collection('driver_locations').doc(candidateId).get();
+      const driverLoc = driverLocSnap.exists ? driverLocSnap.data() || {} : {};
+
+      const resolvedDriverEmail = String(
+        order.assignmentCandidateEmail || driverProfile.email || driverLoc.driverEmail || ''
+      ).trim().toLowerCase();
+      const resolvedDriverName =
+        order.assignmentCandidateName ||
+        (driverProfile.firstName ? `${driverProfile.firstName} ${driverProfile.lastName || ''}`.trim() : '') ||
+        driverLoc.driverName ||
+        (resolvedActor === 'hq' ? 'HQ Driver' : 'Driver');
+      const resolvedDriverPhone = order.assignmentCandidatePhone || driverProfile.phone || driverLoc.driverPhone || '';
+      const resolvedVehicle = serverNormalizeVehicle(
+        driverProfile.vehicleType || driverLoc.vehicleType || order.assignmentCandidateVehicleType
+      );
+      const isInHouseDriver = Boolean(
+        driverLoc.isInHouseDriver ||
+        driverLoc.inHouseRestaurantId ||
+        candidateId.startsWith('inhouse_') ||
+        driverProfile.role === 'in_house_driver'
+      );
+      const resolvedHqId = !isInHouseDriver ? (hqId || driverProfile.driverHqId || driverLoc.hqId || '') : '';
+      const resolvedHqName = resolvedHqId
+        ? (hqDocData?.name || order.assignmentCandidateHqName || driverProfile.driverHqName || driverLoc.hqName || 'Transport HQ')
+        : '';
+
+      const batchOrderIdsToCheck: string[] = [];
+      if (order.batchId) {
+        const batchSnap = await db.collection('orders').where('batchId', '==', order.batchId).get();
+        const activeBatchDocs = batchSnap.docs
+          .map((d: any) => ({ id: d.id, ...(d.data() || {}) }))
+          .filter((o: any) => o.status !== 'cancelled' && o.status !== 'delivered')
+          .sort((a: any, b: any) => {
+            const tA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+            const tB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+            return tA - tB;
+          });
+        activeBatchDocs.forEach((b: any) => batchOrderIdsToCheck.push(b.id));
+      }
+
+      const maxAllowed = resolvedVehicle === 'car' ? 3 : (resolvedVehicle === 'bicycle' ? 1 : 2);
+      const targetAcceptIds = batchOrderIdsToCheck.length > 0 ? batchOrderIdsToCheck.slice(0, maxAllowed) : [orderId];
+      const targetOverflowIds = batchOrderIdsToCheck.length > maxAllowed ? batchOrderIdsToCheck.slice(maxAllowed) : [];
+
+      const acceptedAtIso = new Date().toISOString();
+      await db.runTransaction(async (tx: any) => {
+        const primarySnap = await tx.get(orderRef);
+        if (!primarySnap.exists) {
+          throw new Error('ORDER_NOT_FOUND');
+        }
+        const primaryData = primarySnap.data() || {};
+        if (primaryData.assignmentStatus !== 'offered' || primaryData.driverId || primaryData.assignmentCandidateId !== candidateId) {
+          throw new Error('OFFER_STALE');
+        }
+        if (primaryData.status === 'cancelled' || primaryData.status === 'delivered') {
+          throw new Error('OFFER_STALE');
+        }
+
+        const isBatch = batchOrderIdsToCheck.length > 0;
+        targetAcceptIds.forEach((id, idx) => {
+          const ref = db.collection('orders').doc(id);
+          tx.update(ref, {
+            driverId: candidateId,
+            driverName: resolvedDriverName,
+            ...(resolvedDriverEmail ? { driverEmail: resolvedDriverEmail } : {}),
+            ...(resolvedDriverPhone ? { driverPhone: resolvedDriverPhone } : {}),
+            ...(resolvedHqId ? { driverHqId: resolvedHqId, driverHqName: resolvedHqName } : {}),
+            driverType: isInHouseDriver ? 'in_house' : 'platform_fleet',
+            driverVehicleType: resolvedVehicle,
+            assignmentStatus: 'accepted',
+            assignmentAcceptedAt: acceptedAtIso,
+            assignmentAcceptedByHq: resolvedActor === 'hq',
+            ...(resolvedActor === 'driver' ? {
+              driverPrefOption1: Boolean(driverProfile.prefOption1),
+              driverPrefOption2: Boolean(driverProfile.prefOption2),
+              driverPrefOption3: Boolean(driverProfile.prefOption3)
+            } : {}),
+            ...(isBatch ? { isFirstInBatch: idx === 0, batchAddedOrder: idx > 0 } : {})
+          });
+        });
+
+        targetOverflowIds.forEach((id) => {
+          const ref = db.collection('orders').doc(id);
+          tx.update(ref, {
+            batchId: null,
+            is_batched: false,
+            batchStatus: null,
+            isFirstInBatch: null,
+            batchAddedOrder: null,
+            appliedCommissionPercentage: null,
+            driverId: null,
+            assignmentStatus: 'pending',
+            splitFromThreeOrderBatchDueToNoCar: true
+          });
+        });
+      });
+
+      if (targetOverflowIds.length > 0) {
+        await Promise.allSettled(
+          targetOverflowIds.map((overflowId) => rotateOrQueueOfferServer(overflowId, { reason: 'queue_new' }))
         );
       }
 
-      if (driverTokens.length === 0 && hqTokens.length === 0) {
-        return res.status(404).json({ success: false, error: "No push token is registered for the selected driver or HQ" });
-      }
-
-      const shortId = orderId.slice(-6).toUpperCase();
-      const restaurantLabel = order.restaurantName || restaurant.name || 'a restaurant';
-      const statusPhrase = order.status === 'preparing' ? 'is being prepared and needs a driver' : 'is ready for collection';
-      const candidateDisplayName =
-        order.assignmentCandidateName ||
-        (driver.firstName ? `${driver.firstName} ${driver.lastName || ''}`.trim() : '') ||
-        driverLoc.driverName ||
-        driverEmailLower ||
-        'Fleet Driver';
-
-      let driverPushResult: any = { success: true, skipped: true };
-      if (driverTokens.length > 0) {
-        driverPushResult = await sendExpoPushNotification({
-          to: driverTokens,
-          title: "🛵 New Delivery Offer",
-          body: `A nearby order from ${restaurantLabel} ${statusPhrase}. Open the Driver Portal to accept or reject Order #${shortId}.`,
-          sound: "default",
-          channelId: "order_alerts",
-          priority: "high",
-          data: {
-            type: 'DRIVER_OFFER',
-            orderId,
-            restaurantId: order.restaurantId,
-            path: '/driver',
-            url: '/driver',
-            fullUrl: "https://thecrave.co.za/driver"
-          }
-        });
-      }
-
-      let hqPushResult: any = { success: true, skipped: true };
-      if (hqTokens.length > 0) {
-        hqPushResult = await sendExpoPushNotification({
-          to: hqTokens,
-          title: "🏢 HQ Delivery Request (2 Min)",
-          body: `Order #${shortId} from ${restaurantLabel} matched ${candidateDisplayName}. Open HQ Driver Portal to accept or manage this request.`,
-          sound: "default",
-          channelId: "order_alerts",
-          priority: "high",
-          data: {
-            type: 'DRIVER_HQ_OFFER',
-            orderId,
-            restaurantId: order.restaurantId,
-            hqId,
-            candidateId: driverId,
-            candidateName: candidateDisplayName,
-            path: '/driver-hq',
-            url: '/driver-hq',
-            fullUrl: "https://thecrave.co.za/driver-hq"
-          }
-        });
-      }
-
-      const anySuccess = Boolean(driverPushResult?.success || hqPushResult?.success || driverPushResult?.fcmCredentialsMissing || hqPushResult?.fcmCredentialsMissing);
-      return res.status(anySuccess ? 200 : 502).json({
-        success: anySuccess,
+      return res.status(200).json({
+        success: true,
+        action: 'accept',
         orderId,
-        driverId,
-        hqId: hqId || undefined,
-        driverPushResult,
-        hqPushResult
+        acceptedOrderIds: targetAcceptIds,
+        overflowOrderIds: targetOverflowIds,
+        actorType: resolvedActor,
+        authMethod,
+        driverId: candidateId,
+        driverName: resolvedDriverName
       });
-    } catch (error: any) {
-      console.error(`[Expo Push] Driver offer notification failed for ${orderId}:`, error?.message || error);
-      const authError = typeof error?.code === 'string' && error.code.startsWith('auth/');
-      return res.status(authError ? 401 : 500).json({ success: false, error: error?.message || "Failed to notify driver" });
+    } catch (err: any) {
+      if (err?.message === 'ORDER_NOT_FOUND') {
+        return res.status(404).json({ success: false, error: "Order not found" });
+      }
+      if (err?.message === 'OFFER_STALE') {
+        return res.status(409).json({ success: false, error: "This delivery offer has expired or was already claimed" });
+      }
+      console.error(`[Driver Offer Respond] Failed for order ${orderId}:`, err?.message || err);
+      return res.status(500).json({ success: false, error: err?.message || "Failed to process delivery offer response" });
+    }
+  });
+
+  app.post("/api/restaurant-order/respond", async (req: express.Request, res: express.Response) => {
+    const orderId = typeof req.body?.orderId === 'string' ? req.body.orderId.trim() : '';
+    const rawAction = typeof req.body?.action === 'string' ? req.body.action.trim().toLowerCase() : '';
+    const action = rawAction === 'accept'
+      ? 'accept'
+      : (rawAction === 'reject' || rawAction === 'cancel' || rawAction === 'decline' ? 'reject' : '');
+    const rawExpoToken = typeof req.body?.expoPushToken === 'string'
+      ? req.body.expoPushToken.trim()
+      : (typeof req.body?.pushToken === 'string' ? req.body.pushToken.trim() : '');
+
+    if (!orderId || !action) {
+      return res.status(400).json({ success: false, error: "orderId and action ('accept' | 'reject' | 'cancel') are required" });
+    }
+    if (!db) {
+      return res.status(503).json({ success: false, error: "Database is unavailable" });
+    }
+
+    try {
+      const orderRef = db.collection('orders').doc(orderId);
+      const orderSnap = await orderRef.get();
+      if (!orderSnap.exists) {
+        return res.status(404).json({ success: false, error: "Order not found" });
+      }
+      const order = orderSnap.data() || {};
+      const restaurantId = typeof order.restaurantId === 'string' ? order.restaurantId.trim() : '';
+      if (!restaurantId) {
+        return res.status(400).json({ success: false, error: "Order is missing a restaurantId" });
+      }
+
+      // Strictly resolve emails, UIDs, and active push tokens assigned to this specific restaurant
+      const recipients = await resolveRestaurantRecipients(restaurantId, { includeFranchiseHq: false });
+
+      let authorized = false;
+      let authMethod: 'firebase_id_token' | 'expo_push_token' | null = null;
+      const idToken = extractFirebaseIdToken(req);
+
+      if (idToken) {
+        try {
+          const decoded = await admin.auth().verifyIdToken(idToken);
+          const callerUid = decoded.uid;
+          const callerEmail = String(decoded.email || '').trim().toLowerCase();
+          if (recipients.userIds.has(callerUid) || (callerEmail && recipients.emailsLower.has(callerEmail))) {
+            authorized = true;
+            authMethod = 'firebase_id_token';
+          }
+        } catch (tokenErr: any) {
+          console.log(`[Restaurant Order Respond] Firebase ID token failed/expired for ${orderId}; trying Expo push token fallback.`, tokenErr?.message || tokenErr);
+        }
+      }
+
+      if (!authorized && rawExpoToken && isValidExpoPushToken(rawExpoToken)) {
+        const tokenDocSnap = await db.collection('push_tokens').doc(encodeURIComponent(rawExpoToken)).get();
+        const tokenDoc = tokenDocSnap.exists ? tokenDocSnap.data() || {} : null;
+        if (tokenDoc && tokenDoc.loggedOutAt) {
+          return res.status(401).json({ success: false, error: "Push token has been logged out. Please sign in again." });
+        }
+
+        const tokenUid = typeof tokenDoc?.userId === 'string' ? tokenDoc.userId.trim() : '';
+        const tokenEmailLower = String(tokenDoc?.userEmailLower || tokenDoc?.userEmail || '').trim().toLowerCase();
+
+        const matchesAssignedToken = Boolean(
+          recipients.tokens.includes(rawExpoToken) ||
+          (tokenDoc && !tokenDoc.loggedOutAt && (
+            (tokenUid && recipients.userIds.has(tokenUid)) ||
+            (tokenEmailLower && recipients.emailsLower.has(tokenEmailLower))
+          ))
+        );
+
+        if (matchesAssignedToken) {
+          authorized = true;
+          authMethod = 'expo_push_token';
+        } else {
+          return res.status(403).json({ success: false, error: "This device token is not assigned to this restaurant" });
+        }
+      }
+
+      if (!authorized) {
+        return res.status(401).json({
+          success: false,
+          error: "Valid restaurant authentication (assigned Firebase token or registered Expo push token) is required"
+        });
+      }
+
+      const currentStatus = String(order.status || '').toLowerCase();
+      if (action === 'accept' && ['preparing', 'ready_for_collection', 'out_for_delivery', 'ready_for_pickup'].includes(currentStatus)) {
+        return res.status(200).json({
+          success: true,
+          alreadyAccepted: true,
+          action: 'accept',
+          orderId,
+          restaurantId,
+          status: order.status,
+          authMethod
+        });
+      }
+      if (action === 'reject' && currentStatus === 'cancelled') {
+        return res.status(200).json({
+          success: true,
+          alreadyCancelled: true,
+          action: 'reject',
+          orderId,
+          restaurantId,
+          status: 'cancelled',
+          authMethod
+        });
+      }
+      if (!['pending', 'paid'].includes(currentStatus)) {
+        return res.status(409).json({
+          success: false,
+          error: `This order has already been handled (${order.status || 'unknown'}).`
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+      if (action === 'accept') {
+        await db.runTransaction(async (tx: any) => {
+          const snap = await tx.get(orderRef);
+          if (!snap.exists) throw new Error('ORDER_NOT_FOUND');
+          const fresh = snap.data() || {};
+          const st = String(fresh.status || '').toLowerCase();
+          if (!['pending', 'paid'].includes(st)) {
+            throw new Error('ORDER_ALREADY_HANDLED');
+          }
+          tx.update(orderRef, {
+            status: 'preparing',
+            restaurantAcceptedAt: nowIso
+          });
+        });
+
+        let driverDispatch: any = { triggered: false };
+        const isPickupOrder = Boolean(
+          order.isCollection ||
+          order.orderType === 'collection' ||
+          /\[(CUSTOMER PICK UP|IN-STORE COLLECTION)/i.test(String(order.specialInstructions || ''))
+        );
+
+        if (!isPickupOrder && !order.driverId && order.assignmentStatus !== 'offered') {
+          let batchHasDriverOrOffer = false;
+          if (order.batchId) {
+            try {
+              const batchSnap = await db.collection('orders').where('batchId', '==', order.batchId).get();
+              batchHasDriverOrOffer = batchSnap.docs.some((d: any) => {
+                const bd = d.data() || {};
+                return bd.status !== 'cancelled' && (bd.driverId || bd.assignmentStatus === 'offered');
+              });
+            } catch {}
+          }
+
+          if (!batchHasDriverOrOffer) {
+            const restSnap = await db.collection('restaurants').doc(restaurantId).get();
+            const restData = restSnap.exists ? restSnap.data() || {} : {};
+            const inHouseRoster = Array.isArray(restData.inHouseDrivers) ? restData.inHouseDrivers : [];
+            const hasInHouse = inHouseRoster.length > 0;
+            const onlyInHouseBicycles = hasInHouse && inHouseRoster.every((ih: any) => serverNormalizeVehicle(ih.vehicleType) === 'bicycle');
+
+            const restLoc = order.pickupLocation && serverIsValidCoords(order.pickupLocation.lat, order.pickupLocation.lng)
+              ? order.pickupLocation
+              : { lat: Number(restData.lat || order.location?.lat || 0), lng: Number(restData.lng || order.location?.lng || 0) };
+            const dropLoc = order.location && serverIsValidCoords(order.location.lat, order.location.lng)
+              ? { lat: Number(order.location.lat), lng: Number(order.location.lng) }
+              : restLoc;
+            const distKm = typeof order.osmDistance === 'number' && Number.isFinite(order.osmDistance) && order.osmDistance > 0
+              ? order.osmDistance
+              : (serverIsValidCoords(restLoc.lat, restLoc.lng) && serverIsValidCoords(dropLoc.lat, dropLoc.lng)
+                ? serverHaversineKm(restLoc, dropLoc)
+                : 0);
+
+            const onlineSnap = await db.collection('driver_locations').where('status', '==', 'online').get();
+            const hasOnlineRestInHouse = hasInHouse && onlineSnap.docs.some((d: any) => {
+              const dd = d.data() || {};
+              return Boolean(
+                (dd.inHouseRestaurantId && dd.inHouseRestaurantId === restaurantId) ||
+                d.id.startsWith(`inhouse_${restaurantId}_`)
+              );
+            });
+
+            const shouldDispatchPlatform = !hasInHouse || !hasOnlineRestInHouse || (distKm > 3 && onlyInHouseBicycles);
+            if (shouldDispatchPlatform) {
+              const queueResult = await rotateOrQueueOfferServer(orderId, { reason: 'queue_new' });
+              driverDispatch = { triggered: true, ...queueResult };
+            }
+          }
+        }
+
+        return res.status(200).json({
+          success: true,
+          action: 'accept',
+          orderId,
+          restaurantId,
+          status: 'preparing',
+          authMethod,
+          driverDispatch
+        });
+      }
+
+      // action === 'reject' -> cancel order & log admin cancellation alert
+      await db.runTransaction(async (tx: any) => {
+        const snap = await tx.get(orderRef);
+        if (!snap.exists) throw new Error('ORDER_NOT_FOUND');
+        const fresh = snap.data() || {};
+        const st = String(fresh.status || '').toLowerCase();
+        if (!['pending', 'paid'].includes(st)) {
+          throw new Error('ORDER_ALREADY_HANDLED');
+        }
+        tx.update(orderRef, {
+          status: 'cancelled',
+          cancelledAt: nowIso,
+          cancelledBy: 'restaurant_notification'
+        });
+      });
+
+      const restSnap = await db.collection('restaurants').doc(restaurantId).get().catch(() => null);
+      const restName = (restSnap?.exists ? restSnap.data()?.name : null) || order.restaurantName || 'Restaurant';
+      const alertId = `alert_${Date.now()}`;
+      await db.collection('cancellation_alerts').doc(alertId).set({
+        id: alertId,
+        orderId,
+        restaurantId,
+        restaurantName: restName,
+        customerName: order.customerName || 'Customer',
+        totalAmount: order.totalAmount || 0,
+        paystackReference: order.paystackReference || '',
+        status: 'pending',
+        source: 'restaurant_notification',
+        createdAt: nowIso
+      });
+
+      return res.status(200).json({
+        success: true,
+        action: 'reject',
+        orderId,
+        restaurantId,
+        status: 'cancelled',
+        cancellationAlertId: alertId,
+        authMethod
+      });
+    } catch (err: any) {
+      if (err?.message === 'ORDER_NOT_FOUND') {
+        return res.status(404).json({ success: false, error: "Order not found" });
+      }
+      if (err?.message === 'ORDER_ALREADY_HANDLED') {
+        return res.status(409).json({ success: false, error: "This order has already been handled." });
+      }
+      console.error(`[Restaurant Order Respond] Failed for order ${orderId}:`, err?.message || err);
+      return res.status(500).json({ success: false, error: err?.message || "Failed to process restaurant order response" });
     }
   });
 
