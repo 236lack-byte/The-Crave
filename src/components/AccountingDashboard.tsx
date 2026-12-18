@@ -1238,7 +1238,7 @@ Whenever you finalize accounting calculations for a period or receive delivery l
 - Expected JSON Payload Structure:
 {
   "grossRevenue": 480000.00,        // Platform earned fees & commissions in ZAR for the period
-  "operatingExpenses": 125000.00,   // Platform OpEx (Cloud Run, Marketing, Salaried Staff #2020, 65% Net Paystack Fees)
+  "operatingExpenses": 125000.00,   // Platform OpEx (Cloud Run, Marketing, Salaried Staff #2020, Platform Paystack Fees)
   "period": "2026-07",               // Billing period formatted as YYYY-MM
   "totalOrdersProcessed": 1450,      // Total delivery orders completed across all stores
   "currency": "ZAR",
@@ -1577,7 +1577,7 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
               <div className="text-3xl font-black italic tracking-tight text-white">
                 {formatCurrency(accountingSummary.totalExpenses)}
               </div>
-              <p className="text-[11px] text-white/50">65% Paystack, promos, Cloud Run &amp; salaried staff (drivers are #2010 liability)</p>
+              <p className="text-[11px] text-white/50">Paystack fees, promos, Cloud Run &amp; salaried staff (drivers are #2010 liability)</p>
             </div>
 
             <div className="bg-[#1c1917]/60 border border-blue-500/30 p-6 rounded-[2rem] space-y-2">
@@ -1681,9 +1681,13 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
               </div>
 
               <div className="bg-stone-900/60 p-4 rounded-2xl border border-white/5 space-y-1">
-                <span className="text-[10px] uppercase font-bold text-amber-400 block">2. Paystack Net Fees (65%)</span>
+                <span className="text-[10px] uppercase font-bold text-amber-400 block">2. Paystack Net Fees</span>
                 <span className="text-base font-black text-amber-400">-{formatCurrency(accountingSummary.paystackEstimatedFees)}</span>
-                <span className="text-[9px] text-amber-400/70 block mt-0.5">35% ({formatCurrency(accountingSummary.paystackRestaurantRecovery35Percent)}) recovered from merchants</span>
+                <span className="text-[9px] text-amber-400/70 block mt-0.5">
+                  {accountingSummary.paystackRestaurantRecovery35Percent > 0
+                    ? `Incl. historical 35% recovery (${formatCurrency(accountingSummary.paystackRestaurantRecovery35Percent)})`
+                    : '100% absorbed by platform (0% merchant)'}
+                </span>
               </div>
 
               <div className="bg-stone-900/60 p-4 rounded-2xl border border-white/5 space-y-1">
@@ -2236,7 +2240,7 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
                   { code: '5100', title: 'Google Cloud Run Hosting', cat: 'Expense', dr: accountingSummary.cloudRunHostingExpense, cr: 0, net: accountingSummary.cloudRunHostingExpense },
                   { code: '5200', title: 'Marketing Expenses', cat: 'Expense', dr: accountingSummary.marketingExpense, cr: 0, net: accountingSummary.marketingExpense },
                   { code: '5300', title: 'Salaries & Staff Wages (EMP201)', cat: 'Expense', dr: accountingSummary.salariesAndWages, cr: 0, net: accountingSummary.salariesAndWages },
-                  { code: '5400', title: 'Paystack Net Fees (65% Platform Cost)', cat: 'Expense', dr: accountingSummary.paystackProcessingFees, cr: 0, net: accountingSummary.paystackProcessingFees }
+                  { code: '5400', title: 'Paystack Processing Fees (Platform Net Cost)', cat: 'Expense', dr: accountingSummary.paystackProcessingFees, cr: 0, net: accountingSummary.paystackProcessingFees }
                 ].map((row) => (
                   <tr key={row.code} className="hover:bg-white/[0.02]">
                     <td className="py-3 px-4 text-emerald-400 font-bold">{row.code}</td>
@@ -2396,7 +2400,7 @@ Ensure all monetary values are specified in South African Rand (ZAR) numbers wit
               <span>-{formatCurrency(accountingSummary.salariesAndWages)}</span>
             </div>
             <div className="flex justify-between text-white/80">
-              <span>Paystack Processing Fees (65% Platform Net Cost)</span>
+              <span>Paystack Processing Fees (Platform Net Cost)</span>
               <span>-{formatCurrency(accountingSummary.paystackProcessingFees)}</span>
             </div>
 

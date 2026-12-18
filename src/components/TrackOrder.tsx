@@ -29,7 +29,8 @@ import {
   CloudRain,
   CreditCard,
   RotateCcw,
-  Check
+  Check,
+  Navigation
 } from 'lucide-react';
 import { cn, getDistance, formatCurrency } from '../lib/utils';
 import { Order, OrderMessage, OrderStatus, Restaurant, DuplicatePaymentAlert } from '../types';
@@ -37,31 +38,94 @@ import { motion, AnimatePresence } from 'motion/react';
 import { MapContainer, TileLayer, Marker, Popup, Polyline, useMap } from 'react-leaflet';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import { getMapTileConfig, DEFAULT_OPERATIONAL_LOCATION } from '../utils/mapConfig';
+import { getMapTileConfig, DEFAULT_OPERATIONAL_LOCATION, isValidCoordinates } from '../utils/mapConfig';
 import { calculateOrderServiceFee } from '../utils/restaurantUtils';
+import SmoothDriverMarker from './SmoothDriverMarker';
 
-function FitTrackingBounds({ points }: { points: [number, number][] }) {
+const createCustomerDestIcon = () =>
+  L.divIcon({
+    className: 'custom-div-icon',
+    html: `<div style="background:#ef4444;color:#fff;width:32px;height:32px;border-radius:9999px;border:3px solid #fff;box-shadow:0 4px 12px rgba(0,0,0,0.45);display:flex;align-items:center;justify-content:center;font-weight:900;font-size:13px;">H</div>`,
+    iconSize: [32, 32],
+    iconAnchor: [16, 16]
+  });
+
+const createRestaurantPinIcon = () =>
+  L.divIcon({
+    className: 'custom-div-icon',
+    html: `<div style="background:#005f73;color:#fff;width:28px;height:28px;border-radius:8px;border:2px solid #fff;box-shadow:0 4px 10px rgba(0,0,0,0.4);display:flex;align-items:center;justify-content:center;font-weight:900;font-size:11px;">R</div>`,
+    iconSize: [28, 28],
+    iconAnchor: [14, 14]
+  });
+
+const createCourierVehicleIcon = (heading = 0, vehicleType = 'motorcycle') => {
+  const emoji =
+    vehicleType === 'car'
+      ? '🚗'
+      : vehicleType === 'bicycle'
+        ? '🚲'
+        : '🛵';
+  return L.divIcon({
+    className: 'custom-div-icon',
+    html: `<div style="position:relative;width:42px;height:42px;display:flex;align-items:center;justify-content:center;">
+      <div style="position:absolute;inset:0;border-radius:9999px;background:rgba(16,185,129,0.22);border:2px solid rgba(16,185,129,0.75);"></div>
+      <div style="background:#10b981;color:#fff;width:34px;height:34px;border-radius:9999px;border:2.5px solid #fff;box-shadow:0 4px 14px rgba(0,0,0,0.5);display:flex;align-items:center;justify-content:center;font-size:16px;transform:rotate(${Math.round(heading)}deg);transition:transform 0.35s ease;">${emoji}</div>
+    </div>`,
+    iconSize: [42, 42],
+    iconAnchor: [21, 21]
+  });
+};
+
+function FitTrackingBounds({
+  points,
+  fitKey,
+  recenterVersion
+}: {
+  points: [number, number][];
+  fitKey: string;
+  recenterVersion: number;
+}) {
   const map = useMap();
+  const lastAppliedRef = useRef<string>('');
+
   useEffect(() => {
+    const timer = setTimeout(() => {
+      map.invalidateSize();
+    }, 150);
+    return () => clearTimeout(timer);
+  }, [map, fitKey]);
+
+  useEffect(() => {
+    const currentSignature = `${fitKey}:${recenterVersion}`;
+    if (lastAppliedRef.current === currentSignature) return;
+    if (points.length === 0) return;
+
+    lastAppliedRef.current = currentSignature;
     if (points.length >= 2) {
       const bounds = L.latLngBounds(points);
-      map.fitBounds(bounds, { padding: [45, 45], maxZoom: 16 });
+      map.fitBounds(bounds, { padding: [50, 50], maxZoom: 16 });
     } else if (points.length === 1) {
       map.setView(points[0], 15);
     }
     setTimeout(() => map.invalidateSize(), 150);
-  }, [JSON.stringify(points), map]);
+  }, [points, fitKey, recenterVersion, map]);
+
   return null;
 }
 
 interface DriverLocation {
   driverId: string;
   driverName: string;
+  driverEmail?: string;
+  inHouseDriverId?: string;
+  vehicleType?: string;
   lat: number;
   lng: number;
   heading: number;
   speed: number;
   status: 'online' | 'offline';
+  locationUpdatedAt?: any;
+  locationUpdatedIso?: string;
   lastUpdated: any;
 }
 
@@ -114,6 +178,8 @@ export default function TrackOrder() {
   const [submittingDupAlertId, setSubmittingDupAlertId] = useState<string | null>(null);
   const [dupDecisionError, setDupDecisionError] = useState<string | null>(null);
   const scannedDuplicateOrderIdsRef = useRef<Set<string>>(new Set());
+  const [recenterVersion, setRecenterVersion] = useState(0);
+  const [freshnessTick, setFreshnessTick] = useState(0);
 
   useEffect(() => {
     if (openChatRequested) {
@@ -345,14 +411,14 @@ export default function TrackOrder() {
     return () => unsubscribe();
   }, [user]);
 
-  // Listen for active drivers for GPS tracking when food is out for delivery
+  // Listen live to driver_locations for all drivers (platform fleet + in-house) so assigned out_for_delivery couriers update smoothly
   useEffect(() => {
-    const q = query(collection(db, 'driver_locations'), where('status', '==', 'online'));
-    const unsubscribe = onSnapshot(q, 
+    const unsubscribe = onSnapshot(
+      collection(db, 'driver_locations'),
       (snapshot) => {
         const locs = snapshot.docs
-          .map(d => ({ ...(d.data() as DriverLocation), driverId: d.data().driverId || d.id }))
-          .filter(d => typeof d.lat === 'number' && typeof d.lng === 'number' && !isNaN(d.lat) && !isNaN(d.lng) && d.lat !== 0 && d.lng !== 0);
+          .map((d) => ({ ...(d.data() as DriverLocation), driverId: d.data().driverId || d.id }))
+          .filter((d) => isValidCoordinates(d.lat, d.lng));
         setDriverLocations(locs);
       },
       (error) => console.error('Error listening to driver locations:', error)
@@ -580,14 +646,38 @@ export default function TrackOrder() {
     }
   };
 
-  // Match assigned driver first, then fallback to online driver
-  const primaryDriver = activeOrder
-    ? driverLocations.find(
-        d =>
-          (activeOrder.driverId && d.driverId === activeOrder.driverId) ||
-          (activeOrder.driverName && d.driverName?.toLowerCase() === activeOrder.driverName.toLowerCase())
-      ) || driverLocations[0] || null
-    : null;
+  // Strict assigned driver lookup ONLY when order is actively out_for_delivery (no fallback to unrelated drivers)
+  const isOutForDelivery = activeOrder?.status === 'out_for_delivery';
+
+  const primaryDriver = (() => {
+    if (!activeOrder || !isOutForDelivery) return null;
+    const targetDriverId = activeOrder.driverId;
+    const targetDriverEmail = activeOrder.driverEmail?.trim().toLowerCase();
+    const targetDriverName = activeOrder.driverName?.trim().toLowerCase();
+
+    return (
+      driverLocations.find((d) => {
+        if (targetDriverId && (d.driverId === targetDriverId || d.inHouseDriverId === targetDriverId)) {
+          return true;
+        }
+        if (targetDriverEmail && d.driverEmail?.trim().toLowerCase() === targetDriverEmail) {
+          return true;
+        }
+        if (targetDriverName && d.driverName?.trim().toLowerCase() === targetDriverName) {
+          return true;
+        }
+        return false;
+      }) || null
+    );
+  })();
+
+  useEffect(() => {
+    if (!isOutForDelivery) return;
+    const timer = setInterval(() => {
+      setFreshnessTick((t) => t + 1);
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [isOutForDelivery]);
 
   const isPickupActiveOrder = Boolean(
     activeOrder?.isCollection ||
@@ -1528,107 +1618,199 @@ export default function TrackOrder() {
                 </div>
 
                 {/* Live Courier & Delivery Tracking Map */}
-                {!isCompressed && (
+                {!isCompressed && !isPickupActiveOrder && (
                   <div className="bg-white/5 border border-white/10 rounded-[2rem] p-5 space-y-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <div className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
-                        <h4 className="font-black text-xs text-white uppercase tracking-wider">
-                          Live Delivery & Driver Tracking Map
-                        </h4>
-                      </div>
-                      {primaryDriver && activeOrder.location?.lat && activeOrder.location?.lng ? (
-                        <div className="flex items-center gap-3 text-[11px] font-bold">
-                          <span className="px-2.5 py-1 rounded-full bg-emerald-500/20 border border-emerald-500/30 text-emerald-300">
-                            Courier: {primaryDriver.driverName || 'Active Driver'}
-                          </span>
-                          <span className="px-2.5 py-1 rounded-full bg-amber-500/20 border border-amber-500/30 text-amber-300">
-                            {(() => {
-                              const dKm = getDistance(
-                                primaryDriver.lat,
-                                primaryDriver.lng,
-                                activeOrder.location.lat,
-                                activeOrder.location.lng
-                              );
-                              return dKm < 1 ? `${Math.round(dKm * 1000)}m away` : `${dKm.toFixed(1)} km away`;
-                            })()}
-                          </span>
-                        </div>
-                      ) : (
-                        <span className="text-[11px] text-white/50 font-semibold">
-                          {activeOrder.status === 'out_for_delivery'
-                            ? 'Awaiting courier GPS signal...'
-                            : 'Courier GPS activates on dispatch'}
-                        </span>
-                      )}
-                    </div>
+                    {(() => {
+                      void freshnessTick;
+                      const custLat =
+                        activeOrder.location?.lat && activeOrder.location.lat !== 0
+                          ? activeOrder.location.lat
+                          : DEFAULT_OPERATIONAL_LOCATION.lat;
+                      const custLng =
+                        activeOrder.location?.lng && activeOrder.location.lng !== 0
+                          ? activeOrder.location.lng
+                          : DEFAULT_OPERATIONAL_LOCATION.lng;
 
-                    <div className="h-64 w-full rounded-2xl overflow-hidden border border-white/10 relative z-0">
-                      {(() => {
-                        const custLat =
-                          activeOrder.location?.lat && activeOrder.location.lat !== 0
-                            ? activeOrder.location.lat
-                            : DEFAULT_OPERATIONAL_LOCATION.lat;
-                        const custLng =
-                          activeOrder.location?.lng && activeOrder.location.lng !== 0
-                            ? activeOrder.location.lng
-                            : DEFAULT_OPERATIONAL_LOCATION.lng;
+                      const restLat = activeOrder.pickupLocation?.lat || trackedRestaurant?.lat;
+                      const restLng = activeOrder.pickupLocation?.lng || trackedRestaurant?.lng;
+                      const hasRestCoords = isValidCoordinates(restLat, restLng);
 
-                        const mapPoints: [number, number][] = [[custLat, custLng]];
-                        if (primaryDriver && primaryDriver.lat && primaryDriver.lng) {
-                          mapPoints.push([primaryDriver.lat, primaryDriver.lng]);
-                        }
+                      const hasDriverGps = Boolean(
+                        isOutForDelivery &&
+                          primaryDriver &&
+                          isValidCoordinates(primaryDriver.lat, primaryDriver.lng)
+                      );
 
-                        return (
-                          <MapContainer
-                            center={[custLat, custLng]}
-                            zoom={15}
-                            style={{ height: '100%', width: '100%' }}
-                          >
-                            <TileLayer
-                              url={getMapTileConfig().url}
-                              attribution={getMapTileConfig().attribution}
-                              maxZoom={19}
-                            />
-                            <FitTrackingBounds points={mapPoints} />
-                            {/* Customer Drop-off Marker */}
-                            <Marker position={[custLat, custLng]}>
-                              <Popup>
-                                <div className="text-xs font-bold text-stone-900">
-                                  Delivery Destination
-                                  <div className="text-[10px] font-normal text-stone-600 mt-0.5">
-                                    {activeOrder.location?.address || 'Customer Address'}
-                                  </div>
+                      const distanceKm = hasDriverGps
+                        ? getDistance(primaryDriver!.lat, primaryDriver!.lng, custLat, custLng)
+                        : null;
+
+                      const etaMinutes = (() => {
+                        if (distanceKm === null) return null;
+                        if (distanceKm < 0.12) return 0;
+                        const reportedSpeedKmh =
+                          typeof primaryDriver?.speed === 'number' && primaryDriver.speed > 2
+                            ? Math.min(50, Math.max(18, primaryDriver.speed * 3.6))
+                            : primaryDriver?.vehicleType === 'bicycle'
+                              ? 15
+                              : 28;
+                        return Math.max(1, Math.round((distanceKm / reportedSpeedKmh) * 60 + 1));
+                      })();
+
+                      const freshnessLabel = (() => {
+                        if (!primaryDriver) return '';
+                        const ts = primaryDriver.locationUpdatedAt || primaryDriver.locationUpdatedIso || primaryDriver.lastUpdated;
+                        let ms = 0;
+                        if (typeof ts?.toMillis === 'function') ms = ts.toMillis();
+                        else if (typeof ts === 'string' || typeof ts === 'number') ms = new Date(ts).getTime();
+                        if (!Number.isFinite(ms) || ms <= 0) return 'Live';
+                        const ageSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+                        if (ageSec < 10) return 'Live now';
+                        if (ageSec < 60) return `Updated ${ageSec}s ago`;
+                        const mins = Math.floor(ageSec / 60);
+                        return `Updated ${mins}m ago`;
+                      })();
+
+                      const mapPoints: [number, number][] = [[custLat, custLng]];
+                      if (hasDriverGps) {
+                        mapPoints.push([primaryDriver!.lat, primaryDriver!.lng]);
+                      } else if (hasRestCoords) {
+                        mapPoints.push([Number(restLat), Number(restLng)]);
+                      }
+
+                      const fitKey = `${activeOrder.id}:${hasDriverGps ? 'live' : 'dest'}`;
+
+                      return (
+                        <>
+                          <div className="flex flex-wrap items-center justify-between gap-3">
+                            <div>
+                              <h4 className="font-black text-xs text-white uppercase tracking-wider flex items-center gap-2">
+                                <Navigation size={15} className="text-emerald-400" />
+                                Live Delivery Tracking Map
+                              </h4>
+                              {isOutForDelivery && hasDriverGps ? (
+                                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-white/75 mt-1 tabular-nums">
+                                  <span className="font-bold text-emerald-300">
+                                    {primaryDriver!.driverName || activeOrder.driverName || 'Assigned Courier'}
+                                  </span>
+                                  <span aria-hidden="true" className="text-white/30">·</span>
+                                  <span className="font-black text-amber-300">
+                                    {distanceKm! < 1
+                                      ? `${Math.round(distanceKm! * 1000)} m away`
+                                      : `${distanceKm!.toFixed(1)} km away`}
+                                  </span>
+                                  <span aria-hidden="true" className="text-white/30">·</span>
+                                  <span className="font-bold text-white">
+                                    {etaMinutes === 0 ? 'Arriving now' : `~${etaMinutes} min ETA`}
+                                  </span>
+                                  <span aria-hidden="true" className="text-white/30">·</span>
+                                  <span className="text-[11px] text-white/55">{freshnessLabel}</span>
                                 </div>
-                              </Popup>
-                            </Marker>
+                              ) : (
+                                <p className="text-[11px] text-white/55 font-medium mt-1">
+                                  {isOutForDelivery
+                                    ? 'Waiting for live courier GPS coordinates...'
+                                    : activeOrder.status === 'delivered'
+                                      ? 'Order delivered to destination.'
+                                      : 'Live courier location and distance appear once your order is out for delivery.'}
+                                </p>
+                              )}
+                            </div>
 
-                            {/* Active Driver Marker & Route Polyline */}
-                            {primaryDriver && primaryDriver.lat && primaryDriver.lng && (
-                              <>
-                                <Marker position={[primaryDriver.lat, primaryDriver.lng]}>
+                            <button
+                              type="button"
+                              onClick={() => setRecenterVersion((v) => v + 1)}
+                              className="min-h-[44px] px-4 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white border border-white/15 text-xs font-bold uppercase tracking-wider flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                            >
+                              <Navigation size={13} />
+                              Re-center Map
+                            </button>
+                          </div>
+
+                          <div className="h-72 w-full rounded-2xl overflow-hidden border border-white/10 relative z-0">
+                            <MapContainer
+                              center={[custLat, custLng]}
+                              zoom={15}
+                              style={{ height: '100%', width: '100%' }}
+                            >
+                              <TileLayer
+                                url={getMapTileConfig().url}
+                                attribution={getMapTileConfig().attribution}
+                                maxZoom={19}
+                              />
+                              <FitTrackingBounds
+                                points={mapPoints}
+                                fitKey={fitKey}
+                                recenterVersion={recenterVersion}
+                              />
+
+                              {/* Restaurant Pickup Marker */}
+                              {hasRestCoords && (
+                                <Marker
+                                  position={[Number(restLat), Number(restLng)]}
+                                  icon={createRestaurantPinIcon()}
+                                >
                                   <Popup>
                                     <div className="text-xs font-bold text-stone-900">
-                                      🛵 {primaryDriver.driverName || 'Crave Courier'}
+                                      {activeOrder.restaurantName || 'Restaurant'}
                                       <div className="text-[10px] font-normal text-stone-600 mt-0.5">
-                                        Live GPS Active
+                                        Pickup Point
                                       </div>
                                     </div>
                                   </Popup>
                                 </Marker>
-                                <Polyline
-                                  positions={[
-                                    [primaryDriver.lat, primaryDriver.lng],
-                                    [custLat, custLng],
-                                  ]}
-                                  pathOptions={{ color: '#f59e0b', weight: 4, dashArray: '8, 8' }}
-                                />
-                              </>
-                            )}
-                          </MapContainer>
-                        );
-                      })()}
-                    </div>
+                              )}
+
+                              {/* Customer Drop-off Marker */}
+                              <Marker position={[custLat, custLng]} icon={createCustomerDestIcon()}>
+                                <Popup>
+                                  <div className="text-xs font-bold text-stone-900">
+                                    Delivery Destination
+                                    <div className="text-[10px] font-normal text-stone-600 mt-0.5">
+                                      {activeOrder.location?.address || 'Customer Address'}
+                                    </div>
+                                  </div>
+                                </Popup>
+                              </Marker>
+
+                              {/* Active Driver Smooth Animated Marker & Route Polyline */}
+                              {hasDriverGps && primaryDriver && (
+                                <>
+                                  <SmoothDriverMarker
+                                    position={[primaryDriver.lat, primaryDriver.lng]}
+                                    icon={createCourierVehicleIcon(
+                                      primaryDriver.heading || 0,
+                                      primaryDriver.vehicleType || activeOrder.driverVehicleType
+                                    )}
+                                  >
+                                    <Popup>
+                                      <div className="text-xs font-bold text-stone-900 space-y-0.5">
+                                        <div>{primaryDriver.driverName || 'Courier'}</div>
+                                        <div className="text-[11px] font-semibold text-emerald-700">
+                                          {distanceKm! < 1
+                                            ? `${Math.round(distanceKm! * 1000)} m away`
+                                            : `${distanceKm!.toFixed(1)} km away`}
+                                          {etaMinutes !== null &&
+                                            ` · ${etaMinutes === 0 ? 'Arriving now' : `~${etaMinutes} min`}`}
+                                        </div>
+                                        <div className="text-[10px] text-stone-500">{freshnessLabel}</div>
+                                      </div>
+                                    </Popup>
+                                  </SmoothDriverMarker>
+                                  <Polyline
+                                    positions={[
+                                      [primaryDriver.lat, primaryDriver.lng],
+                                      [custLat, custLng]
+                                    ]}
+                                    pathOptions={{ color: '#f59e0b', weight: 4, dashArray: '8, 8' }}
+                                  />
+                                </>
+                              )}
+                            </MapContainer>
+                          </div>
+                        </>
+                      );
+                    })()}
                   </div>
                 )}
 

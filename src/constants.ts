@@ -76,3 +76,27 @@ export const WHATSAPP_NUMBER = '27721234567';
 
 export const DEFAULT_ADMIN_DRIVE_FOLDER_ID = '1ifhynD9I0fk5P0i_hVMUOA87a-_v8xbX';
 export const DEFAULT_ADMIN_DRIVE_FOLDER_URL = 'https://drive.google.com/drive/folders/1ifhynD9I0fk5P0i_hVMUOA87a-_v8xbX?usp=sharing';
+
+export interface VisibilityPerimeterOption {
+  value: number;
+  label: string;
+}
+
+export const VISIBILITY_PERIMETER_OPTIONS: VisibilityPerimeterOption[] = [
+  { value: 999999, label: 'Global (Worldwide)' },
+  { value: 31, label: '< or = 31km visibility' },
+  { value: 15, label: '< or = 15km visibility' },
+  { value: 10, label: '< or = 10km visibility' },
+  { value: 8, label: '< or = 8km visibility' },
+  { value: 6, label: '< or = 6km visibility' },
+  { value: 4.5, label: '< or = 4,5 km visibility' },
+  { value: 3, label: '< or = 3km visibility' },
+];
+
+export function normalizeVisibilityPerimeterSelectValue(value?: number | null): number {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return 6;
+  if (num >= 99999) return 999999;
+  return num;
+}
+

@@ -999,7 +999,7 @@ SECURE APPLICANT RECORD DEPOSITED VIA CRAVE RECRUITMENT PORTAL
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-stone-200/80 text-[11px] text-stone-500">
                     <span>
                       {programType === 'driver' && 'Driver Earnings: 95% delivery fee retention (5% platform fee) & 85% tip retention (15% platform tip fee); 0% Paystack fee. Weekly Friday EFT payouts (Thu 23:59 CAT cutoff).'}
-                      {programType === 'merchant' && 'Unified Tiers (Added on top of menu): 7% Basic / 8% Silver / 9% Gold (5%–6.9% Owner Special) + 10% Extras; R2.70 (<R50) / R3.00 (>=R50) service fee; 65/35 Paystack split.'}
+                      {programType === 'merchant' && 'Unified Tiers (Added on top of menu): 7% Basic / 8% Silver / 9% Gold (5%–6.9% Owner Special) + 10% Extras; R2.70 (<R50) / R3.00 (>=R50) service fee; 100% platform-absorbed Paystack fees (0% merchant fee).'}
                       {programType === 'franchise' && 'Franchise Model: 7%–9% (5%–6.9% Owner Special) corporate commission + 10% Extras, multi-branch HQ controls, direct Paystack subaccounts.'}
                     </span>
                     <button

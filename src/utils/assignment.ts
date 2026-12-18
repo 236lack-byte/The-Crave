@@ -326,9 +326,8 @@ async function resolveEligibleDriverQueue(
     if (routeToPlatformDrivers && dIsInHouse) continue;
     if (!isValidCoordinates(d.lat, d.lng)) continue;
 
-    const effectiveTimestampMs = resolveTimestampsMs(d);
+    resolveTimestampsMs(d);
     if (d.trackingActive === false) continue;
-    if (effectiveTimestampMs > 0 && Date.now() - effectiveTimestampMs > 1800000) continue;
 
     const dist = getHaversineDistance(restaurantLoc, { lat: d.lat, lng: d.lng });
     if (dist <= 5) {
@@ -564,9 +563,8 @@ async function resolveEligibleDriverQueue(
       const dIsInHouse = isDocMarkedInHouse(d);
       if (routeToPlatformDrivers && dIsInHouse) continue;
       if (!isValidCoordinates(d.lat, d.lng)) continue;
-      const effectiveTimestampMs = resolveTimestampsMs(d);
+      resolveTimestampsMs(d);
       if (d.trackingActive === false) continue;
-      if (effectiveTimestampMs > 0 && Date.now() - effectiveTimestampMs > 1800000) continue;
 
       const dist = getHaversineDistance(restaurantLoc, { lat: d.lat, lng: d.lng });
       if (dist > 5 && dist <= 8) {
@@ -608,8 +606,7 @@ async function resolveEligibleDriverQueue(
       if (!dId || seenIds.has(dId) || declinedSet.has(dId)) continue;
       if (isDocOtherRestaurantInHouse(d) || isDocMarkedInHouse(d)) continue;
 
-      const effectiveTimestampMs = resolveTimestampsMs(d);
-      if (effectiveTimestampMs > 0 && Date.now() - effectiveTimestampMs > 1800000) continue;
+      resolveTimestampsMs(d);
 
       let prof = driverProfiles[dId];
       if (!prof && !dId.startsWith('inhouse_')) {

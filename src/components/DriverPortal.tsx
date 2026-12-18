@@ -353,6 +353,9 @@ export default function DriverPortal() {
 
   const [confirmingOrderId, setConfirmingOrderId] = useState<string | null>(null);
   const [confirmInput, setConfirmInput] = useState('');
+  const [inspectingPackageOrderId, setInspectingPackageOrderId] = useState<string | null>(null);
+  const [verifyingPackageOrderId, setVerifyingPackageOrderId] = useState<string | null>(null);
+  const [packageVerifyFeedback, setPackageVerifyFeedback] = useState<{ orderId: string; type: 'error'; text: string } | null>(null);
   const [viewMode, setViewMode] = useState<'list' | 'map' | 'earnings' | 'profile'>('list');
   const [currentPos, setCurrentPos] = useState<[number, number] | null>(null);
   const [isMounted, setIsMounted] = useState(false);
@@ -882,7 +885,7 @@ Collectively, the Platform and the Driver shall be referred to as the "Parties,"
 2. COMPENSATION, PAYOUT STRUCTURE, AND LOGISTICS FEES
 ------------------------------------------------------------------------
 2.1 TRANSPARENT TRIP FEES: The Driver is compensated per completed delivery directly from the Platform's Delivery & Logistical Pricing Configuration set in the Owner Portal. Currently: Base Fee of R${effectiveDriverRates.baseFee.toFixed(2)} for the first 3.0 km (or R${effectiveDriverRates.fallbackFee.toFixed(2)} standard flat fee when GPS distance is unavailable).
-2.2 EXTRA DISTANCE SURCHARGE: For every kilometer traveled beyond the 3.0-kilometer baseline from the merchant's location to the delivery address, the Driver earns an extra distance rate of R${effectiveDriverRates.perKmRate.toFixed(2)} per kilometer (Formula: Base Fee + ((Distance - 3) * R${effectiveDriverRates.perKmRate.toFixed(2)})).
+2.2 EXTRA DISTANCE SURCHARGE: For distances beyond the 3.0-kilometer baseline from the merchant's location to the delivery address, the Driver earns tiered progressive rates: R${effectiveDriverRates.perKmRate.toFixed(2)}/km from 3–8 km, R${(effectiveDriverRates.perKmRate + 1).toFixed(2)}/km (+R1) from 8–15 km, and R${(effectiveDriverRates.perKmRate + 2).toFixed(2)}/km (+R2) above 15 km.
 2.3 PLATFORM SHARE (5%) & 85% TIPS: The Platform retains a 5% platform logistics fee from the Driver's delivery earnings (the Driver receives 95% of online delivery fees) and a 15% tip processing fee (the Driver keeps 85% of customer tips). For completed Cash on Delivery (COD) orders where the Driver collects the delivery fee in cash from the customer, the Platform deducts that 5% fee from the Driver's next Thursday online payout balance.
 2.4 WEEKLY PAYOUT FREQUENCY: The Platform processes all completed digital delivery earnings and digital tips weekly via the Thursday ERP/CSV batch EFT payout process. Payouts will be remitted directly into the Driver's verified South African bank account. The Driver warrants that bank details provided are accurate and belong to the Driver.
 2.5 CASH ON DELIVERY (COD) PROTOCOLS:
@@ -1381,120 +1384,27 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
     };
   }, [trackingActive, isOnline]);
 
-  // Sync availability status and Heartbeat
-  useEffect(() => {
-    if (!activeLocationDocId) return;
-
-    const resolvedName =
-      inHouseSession?.driverName ||
-      (profile?.firstName ? `${profile.firstName} ${profile.lastName || ''}`.trim() : user?.displayName) ||
-      'Driver';
-    const resolvedEmail = (inHouseSession?.driverEmail || user?.email || profile?.email || '').toLowerCase();
-
-    const updateStatus = async () => {
-      try {
-        const payload: any = {
-          driverId: activeLocationDocId,
-          driverName: resolvedName,
-          vehicleType: activeDriverVehicleType,
-          ...(resolvedEmail ? { driverEmail: resolvedEmail } : {}),
-          ...(inHouseSession ? {
-            inHouseRestaurantId: inHouseSession.restaurantId,
-            inHouseDriverId: inHouseSession.driverId || inHouseSession.driverEmail,
-            isInHouseDriver: true
-          } : {
-            ...(profile?.phone ? { driverPhone: profile.phone } : {}),
-            ...(profile?.driverHqId ? {
-              hqId: profile.driverHqId,
-              hqName: profile.driverHqName || '',
-              hqEmail: profile.driverHqEmail || '',
-            } : {}),
-          }),
-          status: isOnline ? 'online' : 'offline',
-          trackingActive: isOnline && trackingActive,
-          lastUpdated: serverTimestamp()
-        };
-        if (isOnline && trackingActive && currentPos && currentPos[0] !== 0 && currentPos[1] !== 0) {
-          payload.lat = currentPos[0];
-          payload.lng = currentPos[1];
-          payload.locationUpdatedAt = serverTimestamp();
-        }
-        await setDoc(doc(db, 'driver_locations', activeLocationDocId), payload, { merge: true });
-      } catch (error) {
-        console.error('Error updating availability:', error);
-      }
-    };
-
-    updateStatus();
-
-    // Heartbeat every 90 seconds if online to prevent status from appearing stale
-    let heartbeat: any = null;
-    if (isOnline) {
-      heartbeat = setInterval(updateStatus, 90000);
-    }
-
-    const handleResumeOrVisible = () => {
-      if (isOnline) {
-        updateStatus();
-      }
-    };
-    document.addEventListener('visibilitychange', handleResumeOrVisible);
-    window.addEventListener('nativeAppResume', handleResumeOrVisible);
-    window.addEventListener('focus', handleResumeOrVisible);
-
-    return () => {
-      if (heartbeat) clearInterval(heartbeat);
-      document.removeEventListener('visibilitychange', handleResumeOrVisible);
-      window.removeEventListener('nativeAppResume', handleResumeOrVisible);
-      window.removeEventListener('focus', handleResumeOrVisible);
-    };
-  }, [activeLocationDocId, isOnline, trackingActive, currentPos, activeDriverVehicleType, inHouseSession, user?.displayName, user?.email, profile?.firstName, profile?.lastName, profile?.email, profile?.phone, profile?.driverHqId, profile?.driverHqName, profile?.driverHqEmail]);
-
-  // Real-time location tracking & Broadcasting ONLY when both Online and Tracking are explicitly toggled ON
+  // Keep DriverPortal live UI position synced with GlobalDriverListener and initial foreground GPS seed
   useEffect(() => {
     if (!activeLocationDocId || !isOnline || !trackingActive) return;
 
-    let lastUpdate = 0;
-    const UPDATE_INTERVAL = 5000; // Update Firestore every 5 seconds
-    const resolvedName =
-      inHouseSession?.driverName ||
-      (profile?.firstName ? `${profile.firstName} ${profile.lastName || ''}`.trim() : user?.displayName) ||
-      'Driver';
-    const resolvedEmail = (inHouseSession?.driverEmail || user?.email || profile?.email || '').toLowerCase();
-
-    // Immediate resilient location check once driver manually enables tracking
+    // Seed an immediate position once when tracking toggles ON and delegate persistence to GlobalDriverListener
     getCurrentDeviceLocation({ enableHighAccuracy: true, timeoutMs: 8000 })
-      .then(async (res) => {
+      .then((res) => {
         if (!trackingActiveRef.current) return;
         if (res.source !== 'default' && res.lat !== 0 && res.lng !== 0) {
           setCurrentPos([res.lat, res.lng]);
-          await setDoc(doc(db, 'driver_locations', activeLocationDocId), {
-            driverId: activeLocationDocId,
-            driverName: resolvedName,
-            vehicleType: activeDriverVehicleType,
-            ...(resolvedEmail ? { driverEmail: resolvedEmail } : {}),
-            ...(inHouseSession ? {
-              inHouseRestaurantId: inHouseSession.restaurantId,
-              inHouseDriverId: inHouseSession.driverId || inHouseSession.driverEmail,
-              isInHouseDriver: true
-            } : {
-              ...(profile?.phone ? { driverPhone: profile.phone } : {}),
-              ...(profile?.driverHqId ? {
-                hqId: profile.driverHqId,
-                hqName: profile.driverHqName || '',
-                hqEmail: profile.driverHqEmail || '',
-              } : {}),
-            }),
-            lat: res.lat,
-            lng: res.lng,
-            heading: 0,
-            speed: 0,
-            status: 'online',
-            trackingActive: true,
-            locationUpdatedAt: serverTimestamp(),
-            lastUpdated: serverTimestamp()
-          }, { merge: true });
-        } else if (profile?.location?.lat && profile?.location?.lng && profile.location.lat !== 0 && profile.location.lng !== 0) {
+          window.dispatchEvent(
+            new CustomEvent('driver_seed_location', {
+              detail: { lat: res.lat, lng: res.lng, heading: 0, speed: 0 }
+            })
+          );
+        } else if (
+          profile?.location?.lat &&
+          profile?.location?.lng &&
+          profile.location.lat !== 0 &&
+          profile.location.lng !== 0
+        ) {
           setCurrentPos([profile.location.lat, profile.location.lng]);
         }
       })
@@ -1504,13 +1414,17 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
       if (!trackingActiveRef.current) return;
       try {
         const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
+        const lat = typeof data?.lat === 'number' ? data.lat : data?.latitude;
+        const lng = typeof data?.lng === 'number' ? data.lng : data?.longitude;
         if (
           data &&
           (data.type === 'NATIVE_LOCATION' || data.type === 'BACKGROUND_LOCATION') &&
-          typeof data.lat === 'number' &&
-          typeof data.lng === 'number'
+          typeof lat === 'number' &&
+          typeof lng === 'number' &&
+          lat !== 0 &&
+          lng !== 0
         ) {
-          setCurrentPos([data.lat, data.lng]);
+          setCurrentPos([lat, lng]);
         }
       } catch {}
     };
@@ -1518,77 +1432,23 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
 
     const handleDriverLocationUpdate = (event: any) => {
       if (!trackingActiveRef.current) return;
-      if (event.detail && typeof event.detail.lat === 'number' && typeof event.detail.lng === 'number') {
+      if (
+        event.detail &&
+        typeof event.detail.lat === 'number' &&
+        typeof event.detail.lng === 'number' &&
+        event.detail.lat !== 0 &&
+        event.detail.lng !== 0
+      ) {
         setCurrentPos([event.detail.lat, event.detail.lng]);
       }
     };
     window.addEventListener('driver_location_update', handleDriverLocationUpdate);
 
-    const watchId = navigator.geolocation.watchPosition(
-      async (position) => {
-        if (!trackingActiveRef.current) return;
-        const { latitude, longitude, heading, speed } = position.coords;
-        setCurrentPos([latitude, longitude]);
-        
-        const now = Date.now();
-        if (now - lastUpdate >= UPDATE_INTERVAL) {
-          try {
-            await setDoc(doc(db, 'driver_locations', activeLocationDocId), {
-              driverId: activeLocationDocId,
-              driverName: resolvedName,
-              vehicleType: activeDriverVehicleType,
-              ...(resolvedEmail ? { driverEmail: resolvedEmail } : {}),
-              ...(inHouseSession ? {
-                inHouseRestaurantId: inHouseSession.restaurantId,
-                inHouseDriverId: inHouseSession.driverId || inHouseSession.driverEmail,
-                isInHouseDriver: true
-              } : {
-                ...(profile?.phone ? { driverPhone: profile.phone } : {}),
-                ...(profile?.driverHqId ? {
-                  hqId: profile.driverHqId,
-                  hqName: profile.driverHqName || '',
-                  hqEmail: profile.driverHqEmail || '',
-                } : {}),
-              }),
-              lat: latitude,
-              lng: longitude,
-              heading: heading || 0,
-              speed: speed || 0,
-              status: 'online',
-              trackingActive: true,
-              locationUpdatedAt: serverTimestamp(),
-              lastUpdated: serverTimestamp()
-            }, { merge: true });
-            lastUpdate = now;
-          } catch (error) {
-            console.error('Error updating driver location:', error);
-          }
-        }
-      },
-      (error) => {
-        console.warn('Geolocation watch notice:', error.message);
-        if (error.code === error.PERMISSION_DENIED) {
-          setTrackingActive(false);
-          try {
-            localStorage.setItem('driver_tracking_active', 'false');
-          } catch {}
-          window.__driverSessionState = { isOnline, trackingActive: false };
-          window.dispatchEvent(new Event('driver_online_changed'));
-        }
-      },
-      { 
-        enableHighAccuracy: true, 
-        timeout: 15000, 
-        maximumAge: 10000 
-      }
-    );
-
     return () => {
       window.removeEventListener('message', handleNativeLocationMsg);
       window.removeEventListener('driver_location_update', handleDriverLocationUpdate);
-      navigator.geolocation.clearWatch(watchId);
     };
-  }, [activeLocationDocId, isOnline, trackingActive, activeDriverVehicleType, inHouseSession]);
+  }, [activeLocationDocId, isOnline, trackingActive, profile?.location?.lat, profile?.location?.lng]);
 
   useEffect(() => {
     const q = query(
@@ -2209,6 +2069,45 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
     }
   };
 
+  const inspectingPackageOrder = useMemo(
+    () => (inspectingPackageOrderId ? orders.find(o => o.id === inspectingPackageOrderId) || null : null),
+    [inspectingPackageOrderId, orders]
+  );
+
+  const handleTogglePackageVerified = async (order: Order) => {
+    setPackageVerifyFeedback(null);
+    setVerifyingPackageOrderId(order.id);
+    const nextVerified = !order.packageVerifiedByDriver;
+    const verifierId = user?.uid || inHouseSession?.driverId || inHouseSession?.driverEmail || profile?.uid || 'driver';
+    const verifierName =
+      inHouseSession?.driverName ||
+      (profile?.firstName ? `${profile.firstName} ${profile.lastName || ''}`.trim() : user?.displayName) ||
+      'Driver';
+
+    try {
+      await updateDoc(doc(db, 'orders', order.id), nextVerified ? {
+        packageVerifiedByDriver: true,
+        packageVerifiedAt: new Date().toISOString(),
+        packageVerifiedByDriverId: verifierId,
+        packageVerifiedByDriverName: verifierName
+      } : {
+        packageVerifiedByDriver: false,
+        packageVerifiedAt: deleteField(),
+        packageVerifiedByDriverId: deleteField(),
+        packageVerifiedByDriverName: deleteField()
+      });
+    } catch (error) {
+      console.error('Error updating driver package verification:', error);
+      setPackageVerifyFeedback({
+        orderId: order.id,
+        type: 'error',
+        text: 'Could not save package verification. Please try again.'
+      });
+    } finally {
+      setVerifyingPackageOrderId(null);
+    }
+  };
+
   const handleConfirmDelivery = async () => {
     if (!confirmingOrderId) return;
 
@@ -2380,7 +2279,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                   <h5 className="font-black text-white uppercase tracking-wider text-xs mb-2 border-b border-white/5 pb-1">2. COMPENSATION, PAYOUT STRUCTURE, AND LOGISTICS FEES</h5>
                   <ul className="list-disc pl-5 space-y-2">
                     <li><strong className="text-white">Configured Trip Fees:</strong> The Driver is compensated per completed delivery based on the Platform's Owner Portal Delivery &amp; Logistical Pricing Configuration: a base fee of <span className="text-primary font-bold">R{effectiveDriverRates.baseFee.toFixed(2)}</span> for distances ≤ 3.0 km (or <span className="text-primary font-bold">R{effectiveDriverRates.fallbackFee.toFixed(2)}</span> fallback flat fee if distance cannot be loaded).</li>
-                    <li><strong className="text-white">Extra Distance Surcharge:</strong> For every kilometer traveled beyond a 3.0-kilometer baseline from the merchant's location to the delivery address, the Driver earns <span className="text-primary font-bold">R{effectiveDriverRates.perKmRate.toFixed(2)}/km</span> (calculated proportionally, e.g., an extra 1.5 km adds R{(effectiveDriverRates.perKmRate * 1.5).toFixed(2)}).</li>
+                    <li><strong className="text-white">Extra Distance Surcharge:</strong> Beyond the 3.0-kilometer baseline, the Driver earns <span className="text-primary font-bold">R{effectiveDriverRates.perKmRate.toFixed(2)}/km</span> (3–8 km), <span className="text-primary font-bold">R{(effectiveDriverRates.perKmRate + 1).toFixed(2)}/km</span> (8–15 km, +R1/km), and <span className="text-primary font-bold">R{(effectiveDriverRates.perKmRate + 2).toFixed(2)}/km</span> (&gt;15 km, +R2/km) calculated proportionally across each bracket.</li>
                     <li><strong className="text-white">95% Delivery Share (5% Platform Fee) &amp; 85% Tips:</strong> The Platform deducts a <span className="text-amber-400 font-bold">5% platform commission</span> from the Driver's configured delivery earnings (you keep <span className="text-emerald-400 font-bold">95%</span> of delivery fees) plus 85% of customer tips (subject to a 15% platform tip processing fee). For completed Cash on Delivery (COD) orders, the 5% platform fee is deducted from what the Platform owes the Driver for online deliveries.</li>
                     <li><strong className="text-white">Payout Settlement:</strong> Completed digital delivery earnings and digital tips are settled weekly via the Thursday ERP/CSV bank EFT batch process.</li>
                     <li><strong className="text-white">Cash On Delivery (COD) Protocols:</strong> The Driver agrees to handle cash collections with absolute integrity. Collected cash balances owed to the platform or partner restaurants must be settled at designated cut-off times. Any outstanding cash balances exceeding the daily limit of R500.00 will result in temporary suspension of the Driver's portal access.</li>
@@ -3612,9 +3511,11 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                       <span>Batched Order Base (≤ 3 km):</span>
                       <span className="text-amber-300 font-bold">{formatCurrency(Math.min(effectiveDriverRates.baseFee, 20))} / order</span>
                     </li>
-                    <li className="flex justify-between">
-                      <span>Per KM Rate (&gt; 3 km):</span>
-                      <span className="text-white font-bold">+{formatCurrency(effectiveDriverRates.perKmRate)} / km</span>
+                    <li className="flex justify-between gap-2">
+                      <span>Per KM Tiers (&gt; 3 km):</span>
+                      <span className="text-white font-bold text-right tabular-nums">
+                        +{formatCurrency(effectiveDriverRates.perKmRate)}/km (3–8) · +{formatCurrency(effectiveDriverRates.perKmRate + 1)}/km (8–15) · +{formatCurrency(effectiveDriverRates.perKmRate + 2)}/km (&gt;15)
+                      </span>
                     </li>
                     <li className="flex justify-between">
                       <span>Platform Share:</span>
@@ -4042,7 +3943,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                         <div className="text-xs">
                           <span className="font-extrabold text-white block uppercase tracking-wide text-[10px] text-primary">Option 1 (Receive All Delivery Types)</span>
                           <span className="text-white/70 font-semibold mt-1 block leading-normal">
-                            I accept all package sizes paid using the configured Owner Portal rate (<span className="text-primary font-bold">R{effectiveDriverRates.baseFee.toFixed(2)} single base ≤ 3km</span>, <span className="text-amber-300 font-bold">R{Math.min(effectiveDriverRates.baseFee, 20).toFixed(2)}/order batched base</span> + <span className="text-primary font-bold">R{effectiveDriverRates.perKmRate.toFixed(2)}/km</span> extra, 95% net driver payout after 5% platform fee).
+                            I accept all package sizes paid using the configured Owner Portal rate (<span className="text-primary font-bold">R{effectiveDriverRates.baseFee.toFixed(2)} single base ≤ 3km</span>, <span className="text-amber-300 font-bold">R{Math.min(effectiveDriverRates.baseFee, 20).toFixed(2)}/order batched base</span> + <span className="text-primary font-bold">R{effectiveDriverRates.perKmRate.toFixed(2)}/km (3–8) · R{(effectiveDriverRates.perKmRate + 1).toFixed(2)}/km (8–15) · R{(effectiveDriverRates.perKmRate + 2).toFixed(2)}/km (&gt;15)</span>, 95% net driver payout after 5% platform fee).
                           </span>
                         </div>
                       </label>
@@ -4058,7 +3959,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                         <div className="text-xs">
                           <span className="font-extrabold text-white block uppercase tracking-wide text-[10px] text-primary">Option 2 (Normal Delivery Packages)</span>
                           <span className="text-white/70 font-semibold mt-1 block leading-normal">
-                            I prefer standard packages paid from the Owner Portal delivery rate (<span className="text-primary font-bold">R{effectiveDriverRates.baseFee.toFixed(2)} single base ≤ 3km</span>, <span className="text-amber-300 font-bold">R{Math.min(effectiveDriverRates.baseFee, 20).toFixed(2)}/order batched base</span> + <span className="text-primary font-bold">R{effectiveDriverRates.perKmRate.toFixed(2)}/km</span> extra, less 5% platform share).
+                            I prefer standard packages paid from the Owner Portal delivery rate (<span className="text-primary font-bold">R{effectiveDriverRates.baseFee.toFixed(2)} single base ≤ 3km</span>, <span className="text-amber-300 font-bold">R{Math.min(effectiveDriverRates.baseFee, 20).toFixed(2)}/order batched base</span> + <span className="text-primary font-bold">R{effectiveDriverRates.perKmRate.toFixed(2)}/km (3–8) · R{(effectiveDriverRates.perKmRate + 1).toFixed(2)}/km (8–15) · R{(effectiveDriverRates.perKmRate + 2).toFixed(2)}/km (&gt;15)</span>, less 5% platform share).
                           </span>
                           <span className="text-white/40 text-[9px] font-medium block mt-1">
                             * Note: Eligible for single orders with subtotal R150+ or batched orders where orders are R150+.
@@ -4077,7 +3978,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                         <div className="text-xs">
                           <span className="font-extrabold text-white block uppercase tracking-wide text-[10px] text-primary">Option 3 (Batch Deliveries Only)</span>
                           <span className="text-white/70 font-semibold mt-1 block leading-normal">
-                            I prefer batched deliveries paid per order from the Owner Portal batched rate (<span className="text-amber-300 font-bold">R{Math.min(effectiveDriverRates.baseFee, 20).toFixed(2)}/order base + R{effectiveDriverRates.perKmRate.toFixed(2)}/km</span>, 95% net driver payout after 5% platform fee).
+                            I prefer batched deliveries paid per order from the Owner Portal batched rate (<span className="text-amber-300 font-bold">R{Math.min(effectiveDriverRates.baseFee, 20).toFixed(2)}/order base + R{effectiveDriverRates.perKmRate.toFixed(2)}/km (3–8) · R{(effectiveDriverRates.perKmRate + 1).toFixed(2)}/km (8–15) · R{(effectiveDriverRates.perKmRate + 2).toFixed(2)}/km (&gt;15)</span>, 95% net driver payout after 5% platform fee).
                           </span>
                           <span className="text-white/40 text-[9px] font-medium block mt-1">
                             * Note: The drop-off (customer destination) locations of the orders within the batch must be within OSM 2.5 km of each other to prevent overlapping drops.
@@ -4300,22 +4201,60 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                         </div>
 
                         <div className="space-y-2 mb-4">
-                          {point.orders.map(order => (
-                            <div key={order.id} id={`driver-pickup-order-card-${order.id}`} className="p-2 bg-white/5 border border-white/10 rounded-lg flex items-center justify-between">
-                              <div className="min-w-0">
-                                 <p id={`driver-pickup-cust-${order.id}`} className="text-[10px] font-bold text-white/80 truncate">#{order.id.slice(-6).toUpperCase()} - {order.customerName}</p>
-                                 <p className="text-[8px] text-primary uppercase font-black">{order.status.replace(/_/g, ' ')}</p>
+                          {point.orders.map(order => {
+                            const totalItemUnits = order.items.reduce((sum, item) => sum + (item.quantity || 1), 0);
+                            return (
+                              <div key={order.id} id={`driver-pickup-order-card-${order.id}`} className="p-2.5 bg-white/5 border border-white/10 rounded-xl flex items-center justify-between gap-2">
+                                <div className="min-w-0 flex-1">
+                                  <p id={`driver-pickup-cust-${order.id}`} className="text-[11px] font-bold text-white/90 truncate">
+                                    #{order.id.slice(-6).toUpperCase()} - {order.customerName}
+                                  </p>
+                                  <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
+                                    <span className="text-[9px] text-primary uppercase font-black">
+                                      {order.status.replace(/_/g, ' ')}
+                                    </span>
+                                    <span className="text-[9px] text-white/40 font-semibold tabular-nums">
+                                      · {totalItemUnits} item{totalItemUnits === 1 ? '' : 's'}
+                                    </span>
+                                    {order.packageVerifiedByDriver && (
+                                      <span className="inline-flex items-center gap-1 text-[9px] font-bold text-emerald-400">
+                                        · <CheckCircle2 size={10} className="shrink-0" /> Verified
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setPackageVerifyFeedback(null);
+                                      setInspectingPackageOrderId(order.id);
+                                    }}
+                                    aria-label={`Inspect package items for order ${order.id.slice(-6).toUpperCase()}`}
+                                    title="Confirm items in package"
+                                    className={cn(
+                                      "min-h-[40px] min-w-[40px] px-2.5 rounded-lg border flex items-center justify-center gap-1 transition-all cursor-pointer whitespace-nowrap",
+                                      order.packageVerifiedByDriver
+                                        ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25"
+                                        : "bg-white/10 border-white/15 text-white/85 hover:bg-white/20 hover:text-white"
+                                    )}
+                                  >
+                                    <Info size={14} className="shrink-0" />
+                                    <span className="text-[10px] font-bold">Info</span>
+                                  </button>
+                                  {order.status === 'ready_for_collection' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleMarkAsPickedUp(order.id)}
+                                      className="min-h-[40px] px-3 py-1.5 bg-primary text-white text-[10px] font-black uppercase rounded-lg hover:opacity-90 transition-colors shadow-sm cursor-pointer whitespace-nowrap"
+                                    >
+                                      Pick Up
+                                    </button>
+                                  )}
+                                </div>
                               </div>
-                              {order.status === 'ready_for_collection' && (
-                                <button
-                                  onClick={() => handleMarkAsPickedUp(order.id)}
-                                  className="px-2.5 py-1 bg-primary text-white text-[8px] font-black uppercase rounded hover:opacity-90 transition-colors shadow-sm"
-                                >
-                                  Pick Up
-                                </button>
-                              )}
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       </div>
                       <div className="grid grid-cols-2 gap-2 mt-2">
@@ -4394,16 +4333,44 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                       className="bg-white/5 border border-white/10 rounded-[2rem] p-6 flex flex-col md:flex-row gap-6 items-start md:items-center text-white"
                     >
                       <div className="flex-1 space-y-4">
-                        <div className="flex items-center justify-between">
-                          <div>
-                            <span id={`driver-order-no-${order.id}`} className="text-xs font-black text-primary uppercase tracking-wider mb-1 block">
-                              Order #{order.id.slice(-6).toUpperCase()}
-                            </span>
+                        <div className="flex items-start justify-between gap-3 flex-wrap">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap mb-1">
+                              <span id={`driver-order-no-${order.id}`} className="text-xs font-black text-primary uppercase tracking-wider">
+                                Order #{order.id.slice(-6).toUpperCase()}
+                              </span>
+                              {order.packageVerifiedByDriver && (
+                                <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-400">
+                                  <CheckCircle2 size={13} className="shrink-0" />
+                                  Items Verified
+                                </span>
+                              )}
+                            </div>
                             <h3 id={`driver-cust-name-${order.id}`} className="text-xl font-black text-white uppercase italic">{order.customerName}</h3>
                           </div>
-                          <span id={`driver-postal-code-${order.id}`} className="bg-white/10 border border-white/15 px-3 py-1 rounded-full text-[11px] font-bold text-white uppercase">
-                            {order.location.postalCode}
-                          </span>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPackageVerifyFeedback(null);
+                                setInspectingPackageOrderId(order.id);
+                              }}
+                              aria-label={`Inspect package items for order ${order.id.slice(-6).toUpperCase()}`}
+                              title="Confirm items in package"
+                              className={cn(
+                                "min-h-[44px] px-3.5 py-2 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap",
+                                order.packageVerifiedByDriver
+                                  ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25"
+                                  : "bg-white/10 border-white/15 text-white hover:bg-white/20"
+                              )}
+                            >
+                              <Info size={16} className={order.packageVerifiedByDriver ? "text-emerald-400 shrink-0" : "text-primary shrink-0"} />
+                              <span>Package Info</span>
+                            </button>
+                            <span id={`driver-postal-code-${order.id}`} className="bg-white/10 border border-white/15 px-3 py-1.5 rounded-full text-[11px] font-bold text-white uppercase">
+                              {order.location.postalCode}
+                            </span>
+                          </div>
                         </div>
                         
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -4659,6 +4626,157 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                 >
                   Complete Order
                 </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {inspectingPackageOrder && (
+          <div
+            className="fixed inset-0 z-[2000] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md"
+            onClick={() => setInspectingPackageOrderId(null)}
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96, y: 16 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 16 }}
+              transition={{ duration: 0.18 }}
+              onClick={(e) => e.stopPropagation()}
+              className="max-w-md w-full bg-[#141414] border border-white/10 rounded-3xl p-6 sm:p-7 shadow-2xl text-white flex flex-col max-h-[85vh]"
+            >
+              <div className="flex items-start justify-between gap-3 pb-4 border-b border-white/10">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 text-xs font-bold text-primary uppercase tracking-wider mb-1">
+                    <Info size={14} className="shrink-0" />
+                    <span>Package Contents · Order #{inspectingPackageOrder.id.slice(-6).toUpperCase()}</span>
+                  </div>
+                  <h3 className="text-lg font-black text-white leading-snug truncate">
+                    {inspectingPackageOrder.restaurantName || 'Restaurant Order'}
+                  </h3>
+                  <p className="text-xs text-white/55 font-medium mt-0.5 tabular-nums">
+                    For {inspectingPackageOrder.customerName} · {inspectingPackageOrder.items.reduce((sum, i) => sum + (i.quantity || 1), 0)} item{inspectingPackageOrder.items.reduce((sum, i) => sum + (i.quantity || 1), 0) === 1 ? '' : 's'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setInspectingPackageOrderId(null)}
+                  aria-label="Close package info"
+                  className="min-w-[44px] min-h-[44px] rounded-full text-white/50 hover:text-white hover:bg-white/10 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                >
+                  <X size={20} />
+                </button>
+              </div>
+
+              {(inspectingPackageOrder.specialInstructions || inspectingPackageOrder.allergiesAndSpecialRequests) && (
+                <div className="mt-4 bg-amber-500/10 border border-amber-500/30 p-3 rounded-2xl flex items-start gap-2.5 text-amber-300 text-xs font-semibold">
+                  <AlertCircle size={16} className="text-amber-400 shrink-0 mt-0.5" />
+                  <div>
+                    <span className="font-black uppercase tracking-wider block text-[10px] text-amber-400 mb-0.5">
+                      Special Request / Allergy Note
+                    </span>
+                    <span>{inspectingPackageOrder.specialInstructions || inspectingPackageOrder.allergiesAndSpecialRequests}</span>
+                  </div>
+                </div>
+              )}
+
+              <div className="mt-4 flex-1 overflow-y-auto pr-1 divide-y divide-white/10">
+                {inspectingPackageOrder.items.map((item, idx) => (
+                  <div key={`${item.productId || idx}-${idx}`} className="py-3 first:pt-1 last:pb-1">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <span className="text-sm font-black text-primary tabular-nums shrink-0">
+                          {item.quantity}x
+                        </span>
+                        <div className="min-w-0">
+                          <p className="text-sm font-bold text-white leading-snug">
+                            {item.name}
+                          </p>
+                          {item.optionsText && (
+                            <p className="text-xs text-white/60 mt-0.5 leading-relaxed">
+                              {item.optionsText}
+                            </p>
+                          )}
+                          {Array.isArray(item.selectedAddOns) && item.selectedAddOns.length > 0 && (
+                            <p className="text-xs text-white/60 mt-0.5 leading-relaxed">
+                              Add-ons: {item.selectedAddOns.join(', ')}
+                            </p>
+                          )}
+                          {Array.isArray(item.selectedExtras) && item.selectedExtras.length > 0 && (
+                            <p className="text-xs text-white/60 mt-0.5 leading-relaxed">
+                              Extras: {item.selectedExtras.map(ex => (ex.quantity && ex.quantity > 1 ? `${ex.quantity}x ${ex.name}` : ex.name)).join(', ')}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="pt-4 mt-4 border-t border-white/10 space-y-3">
+                {packageVerifyFeedback?.orderId === inspectingPackageOrder.id && (
+                  <div className="p-2.5 bg-red-500/15 border border-red-500/30 rounded-xl text-xs font-semibold text-red-300 flex items-center gap-2">
+                    <AlertCircle size={15} className="shrink-0" />
+                    <span>{packageVerifyFeedback.text}</span>
+                  </div>
+                )}
+
+                {inspectingPackageOrder.packageVerifiedByDriver && (
+                  <div className="p-3 bg-emerald-500/15 border border-emerald-500/35 rounded-2xl flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2 text-emerald-300 min-w-0">
+                      <CheckCircle2 size={18} className="shrink-0 text-emerald-400" />
+                      <div className="min-w-0">
+                        <p className="text-xs font-black uppercase tracking-wider">Package Verified</p>
+                        <p className="text-[11px] text-emerald-200/75 truncate">
+                          {inspectingPackageOrder.packageVerifiedByDriverName ? `By ${inspectingPackageOrder.packageVerifiedByDriverName}` : 'Confirmed'}
+                          {inspectingPackageOrder.packageVerifiedAt
+                            ? ` · ${new Date(inspectingPackageOrder.packageVerifiedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+                            : ''}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={verifyingPackageOrderId === inspectingPackageOrder.id}
+                      onClick={() => handleTogglePackageVerified(inspectingPackageOrder)}
+                      className="min-h-[36px] px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white/80 hover:text-white text-[11px] font-bold transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+                    >
+                      {verifyingPackageOrderId === inspectingPackageOrder.id ? 'Updating...' : 'Undo'}
+                    </button>
+                  </div>
+                )}
+
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setInspectingPackageOrderId(null)}
+                    className="min-h-[48px] px-5 py-3 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-bold uppercase tracking-wider transition-colors cursor-pointer"
+                  >
+                    Close
+                  </button>
+                  {!inspectingPackageOrder.packageVerifiedByDriver && (
+                    <button
+                      type="button"
+                      disabled={verifyingPackageOrderId === inspectingPackageOrder.id}
+                      onClick={() => handleTogglePackageVerified(inspectingPackageOrder)}
+                      className="flex-1 min-h-[48px] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 transition-all shadow-lg shadow-emerald-950/40 cursor-pointer whitespace-nowrap"
+                    >
+                      {verifyingPackageOrderId === inspectingPackageOrder.id ? (
+                        <>
+                          <Loader2 size={16} className="animate-spin" />
+                          <span>Saving...</span>
+                        </>
+                      ) : (
+                        <>
+                          <CheckCircle2 size={16} />
+                          <span>Confirm All Items Packed</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
               </div>
             </motion.div>
           </div>

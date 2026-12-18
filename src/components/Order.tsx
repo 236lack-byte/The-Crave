@@ -32,6 +32,7 @@ import {
   calculateDriverTipShare,
   calculatePlatformTipFee,
   calculateOrderDeliveryEarningsFromPricing,
+  calculateProgressiveDistanceExtraFee,
   calculateInHousePlatformDeliveryFee,
   calculateNetInHouseDeliveryPayout
 } from '../lib/payouts';
@@ -2987,7 +2988,7 @@ export default function Order() {
       if (osmDistance <= 3) {
         fee = baseFee;
       } else {
-        fee = baseFee + ((osmDistance - 3) * perKmRate);
+        fee = baseFee + calculateProgressiveDistanceExtraFee(osmDistance, perKmRate);
       }
     }
 
@@ -3485,6 +3486,9 @@ export default function Order() {
       paystackGatewayMode: resolvedGatewayMode,
       paystackDomain: resolvedDomain,
       paystackPublicKey: paystackPublicKey?.trim() ? `${paystackPublicKey.trim().slice(0, 12)}...` : '',
+      paystackFeePlatformAbsorbed: true,
+      paystackFeePlatformShareRatio: 1,
+      paystackFeeRestaurantShareRatio: 0,
       ...(customerPushToken ? { customerPushToken } : {}),
     };
 
@@ -8844,7 +8848,7 @@ const PaystackGateway = memo(({
         // Omit subaccount so 100% settles directly to platform account safely
       } else {
         baseConfig.subaccount = subaccountCode;
-        baseConfig.bearer = "account"; // Platform absorbs 65% of Paystack fee; collects restaurant's 35% share via transaction_charge
+        baseConfig.bearer = "account"; // Platform absorbs 100% of Paystack fee; restaurant pays 0%
         if (totalTransactionCharge > 0) {
           baseConfig.transaction_charge = Math.round(totalTransactionCharge * 100);
         }

@@ -50,7 +50,7 @@ export interface SarsComplianceStatus {
     deliveryFees5Percent: number;
     tipFees15Percent: number;
   };
-  paystackPlatformNetFeesDeducted?: number; // Platform's 65% net Paystack fee share
+  paystackPlatformNetFeesDeducted?: number; // Platform's net Paystack fee expense (100% absorbed going forward; 65% historical)
   vatThresholdAmount: number; // Mandatory R1,000,000
   voluntaryVatThreshold: number; // R50,000
   isVatRegistrationMandatory: boolean;

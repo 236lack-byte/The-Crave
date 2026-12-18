@@ -5,7 +5,7 @@ import { collection, query, onSnapshot, doc, updateDoc, deleteDoc, orderBy, addD
 import { Order, UserProfile, UserRole, DriverPayoutMode, FoodProduct, AuthorizedUser, BusinessSettings, BankDetails, SupportTicket, SupportTicketStatus, Restaurant, CancellationAlert, DuplicatePaymentAlert, RestaurantRefundLedgerEntry, CuisineOption, TeamChat, TransportRentalContractor, TransportRentalPayment, TransportRentalVehicleType, MenuExtraGroup, MenuPopUpExtra, DriverHq } from '../types';
 import { sendOrderReceipt } from '../services/emailService';
 import { formatCurrency, cn, getDistance, toDate, toISODate, isRestaurantOpen, calculateCommissionFeeAmount, calculatePriceWithCommission, getEffectiveCommissionPercentage, getExtraPricingWithTenPercentFee } from '../lib/utils';
-import { calculateDriverDue, calculateNetInHouseDeliveryPayout, calculateRestaurantPaystackFeeShare, resolveEffectiveDeliveryRates, DeliveryPricingConfig, buildDriverPayoutCycles, getOrderDeliveryTimestampMs, getPayoutCycleForTimestamp, isRealPlatformDeliveredOrder, filterOrdersByPayoutCycle, DriverPayoutCycle } from '../lib/payouts';
+import { calculateDriverDue, calculateNetInHouseDeliveryPayout, calculateProgressiveDistanceExtraFee, calculateOrderPaystackFeeSplit, resolveEffectiveDeliveryRates, DeliveryPricingConfig, buildDriverPayoutCycles, getOrderDeliveryTimestampMs, getPayoutCycleForTimestamp, isRealPlatformDeliveredOrder, filterOrdersByPayoutCycle, DriverPayoutCycle } from '../lib/payouts';
 import { completeOrderDeliveryWithCodSettlement } from '../utils/codSettlement';
 import { Truck, CheckCircle, Clock, MapPin, Phone, Users, Package, Settings, Search, ArrowLeft, ArrowRight, CreditCard, Navigation, User, Plus, Trash2, Edit2, Save, X, ShieldCheck, ShieldAlert, Key, Landmark, Bell, Volume2, MessageCircle, Loader2, Maximize2, ChevronDown, ChevronLeft, ChevronRight, Calendar, RotateCcw, BarChart3, HelpCircle, RefreshCw, Mail, Store, Upload, TriangleAlert, ImagePlus, Utensils, ExternalLink, Check, AlertCircle, Car, Building, FileText, Folder, Crown, Download, Sparkles, Server, Bike, ShoppingBag, LocateFixed, Eye, EyeOff, Gift } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
@@ -42,7 +42,7 @@ import {
 import { useNativeStatusBarPadding } from '../hooks/useNativeStatusBarPadding';
 import { compressImage, compressExistingFirestoreImages } from '../utils/imageCompressor';
 import { requestAdminPushNotificationPermission, playAdminAlertSound, notifyCustomersInRestaurantRadiusForApprovedBanner, notifyNearbyCustomersForApprovedBanner } from '../services/adminNotificationService';
-import { DEFAULT_ADMIN_DRIVE_FOLDER_ID, DEFAULT_ADMIN_DRIVE_FOLDER_URL } from '../constants';
+import { DEFAULT_ADMIN_DRIVE_FOLDER_ID, DEFAULT_ADMIN_DRIVE_FOLDER_URL, VISIBILITY_PERIMETER_OPTIONS, normalizeVisibilityPerimeterSelectValue } from '../constants';
 
 // Default built-in cuisines representation for matching defaults
 const DEFAULT_CUISINES: CuisineOption[] = [
@@ -2053,7 +2053,7 @@ export default function AdminDashboard() {
     const commRate = order.appliedCommissionPercentage !== undefined ? order.appliedCommissionPercentage : baseRate;
     const commFraction = commRate / 100;
     const isOnline = order.paymentMethod === 'online';
-    const paystackShare = isOnline ? calculateRestaurantPaystackFeeShare(order.totalAmount || 0) : 0;
+    const paystackShare = isOnline ? calculateOrderPaystackFeeSplit(order).restaurantShare : 0;
     const hasBatchDiscount = order.appliedCommissionPercentage !== undefined && order.appliedCommissionPercentage < baseRate;
     const serviceRenderedShare = hasTrackedOriginal
       ? (hasBatchDiscount
@@ -5862,7 +5862,7 @@ export default function AdminDashboard() {
                           <div className="text-right">
                             <div className="text-[10px] font-bold text-text-dim uppercase mb-0.5">Visibility Radius</div>
                             <select
-                              value={restaurant.visibilityPerimeter ?? 6}
+                              value={normalizeVisibilityPerimeterSelectValue(restaurant.visibilityPerimeter)}
                               onChange={async (e) => {
                                 const val = Number(e.target.value);
                                 try {
@@ -5874,10 +5874,9 @@ export default function AdminDashboard() {
                               }}
                               className="text-xs font-bold text-stone-700 bg-stone-50 border border-stone-200 rounded px-1.5 py-0.5 outline-none cursor-pointer hover:border-primary focus:ring-1 focus:ring-primary"
                             >
-                              <option value={999999}>Global (Worldwide)</option>
-                              <option value={6}>&lt; or = 6km visibility</option>
-                              <option value={4.5}>&lt; or = 4,5 km visibility</option>
-                              <option value={3}>&lt; or =3 km visibility</option>
+                              {VISIBILITY_PERIMETER_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>{opt.label}</option>
+                              ))}
                             </select>
                           </div>
                           <div className="text-right">
@@ -6182,7 +6181,7 @@ export default function AdminDashboard() {
                                         <div className="flex items-center gap-1">
                                           <span className="font-semibold text-stone-500">Visibility:</span>
                                           <select
-                                            value={outlet.visibilityPerimeter ?? 6}
+                                            value={normalizeVisibilityPerimeterSelectValue(outlet.visibilityPerimeter)}
                                             onChange={async (e) => {
                                               const val = Number(e.target.value);
                                               try {
@@ -6194,10 +6193,9 @@ export default function AdminDashboard() {
                                             }}
                                             className="text-[10px] font-bold text-stone-700 bg-stone-50 border border-stone-200 rounded px-1.5 py-0.5 outline-none cursor-pointer hover:border-primary focus:ring-1 focus:ring-primary"
                                           >
-                                            <option value={999999}>Global (Worldwide)</option>
-                                            <option value={6}>&lt; or = 6km visibility</option>
-                                            <option value={4.5}>&lt; or = 4,5 km visibility</option>
-                                            <option value={3}>&lt; or =3 km visibility</option>
+                                            {VISIBILITY_PERIMETER_OPTIONS.map((opt) => (
+                                              <option key={opt.value} value={opt.value}>{opt.label}</option>
+                                            ))}
                                           </select>
                                         </div>
                                         {outlet.paystackSubaccountCode ? (
@@ -11334,7 +11332,7 @@ function RestaurantEditor({
     paystackSubaccountAccountName: initialData?.paystackSubaccountAccountName,
     paystackSubaccountCheckedAt: initialData?.paystackSubaccountCheckedAt,
     commissionPercentage: initialData ? getEffectiveCommissionPercentage(initialData as Restaurant) : 7,
-    visibilityPerimeter: initialData?.visibilityPerimeter ?? 6,
+    visibilityPerimeter: normalizeVisibilityPerimeterSelectValue(initialData?.visibilityPerimeter),
     isBatchingDisabled: initialData?.isBatchingDisabled ?? false,
     pendingTakebackAmount: initialData?.pendingTakebackAmount ?? 0,
     penaltyDebt: initialData?.penaltyDebt ?? 0,
@@ -11814,14 +11812,13 @@ function RestaurantEditor({
           <div>
             <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Visibility Perimeter</label>
             <select 
-              value={formData.visibilityPerimeter ?? 6}
+              value={normalizeVisibilityPerimeterSelectValue(formData.visibilityPerimeter)}
               onChange={e => setFormData({ ...formData, visibilityPerimeter: Number(e.target.value) })}
               className="w-full px-3 py-2 rounded-lg border border-border-custom focus:ring-2 focus:ring-primary/20 outline-none text-xs font-bold bg-white"
             >
-              <option value={999999}>Global (Worldwide)</option>
-              <option value={6}>&lt; or = 6km visibility</option>
-              <option value={4.5}>&lt; or = 4,5 km visibility</option>
-              <option value={3}>&lt; or =3 km visibility</option>
+              {VISIBILITY_PERIMETER_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>{opt.label}</option>
+              ))}
             </select>
             <p className="text-[9px] text-text-dim mt-0.5">Limits customer visibility distance, or choose Global to allow customers anywhere in the world to view and order for in-store collection.</p>
           </div>
@@ -12080,7 +12077,34 @@ function BankDetailsEditor({
               className="w-full px-4 py-2 rounded-xl border border-border-custom bg-white text-stone-950 focus:ring-2 focus:ring-primary/20 outline-none"
               placeholder="e.g. 8 (For every extra km)"
             />
-            <p className="text-[10px] text-text-dim mt-1">Formula: Base Fee + ((Distance - 3) * Rate/KM) for distance &gt; 3km.</p>
+            <p className="text-[10px] text-text-dim mt-1">
+              3–8 km: R{(Number(deliveryPerKmRate) || 0).toFixed(2)}/km · 8–15 km: R{((Number(deliveryPerKmRate) || 0) + 1).toFixed(2)}/km (+R1) · &gt;15 km: R{((Number(deliveryPerKmRate) || 0) + 2).toFixed(2)}/km (+R2).
+            </p>
+          </div>
+        </div>
+
+        <div className="mb-6 p-3.5 rounded-xl bg-stone-50 border border-stone-200 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs tabular-nums">
+          <div>
+            <div className="text-[10px] font-bold text-text-dim uppercase">≤ 3 km</div>
+            <div className="font-bold text-stone-900">{formatCurrency(Number(deliveryBaseFee) || 0)}</div>
+          </div>
+          <div>
+            <div className="text-[10px] font-bold text-text-dim uppercase">8 km</div>
+            <div className="font-bold text-stone-900">
+              {formatCurrency((Number(deliveryBaseFee) || 0) + calculateProgressiveDistanceExtraFee(8, Number(deliveryPerKmRate) || 0))}
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px] font-bold text-text-dim uppercase">15 km (+R1/km)</div>
+            <div className="font-bold text-stone-900">
+              {formatCurrency((Number(deliveryBaseFee) || 0) + calculateProgressiveDistanceExtraFee(15, Number(deliveryPerKmRate) || 0))}
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px] font-bold text-text-dim uppercase">21 km (+R2/km)</div>
+            <div className="font-bold text-stone-900">
+              {formatCurrency((Number(deliveryBaseFee) || 0) + calculateProgressiveDistanceExtraFee(21, Number(deliveryPerKmRate) || 0))}
+            </div>
           </div>
         </div>
 
@@ -12386,7 +12410,7 @@ export function FranchiseOutletEditor({
   const [commissionPercentage, setCommissionPercentage] = useState(
     initialData ? getEffectiveCommissionPercentage(initialData as Restaurant) : 7
   );
-  const [visibilityPerimeter, setVisibilityPerimeter] = useState<number>(initialData?.visibilityPerimeter ?? 6);
+  const [visibilityPerimeter, setVisibilityPerimeter] = useState<number>(normalizeVisibilityPerimeterSelectValue(initialData?.visibilityPerimeter));
   const [isBatchingDisabled, setIsBatchingDisabled] = useState<boolean>(initialData?.isBatchingDisabled ?? false);
   const [address, setAddress] = useState(initialData?.address || '');
   const [lat, setLat] = useState<number>(initialData?.lat || 0);
@@ -12492,14 +12516,13 @@ export function FranchiseOutletEditor({
         <div>
           <label className="block text-[10px] font-bold text-text-dim uppercase mb-1">Visibility Perimeter</label>
           <select 
-            value={visibilityPerimeter}
+            value={normalizeVisibilityPerimeterSelectValue(visibilityPerimeter)}
             onChange={e => setVisibilityPerimeter(Number(e.target.value))}
             className="w-full px-3 py-2 rounded-lg border border-border-custom focus:ring-2 focus:ring-primary/20 outline-none bg-white text-xs font-bold"
           >
-            <option value={999999}>Global (Worldwide)</option>
-            <option value={6}>&lt; or = 6km visibility</option>
-            <option value={4.5}>&lt; or = 4,5 km visibility</option>
-            <option value={3}>&lt; or =3 km visibility</option>
+            {VISIBILITY_PERIMETER_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>{opt.label}</option>
+            ))}
           </select>
           <p className="text-[9px] text-text-dim mt-0.5">Limits customer visibility distance, or Global for worldwide visibility and in-store pickup.</p>
         </div>

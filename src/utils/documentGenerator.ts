@@ -140,7 +140,7 @@ export const PROPOSALS: Record<'driver' | 'merchant' | 'franchise', ProposalCont
           "Unified Merchant Commission Tiers: Basic Tier (7% Commission, 2 free ad banners/mo), Silver Tier (8% Commission, 4 free ad banners/mo), Gold Tier (9% Commission, 10 free ad banners/mo), and Owner Special Tier (5.0%–6.9% custom rate, 2 free ad banners/mo). Paid menu Extras & Add-ons carry a flat 10% platform markup.",
           "Unified Customer Service Fee & Full Delivery Fees: Customers pay R2.70 on food subtotals under R50.00 or R3.00 on subtotals of R50.00+ plus full Owner-configured delivery fees (no customer delivery or batch discounts).",
           "In-House Drivers & Bicycle Fallback: Kitchens using In-House Drivers pay 0% platform cut on delivery fees of R10.00 or less, and 5% only on delivery fees exceeding R10.00. Bicycle-only kitchens exceeding 3.0 km automatically escalate to the platform courier fleet.",
-          "65/35 Payment Gateway Sharing: Paystack gateway fees (2.0% + R0 + 15% VAT on Ozow/Capitec EFT) are split 65% Platform and 35% Restaurant across all tiers."
+          "100% Platform-Absorbed Payment Gateway Fees: Paystack gateway fees (2.0% + R0 + 15% VAT on Ozow/Capitec EFT) are 100% absorbed by The Crave platform across all tiers (0% charged to Restaurants)."
         ],
         table: {
           headers: ["Merchant Tier", "Commission (On Top)", "Free Ad Banners", "Customer Delivery Pricing", "Service Fee"],
@@ -160,7 +160,7 @@ export const PROPOSALS: Record<'driver' | 'merchant' | 'franchise', ProposalCont
         ],
         bullets: [
           "1. Gold & Silver Priority Visibility: Higher tiers unlock prime marketplace placement and up to 10 free promotional ad banners per month.",
-          "2. Preserved Menu Margins: Because commissions (5%–9% and 10% Extras) are added on top of your original menu prices, your kitchen retains its full original food value minus only its 35% share of Paystack processing fees.",
+          "2. Preserved Menu Margins: Because commissions (5%–9% and 10% Extras) are added on top of your original menu prices and The Crave absorbs 100% of Paystack processing fees, your kitchen retains 100% of its original food value.",
           "3. Paystack Subaccount Split & Duplicate Charge Protection: Food earnings route directly to your Paystack subaccount. If a customer intentionally or accidentally double-pays via late bank approvals and requests a duplicate refund, the platform logs a merchant subaccount ledger adjustment (`pendingRefundDebt`) so neither the merchant nor platform suffers net losses.",
           "4. Independent SARS Tax Compliance: Each restaurant declares its own food sales revenue to SARS; The Crave acts solely as marketplace agent and declares only its commission, service fee, and logistics fee shares (5% cut + R5/order batched base retention)."
         ],
@@ -169,7 +169,7 @@ export const PROPOSALS: Record<'driver' | 'merchant' | 'franchise', ProposalCont
           rows: [
             ["Original Menu Food Value", "0% (Pass-through)", "100% to Merchant Subaccount", "Declared on Merchant SARS Return"],
             ["Commission Markup (5%-9% / 10% Extras)", "100% Platform Revenue", "Added on top of menu", "Declared on Platform SARS Return"],
-            ["Paystack Gateway Fee (2% + VAT)", "65% Absorbed by Platform", "35% Deducted from Subaccount", "0% charged to Drivers"],
+            ["Paystack Gateway Fee (2% + VAT)", "100% Absorbed by Platform", "0% Deducted from Subaccount", "0% charged to Restaurants & Drivers"],
             ["In-House Delivery Fee", "0% (<=R10) / 5% (>R10)", "100% (<=R10) / 95% (>R10)", "Direct merchant delivery payout"]
           ]
         }
@@ -223,7 +223,7 @@ export const PROPOSALS: Record<'driver' | 'merchant' | 'franchise', ProposalCont
           "Headquarters Master Portal: Centralized dashboard to broadcast menu updates, promotional pricing, and brand standards across all outlets simultaneously.",
           "Individual Branch Portals: Store-level access for live order fulfillment, branch-specific prep time adjustments, and local staff management.",
           "Franchise Simulation & Audit Controls: Enterprise admins can switch into any outlet portal with 1-click to inspect real-time metrics, order queues, and performance.",
-          "Unified Corporate Commission & Service Fees: Negotiated corporate commission rates (5.0%–6.9% Owner Special or 7%–9% Standard Tiers + 10% Extras) paired with unified R2.70 (<R50) / R3.00 (>=R50) customer service fees and 65/35 Paystack fee sharing."
+          "Unified Corporate Commission & Service Fees: Negotiated corporate commission rates (5.0%–6.9% Owner Special or 7%–9% Standard Tiers + 10% Extras) paired with unified R2.70 (<R50) / R3.00 (>=R50) customer service fees and 100% platform-absorbed Paystack fees."
         ],
         table: {
           headers: ["Feature Module", "Enterprise Scope", "Operational Impact"],
@@ -231,7 +231,7 @@ export const PROPOSALS: Record<'driver' | 'merchant' | 'franchise', ProposalCont
             ["Master HQ Portal", "All Outlets Network", "1-Click menu & price synchronization"],
             ["Branch Portals", "Individual Store Locations", "Autonomous kitchen order execution"],
             ["Corporate Commission", "5.0% - 9.0% (+10% Extras)", "Commission added on top of original menu prices"],
-            ["Paystack Subaccounts", "Per-Branch Direct Splits", "Automated 65/35 fee split & SARS agency separation"]
+            ["Paystack Subaccounts", "Per-Branch Direct Splits", "100% platform-absorbed gateway fees & SARS agency separation"]
           ]
         }
       },
@@ -243,7 +243,7 @@ export const PROPOSALS: Record<'driver' | 'merchant' | 'franchise', ProposalCont
         ],
         bullets: [
           "1. Unified Transparent Pricing: Customers pay unified R2.70 (<R50) / R3.00 (>=R50) service fees and full delivery fees across all franchise outlets with zero promotional or batch delivery fee discounts.",
-          "2. 65% Platform / 35% Branch Paystack Split: Every branch pays only 35% of Paystack gateway costs (2.0% + VAT on Ozow/Capitec) while Drivers pay 0%.",
+          "2. 100% Platform-Absorbed Paystack Fees: Every branch pays 0% of Paystack gateway costs (2.0% + VAT on Ozow/Capitec) and Drivers also pay 0%.",
           "3. Duplicate Charge & Ledger Protection: Automated 60-second late Paystack webhook verification detects multi-charge duplicates and safeguards branch settlements via transparent `pendingRefundDebt` ledger offsets when duplicates are refunded.",
           "4. Consolidated Agency Tax Reporting: Branch food settlements are strictly separated from platform fees so both Franchise HQ and The Crave file clean, accurate SARS VAT & Income Tax returns."
         ],
@@ -294,7 +294,7 @@ export const ADMIN_BUSINESS_PLAN = {
       heading: "1. Executive Summary & Company Profile",
       content: [
         "The Crave is a fee-only food delivery marketplace and logistics coordination platform operating in South Africa. The platform connects diners with local restaurants, dark kitchens, informal eateries, and franchise chains through an independent contractor courier fleet.",
-        "By combining unified merchant commission tiers added on top of original menu prices (7% Basic, 8% Silver, 9% Gold, 5%–6.9% Owner Special, plus 10% Extras), unified customer service fees (R2.70 < R50 / R3.00 >= R50), a 5% platform logistics fee on delivery (95% retained by drivers), a 15% tip processing fee (85% to drivers), and 65% platform / 35% restaurant Paystack fee sharing, The Crave eliminates legacy 25%–35% aggregator commissions while maintaining high-margin platform sustainability."
+        "By combining unified merchant commission tiers added on top of original menu prices (7% Basic, 8% Silver, 9% Gold, 5%–6.9% Owner Special, plus 10% Extras), unified customer service fees (R2.70 < R50 / R3.00 >= R50), a 5% platform logistics fee on delivery (95% retained by drivers), a 15% tip processing fee (85% to drivers), and 100% platform-absorbed Paystack processing fees (0% deducted from merchants or drivers), The Crave eliminates legacy 25%–35% aggregator commissions while maintaining high-margin platform sustainability."
       ]
     },
     {
@@ -304,7 +304,7 @@ export const ADMIN_BUSINESS_PLAN = {
       ],
       bullets: [
         "Consumers (Diners): Pay transparent R2.70 / R3.00 service fees and full Owner-configured delivery fees without hidden menu cuts or discount timers.",
-        "Merchants (Restaurants, Franchises & Informal Kitchens): Retain 100% of original menu value (less 35% Paystack fee share on online orders) across unified 5%–9% tiers (+10% Extras) via direct Paystack subaccount settlements.",
+        "Merchants (Restaurants, Franchises & Informal Kitchens): Retain 100% of original menu value (0% Paystack fee deducted) across unified 5%–9% tiers (+10% Extras) via direct Paystack subaccount settlements.",
         "Couriers (Independent Contractors - SARS 3616): Earn 95% of Owner-configured single-order delivery fees (or 95% of a R20.00/order batched base fee + extra distance pay, with the R5.00 base difference going to the platform) and 85% of customer tips with 0% Paystack fee deductions and weekly Thursday cutoff / Friday Capitec EFT payouts."
       ]
     },
@@ -356,8 +356,8 @@ export const ADMIN_BUSINESS_PLAN = {
           ["5% Cut on R25.00 Delivery Fee (Single)", "R 1.25", "Platform Earned Revenue (95% / R23.75 to Driver; Batched: R6.00 to Platform / R19.00 to Driver)"],
           ["15% Cut on R10.00 Customer Tip", "R 1.50", "Platform Earned Revenue (85% / R8.50 to Driver #2010)"],
           ["Total Platform Earned Revenue", "R 17.75", "100% Basis for R1M VAT Threshold & Corp Tax"],
-          ["Platform 65% Paystack Fee Share", "-R 2.99", "Deductible Gateway Expense (35% / R1.61 Merchant Share)"],
-          ["Net Platform Contribution / Order", "R 14.76", "83.2% Net Platform Fee Margin"]
+          ["Platform 100% Paystack Fee Cost", "-R 4.60", "Deductible Gateway Expense (0% Merchant / 0% Driver)"],
+          ["Net Platform Contribution / Order", "R 13.15", "74.1% Net Platform Fee Margin"]
         ]
       }
     },

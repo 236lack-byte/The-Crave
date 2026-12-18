@@ -456,6 +456,21 @@ if (typeof window !== 'undefined') {
   }
 }
 
+export function isMobileAppWebView(): boolean {
+  if (typeof window === 'undefined') return false;
+  const win = window as any;
+  const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '') : '';
+  return Boolean(
+    win.ReactNativeWebView ||
+    win.NATIVE_STATUS_BAR_PADDING !== undefined ||
+    document.documentElement.classList.contains('in-react-native-webview') ||
+    document.documentElement.classList.contains('in-expo-webview') ||
+    /(iPhone|iPod|iPad).*AppleWebKit(?!.*Safari)/i.test(ua) ||
+    ua.includes('wv') ||
+    ua.includes('Expo')
+  );
+}
+
 /**
  * Synchronously checks if this client device has a previously authenticated session.
  * Used to immediately show the "Welcome Back" screen instead of flashing the landing page.
@@ -605,14 +620,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       authReadyRef.current = true;
       setAuthReady(true);
 
-      const isWebView = typeof window !== 'undefined' && Boolean((window as any).ReactNativeWebView);
+      const isWebView = isMobileAppWebView();
       const needsGrace = !auth.currentUser && isWebView && hasPreviousLoginSession();
       if (needsGrace) {
         graceTimer = setTimeout(() => {
           if (!active) return;
           graceDoneRef.current = true;
           setGraceDone(true);
-        }, 700);
+        }, 2500);
       } else {
         graceDoneRef.current = true;
         setGraceDone(true);
@@ -622,6 +637,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
       if (!active) return;
       if (firebaseUser) {
+        if (graceTimer) {
+          clearTimeout(graceTimer);
+          graceTimer = undefined;
+        }
+        graceDoneRef.current = true;
+        setGraceDone(true);
         setProfileLoading(true);
         setUser(firebaseUser);
         try {
@@ -679,7 +700,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     async function fetchProfile() {
       if (!user) {
         setProfileLoading(false);
-        if (authReadyRef.current && nativeAuthInFlightCount === 0) {
+        if (authReadyRef.current && graceDoneRef.current && nativeAuthInFlightCount === 0) {
           setLoading(false);
           setAuthChecking(false);
         }
@@ -1114,6 +1135,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // Handle credentials or tokens dispatched back from the Expo / React Native WebView layer
   useEffect(() => {
     const handleNativeMessage = async (event: any) => {
+      let handledAuthMessage = false;
       try {
         let payload = event.data;
         if (typeof payload === 'string') {
@@ -1128,6 +1150,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (payload.type === 'GOOGLE_SIGN_IN_CREDENTIAL' || payload.type === 'GOOGLE_ID_TOKEN') {
           const idToken = payload.idToken || payload.token;
           if (idToken) {
+            handledAuthMessage = true;
             beginNativeAuth();
             setLoading(true);
             try {
@@ -1140,6 +1163,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         } else if (payload.type === 'APPLE_SIGN_IN_CREDENTIAL' || payload.type === 'APPLE_ID_TOKEN') {
           const idToken = payload.identityToken || payload.idToken || payload.token;
           if (idToken && typeof window.handleNativeAppleLogin === 'function') {
+            handledAuthMessage = true;
             beginNativeAuth();
             setLoading(true);
             try {
@@ -1151,6 +1175,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         } else if (payload.type === 'FIREBASE_AUTH_TOKEN' || payload.type === 'CUSTOM_TOKEN') {
           const token = payload.token || payload.customToken;
           if (token) {
+            handledAuthMessage = true;
             beginNativeAuth();
             setLoading(true);
             try {
@@ -1163,11 +1188,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       } catch (err) {
         console.error('Error handling native auth message:', err);
       } finally {
-        if (nativeAuthInFlightCount === 0 && authReadyRef.current) {
+        if (
+          handledAuthMessage &&
+          nativeAuthInFlightCount === 0 &&
+          authReadyRef.current &&
+          graceDoneRef.current &&
+          !auth.currentUser
+        ) {
           setLoading(false);
           setAuthChecking(false);
         }
-        googleSignInLockRef.current = false;
+        if (handledAuthMessage) {
+          googleSignInLockRef.current = false;
+        }
       }
     };
 
@@ -1522,8 +1555,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     !isOwner
   );
 
-  const contextLoading = loading || profileLoading || nativeAuthBusy || !authReady;
-  const contextAuthChecking = authChecking || nativeAuthBusy || !authReady || (Boolean(user) && profileLoading);
+  const contextLoading = loading || profileLoading || nativeAuthBusy || !authReady || !graceDone;
+  const contextAuthChecking = authChecking || nativeAuthBusy || !authReady || !graceDone || (Boolean(user) && profileLoading);
 
   return (
     <AuthContext.Provider value={{ 

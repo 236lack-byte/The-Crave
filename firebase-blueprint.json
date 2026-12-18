@@ -61,7 +61,22 @@
               "name": { "type": "string" },
               "quantity": { "type": "number" },
               "price": { "type": "number" },
-              "originalPrice": { "type": "number" }
+              "originalPrice": { "type": "number" },
+              "optionsText": { "type": "string" },
+              "selectedAddOns": { "type": "array", "items": { "type": "string" } },
+              "selectedExtras": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "name": { "type": "string" },
+                    "price": { "type": "number" },
+                    "originalPrice": { "type": "number" },
+                    "quantity": { "type": "number" },
+                    "isAdultOnly": { "type": "boolean" }
+                  }
+                }
+              }
             }
           }
         },
@@ -91,6 +106,9 @@
         "allergiesAndSpecialRequests": { "type": "string" },
         "deliveredAt": { "type": "string", "format": "date-time" },
         "paystackReference": { "type": "string" },
+        "paystackFeePlatformAbsorbed": { "type": "boolean" },
+        "paystackFeePlatformShareRatio": { "type": "number" },
+        "paystackFeeRestaurantShareRatio": { "type": "number" },
         "driverId": { "type": "string" },
         "driverHqId": { "type": "string" },
         "driverHqName": { "type": "string" },
@@ -128,7 +146,11 @@
         "lastOrderMessageAt": { "type": "string", "format": "date-time" },
         "customerDismissedMessageAt": { "type": "string", "format": "date-time" },
         "unreadForCustomerCount": { "type": "number" },
-        "unreadForRestaurantCount": { "type": "number" }
+        "unreadForRestaurantCount": { "type": "number" },
+        "packageVerifiedByDriver": { "type": "boolean" },
+        "packageVerifiedAt": { "type": "string", "format": "date-time" },
+        "packageVerifiedByDriverId": { "type": "string" },
+        "packageVerifiedByDriverName": { "type": "string" }
       },
       "required": ["customerId", "items", "totalAmount", "paymentMethod", "status", "location", "createdAt", "restaurantId"]
     },

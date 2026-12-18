@@ -21,7 +21,7 @@ import {
 import { OperatingSchedule, OperatingHours, Order, OrderMessage, Restaurant, RestaurantMenu, FoodProduct, AuthorizedUser, MenuAddOnGroup, MenuExtraGroup, MenuExtraItem, MenuPopUpExtra, InHouseDriver, VehicleType, TransportRentalContractor, TransportRentalPayment } from '../types';
 import { findAndQueueDrivers, moveToNextDriver, escalateHqOfferAtOneMinute, normalizeVehicleType, getEffectiveDeliveryDistanceKm, getHaversineDistance, NormalizedVehicleType } from '../utils/assignment';
 import { isRestaurantOpen, getRestaurantOperatingStatus, DEFAULT_OPERATING_SCHEDULE, hasConfiguredOperatingSchedule, formatCurrency, cn, toISODate, getSaleInfo, calculateCommissionFeeAmount, calculatePriceWithCommission, getEffectiveCommissionPercentage, getMenuPageAvailability, MENU_WEEKDAYS, normalizeAvailableDays, formatMenuDaysSummary, EXTRAS_COMMISSION_PERCENTAGE, getExtraPricingWithTenPercentFee } from '../lib/utils';
-import { calculatePaystackFee, calculatePlatformPaystackFeeShare, calculateRestaurantPaystackFeeShare, calculateDriverTipShare, calculateInHousePlatformDeliveryFee, calculateNetInHouseDeliveryPayout } from '../lib/payouts';
+import { calculateOrderPaystackFeeSplit, calculateDriverTipShare, calculateInHousePlatformDeliveryFee, calculateNetInHouseDeliveryPayout } from '../lib/payouts';
 import { calculateOrderServiceFee, getEffectiveVisibilityCommission } from '../utils/restaurantUtils';
 import { playOrderAlarm, stopOrderAlarm } from '../lib/sound';
 import { notifyAdminsForPendingBanner } from '../services/adminNotificationService';
@@ -1645,7 +1645,7 @@ export default function RestaurantPortal() {
         Number.isFinite(locUpdatedMs) ? locUpdatedMs : 0
       );
       if (d.trackingActive === false) continue;
-      if (latestMs > 0 && Date.now() - latestMs > 1800000) continue;
+      void latestMs;
 
       const hasCoords = typeof d.lat === 'number' && typeof d.lng === 'number' && !isNaN(d.lat) && !isNaN(d.lng) && d.lat !== 0 && d.lng !== 0;
       const distKm = hasRestCoords && hasCoords
@@ -3937,7 +3937,7 @@ export default function RestaurantPortal() {
                         const baseRate = getEffectiveCommissionPercentage(restaurant);
                         const commRate = o.appliedCommissionPercentage !== undefined ? o.appliedCommissionPercentage : baseRate;
                         const commFraction = commRate / 100;
-                        const paystackShare = o.paymentMethod === 'online' ? calculateRestaurantPaystackFeeShare(o.totalAmount) : 0;
+                        const paystackShare = o.paymentMethod === 'online' ? calculateOrderPaystackFeeSplit(o).restaurantShare : 0;
                         const hasBatchDiscount = o.appliedCommissionPercentage !== undefined && o.appliedCommissionPercentage < baseRate;
                         const restShare = hasOrig
                           ? (hasBatchDiscount ? ((sub - (origSub * commFraction)) - paystackShare) : (origSub - paystackShare))
@@ -4644,9 +4644,12 @@ export default function RestaurantPortal() {
                               const commRate = order.appliedCommissionPercentage !== undefined ? order.appliedCommissionPercentage : baseRate;
                               const commFraction = commRate / 100;
                               const isOnline = order.paymentMethod === 'online';
-                              const totalPaystack = isOnline ? calculatePaystackFee(order.totalAmount) : 0;
-                              const platformPaystackShare = isOnline ? calculatePlatformPaystackFeeShare(order.totalAmount) : 0;
-                              const paystackShare = isOnline ? calculateRestaurantPaystackFeeShare(order.totalAmount) : 0;
+                              const feeSplit = isOnline ? calculateOrderPaystackFeeSplit(order) : null;
+                              const totalPaystack = feeSplit ? feeSplit.totalFee : 0;
+                              const platformPaystackShare = feeSplit ? feeSplit.platformShare : 0;
+                              const paystackShare = feeSplit ? feeSplit.restaurantShare : 0;
+                              const platformFeePctLabel = feeSplit ? Math.round(feeSplit.platformRatio * 100) : 100;
+                              const restaurantFeePctLabel = feeSplit ? Math.round(feeSplit.restaurantRatio * 100) : 0;
                               const hasBatchDiscount = order.appliedCommissionPercentage !== undefined && order.appliedCommissionPercentage < baseRate;
                               const serviceRenderedShare = hasTrackedOriginal
                                 ? (hasBatchDiscount
@@ -4705,12 +4708,12 @@ export default function RestaurantPortal() {
                                         <span className="font-bold">{formatCurrency(totalPaystack)}</span>
                                       </div>
                                       <div className="flex justify-between items-center text-xs text-white/60">
-                                        <span>Platform Share of Fee (65%):</span>
+                                        <span>Platform Share of Fee ({platformFeePctLabel}%):</span>
                                         <span className="font-bold">{formatCurrency(platformPaystackShare)}</span>
                                       </div>
-                                      <div className="flex justify-between items-center text-xs text-red-400">
-                                        <span>Your Share of Fee (35%):</span>
-                                        <span className="font-bold">-{formatCurrency(paystackShare)}</span>
+                                      <div className={cn("flex justify-between items-center text-xs", paystackShare > 0 ? "text-red-400" : "text-emerald-400")}>
+                                        <span>Your Share of Fee ({restaurantFeePctLabel}%):</span>
+                                        <span className="font-bold">{paystackShare > 0 ? `-${formatCurrency(paystackShare)}` : 'R0.00 (Platform Absorbed)'}</span>
                                       </div>
                                     </>
                                   )}
@@ -7468,7 +7471,7 @@ export default function RestaurantPortal() {
                         <h3 className="text-lg font-black text-white">Commission &amp; Gateway Configuration</h3>
                       </div>
                       <p className="text-xs text-white/40 uppercase tracking-wider font-bold">
-                        Unified 7.0% - 9.0% Commission Rate added on top of your original menu price and paid to the platform at checkout (never to your subaccount). Customer service fee is R2.70 on orders under R50 and R3.00 on orders R50+. {restaurant?.hasInHouseDrivers || isInformalSpot ? 'In-house delivery fees over R10 carry a 5% platform fee collected at checkout. ' : ''}Paystack card fees are split 65% platform / 35% restaurant.
+                        Unified 7.0% - 9.0% Commission Rate added on top of your original menu price and paid to the platform at checkout (never to your subaccount). Customer service fee is R2.70 on orders under R50 and R3.00 on orders R50+. {restaurant?.hasInHouseDrivers || isInformalSpot ? 'In-house delivery fees over R10 carry a 5% platform fee collected at checkout. ' : ''}Paystack card processing fees are 100% absorbed by The Crave platform (0% deducted from restaurants).
                       </p>
 
                       {currentCommissionRate < 7 && (
@@ -7640,7 +7643,7 @@ export default function RestaurantPortal() {
                         <h3 className="text-lg font-black text-white">Promotional Ad Banners</h3>
                       </div>
                       <p className="text-xs text-white/40 uppercase tracking-wider font-bold">
-                        Upload custom promotional ad banners for your restaurant. Approved banners will appear to customers within 6km.
+                        Upload custom promotional ad banners for your restaurant. Approved banners will appear to customers within {(restaurant?.visibilityPerimeter ?? 6) >= 99999 ? 'global visibility' : `${restaurant?.visibilityPerimeter ?? 6}km`}.
                       </p>
 
                       {/* Outlet Monthly Free Allowance Badge Banner */}

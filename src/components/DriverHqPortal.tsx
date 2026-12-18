@@ -39,8 +39,9 @@ import { formatCurrency, cn } from '../lib/utils';
 import { playOrderAlarm, stopOrderAlarm } from '../lib/sound';
 import { getMapTileConfig } from '../utils/mapConfig';
 import { isValidCoordinates } from '../utils/locationService';
-import { MapContainer, TileLayer, Marker, Popup, useMap } from 'react-leaflet';
+import { MapContainer, TileLayer, Marker, Popup, Polyline, useMap } from 'react-leaflet';
 import L from 'leaflet';
+import SmoothDriverMarker from './SmoothDriverMarker';
 import {
   Truck,
   MapPin,
@@ -80,7 +81,11 @@ type HqTab = 'requests' | 'map' | 'drivers' | 'earnings' | 'bank';
 
 const MAP_DEFAULT_CENTER: [number, number] = [-26.2041, 28.0473];
 
-const createFleetDriverIcon = (status: 'online_idle' | 'online_busy' | 'offline', labelInitials: string) => {
+const createFleetDriverIcon = (
+  status: 'online_idle' | 'online_busy' | 'offline',
+  labelInitials: string,
+  isMoving = false
+) => {
   const bg =
     status === 'online_busy'
       ? '#f58220'
@@ -89,16 +94,18 @@ const createFleetDriverIcon = (status: 'online_idle' | 'online_busy' | 'offline'
         : '#64748b';
   const ring =
     status === 'online_busy'
-      ? 'rgba(245, 130, 32, 0.35)'
+      ? 'rgba(245, 130, 32, 0.38)'
       : status === 'online_idle'
-        ? 'rgba(16, 185, 129, 0.35)'
+        ? isMoving
+          ? 'rgba(16, 185, 129, 0.48)'
+          : 'rgba(16, 185, 129, 0.25)'
         : 'rgba(100, 116, 139, 0.2)';
 
   return L.divIcon({
     className: 'custom-div-icon',
-    html: `<div style="background:${bg};color:#fff;width:36px;height:36px;border-radius:9999px;border:3px solid #fff;box-shadow:0 0 0 6px ${ring},0 4px 12px rgba(0,0,0,0.45);display:flex;align-items:center;justify-content:center;font-weight:900;font-size:11px;letter-spacing:0.03em;">${labelInitials}</div>`,
-    iconSize: [36, 36],
-    iconAnchor: [18, 18]
+    html: `<div style="background:${bg};color:#fff;width:38px;height:38px;border-radius:9999px;border:3px solid #fff;box-shadow:0 0 0 ${isMoving ? '7px' : '5px'} ${ring},0 4px 12px rgba(0,0,0,0.45);display:flex;align-items:center;justify-content:center;font-weight:900;font-size:11px;letter-spacing:0.03em;">${labelInitials}</div>`,
+    iconSize: [38, 38],
+    iconAnchor: [19, 19]
   });
 };
 
@@ -109,13 +116,61 @@ const hqPickupPinIcon = L.divIcon({
   iconAnchor: [15, 15]
 });
 
-function HqMapAutoFocus({ focusPos }: { focusPos: [number, number] | null }) {
+const hqCustomerPinIcon = L.divIcon({
+  className: 'custom-div-icon',
+  html: `<div style="background-color:#ef4444;color:white;width:28px;height:28px;border-radius:9999px;display:flex;align-items:center;justify-content:center;border:2px solid white;box-shadow:0 4px 10px rgba(0,0,0,0.45);font-weight:900;font-size:11px;">C</div>`,
+  iconSize: [28, 28],
+  iconAnchor: [14, 14]
+});
+
+function HqMapAutoFocus({
+  focusPos,
+  focusNonce,
+  fitPoints,
+  fitAllNonce
+}: {
+  focusPos: [number, number] | null;
+  focusNonce: number;
+  fitPoints: [number, number][];
+  fitAllNonce: number;
+}) {
   const map = useMap();
+  const hasAutoFittedRef = useRef(false);
+  const lastFitAllNonceRef = useRef(0);
+  const lastFocusNonceRef = useRef(0);
+
   useEffect(() => {
-    if (focusPos && isValidCoordinates(focusPos[0], focusPos[1])) {
+    const t = setTimeout(() => {
+      map.invalidateSize();
+    }, 150);
+    return () => clearTimeout(t);
+  }, [map]);
+
+  useEffect(() => {
+    if (focusPos && isValidCoordinates(focusPos[0], focusPos[1]) && focusNonce !== lastFocusNonceRef.current) {
+      lastFocusNonceRef.current = focusNonce;
       map.flyTo(focusPos, 15, { duration: 0.7 });
+      setTimeout(() => map.invalidateSize(), 150);
     }
-  }, [focusPos, map]);
+  }, [focusPos, focusNonce, map]);
+
+  useEffect(() => {
+    const manualFitTriggered = fitAllNonce > lastFitAllNonceRef.current;
+    if (!hasAutoFittedRef.current && fitPoints.length > 0) {
+      hasAutoFittedRef.current = true;
+    } else if (!manualFitTriggered) {
+      return;
+    }
+    lastFitAllNonceRef.current = fitAllNonce;
+    if (fitPoints.length >= 2) {
+      const bounds = L.latLngBounds(fitPoints);
+      map.fitBounds(bounds, { padding: [50, 50], maxZoom: 15 });
+    } else if (fitPoints.length === 1) {
+      map.setView(fitPoints[0], 14);
+    }
+    setTimeout(() => map.invalidateSize(), 150);
+  }, [fitPoints, fitAllNonce, map]);
+
   return null;
 }
 
@@ -176,9 +231,21 @@ export default function DriverHqPortal() {
   const [savingDriver, setSavingDriver] = useState(false);
   const [copiedCodeEmail, setCopiedCodeEmail] = useState<string | null>(null);
 
-  // Fleet map focus
+  // Fleet map focus, auto-fit, freshness tick, and coordinate-delta movement history
   const [mapFocusPos, setMapFocusPos] = useState<[number, number] | null>(null);
+  const [mapFocusNonce, setMapFocusNonce] = useState(0);
+  const [fitAllNonce, setFitAllNonce] = useState(0);
   const [mapFilter, setMapFilter] = useState<'all' | 'online' | 'offline'>('all');
+  const [mapFreshnessTick, setMapFreshnessTick] = useState(0);
+  const driverMovementHistoryRef = useRef<Record<string, { lat: number; lng: number; movedAtMs: number }>>({});
+
+  useEffect(() => {
+    if (activeTab !== 'map') return;
+    const timer = setInterval(() => {
+      setMapFreshnessTick((t) => t + 1);
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [activeTab]);
 
   // Earnings & Deliveries date filter (defaults to last 30 days through today)
   const [fromDate, setFromDate] = useState<string>(() => {
@@ -360,16 +427,25 @@ export default function DriverHqPortal() {
 
       const locTsMs = (() => {
         if (!loc) return 0;
-        const a = typeof loc.locationUpdatedAt?.toMillis === 'function' ? loc.locationUpdatedAt.toMillis() : Date.parse(loc.locationUpdatedAt || '');
-        const b = typeof loc.lastUpdated?.toMillis === 'function' ? loc.lastUpdated.toMillis() : Date.parse(loc.lastUpdated || '');
+        const a =
+          typeof loc.locationUpdatedAt?.toMillis === 'function'
+            ? loc.locationUpdatedAt.toMillis()
+            : typeof loc.locationUpdatedIso === 'string'
+              ? Date.parse(loc.locationUpdatedIso)
+              : Date.parse(loc.locationUpdatedAt || '');
+        const b =
+          typeof loc.lastUpdated?.toMillis === 'function'
+            ? loc.lastUpdated.toMillis()
+            : typeof loc.lastPingIso === 'string'
+              ? Date.parse(loc.lastPingIso)
+              : Date.parse(loc.lastUpdated || '');
         return Math.max(Number.isFinite(a) ? a : 0, Number.isFinite(b) ? b : 0);
       })();
 
-      const staleOffline = locTsMs > 0 && Date.now() - locTsMs > 1800000;
-      const isOnline = Boolean(loc && loc.status === 'online' && !staleOffline);
+      // Keep toggled-online drivers marked online until manually toggled off
+      const isOnline = Boolean(loc && loc.status === 'online');
       const trackingActive = Boolean(isOnline && loc?.trackingActive !== false);
       const speedMs = typeof loc?.speed === 'number' && Number.isFinite(loc.speed) ? loc.speed : 0;
-      const isMoving = isOnline && speedMs > 1.5;
 
       const lat = isValidCoordinates(loc?.lat, loc?.lng)
         ? Number(loc.lat)
@@ -381,6 +457,28 @@ export default function DriverHqPortal() {
         : isValidCoordinates(matchedUser?.location?.lat, matchedUser?.location?.lng)
           ? Number(matchedUser!.location.lng)
           : 0;
+
+      // Detect active movement from both GPS speed AND coordinate displacement (>= 8m)
+      let recentlyDisplaced = false;
+      if (isOnline && isValidCoordinates(lat, lng)) {
+        const prevHist = driverMovementHistoryRef.current[email];
+        const nowMs = Date.now();
+        if (!prevHist) {
+          driverMovementHistoryRef.current[email] = { lat, lng, movedAtMs: 0 };
+        } else {
+          const movedKm = getHaversineDistance({ lat: prevHist.lat, lng: prevHist.lng }, { lat, lng });
+          if (movedKm * 1000 >= 8) {
+            driverMovementHistoryRef.current[email] = { lat, lng, movedAtMs: nowMs };
+            recentlyDisplaced = true;
+          } else if (prevHist.movedAtMs > 0 && nowMs - prevHist.movedAtMs <= 45000) {
+            recentlyDisplaced = true;
+          }
+        }
+      } else {
+        delete driverMovementHistoryRef.current[email];
+      }
+
+      const isMoving = isOnline && (speedMs > 1.0 || recentlyDisplaced);
 
       const firstName = (matchedUser?.firstName || base.roster?.firstName || '').trim();
       const lastName = (matchedUser?.lastName || base.roster?.lastName || '').trim();
@@ -1358,6 +1456,7 @@ export default function DriverHqPortal() {
                               <button
                                 onClick={() => {
                                   setMapFocusPos([assignedDriver.lat, assignedDriver.lng]);
+                                  setMapFocusNonce((n) => n + 1);
                                   setActiveTab('map');
                                 }}
                                 className="px-3 py-2.5 bg-white/10 hover:bg-white/15 rounded-xl text-xs font-bold text-white cursor-pointer"
@@ -1378,182 +1477,260 @@ export default function DriverHqPortal() {
         )}
 
         {/* TAB 2: LIVE FLEET MAP & ONLINE/OFFLINE STATUS */}
-        {activeTab === 'map' && (
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-            <div className="lg:col-span-2 bg-white/5 border border-white/10 rounded-[2.5rem] overflow-hidden shadow-2xl min-h-[500px] flex flex-col">
-              <div className="p-4 border-b border-white/10 flex flex-wrap items-center justify-between gap-3 bg-black/40">
-                <div className="flex items-center gap-2">
-                  <MapIcon size={18} className="text-primary" />
-                  <span className="text-xs font-black uppercase tracking-wider text-white">Live Fleet Map</span>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  {(['all', 'online', 'offline'] as const).map(f => (
-                    <button
-                      key={f}
-                      onClick={() => setMapFilter(f)}
-                      className={cn(
-                        'px-3 py-1 rounded-lg text-[10px] font-black uppercase tracking-wider cursor-pointer transition-all',
-                        mapFilter === f ? 'bg-primary text-white' : 'bg-white/5 text-white/60 hover:text-white'
-                      )}
-                    >
-                      {f === 'all'
-                        ? `All (${fleetDrivers.length})`
-                        : f === 'online'
-                          ? `Online (${onlineDriversCount})`
-                          : `Offline (${offlineDriversCount})`}
-                    </button>
-                  ))}
-                </div>
-              </div>
+        {activeTab === 'map' && (() => {
+          void mapFreshnessTick;
+          const formatUpdatedAgo = (ms: number) => {
+            if (!ms || ms <= 0) return 'No GPS yet';
+            const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+            if (sec < 10) return 'Live now';
+            if (sec < 60) return `Updated ${sec}s ago`;
+            const min = Math.floor(sec / 60);
+            if (min < 60) return `Updated ${min}m ago`;
+            const hr = Math.floor(min / 60);
+            return `Updated ${hr}h ago`;
+          };
 
-              <div className="flex-1 min-h-[440px] relative">
-                <MapContainer
-                  center={initialMapCenter}
-                  zoom={12}
-                  style={{ height: '100%', width: '100%', minHeight: '440px' }}
-                  scrollWheelZoom={true}
-                >
-                  <TileLayer url={mapTileConfig.url} attribution={mapTileConfig.attribution} />
-                  <HqMapAutoFocus focusPos={mapFocusPos} />
+          const fleetFitPoints = mapDriversFiltered.map((d) => [d.lat, d.lng] as [number, number]);
 
-                  {mapDriversFiltered.map(drv => {
-                    const initials = drv.fullName
-                      .split(' ')
-                      .map(p => p[0])
-                      .join('')
-                      .slice(0, 2)
-                      .toUpperCase() || 'DR';
-                    const pinStatus = !drv.isOnline
-                      ? 'offline'
-                      : drv.activeDeliveries.length > 0
-                        ? 'online_busy'
-                        : 'online_idle';
-
-                    return (
-                      <Marker
-                        key={drv.key}
-                        position={[drv.lat, drv.lng]}
-                        icon={createFleetDriverIcon(pinStatus, initials)}
-                      >
-                        <Popup>
-                          <div className="text-stone-900 text-xs space-y-1 min-w-[170px]">
-                            <div className="font-black text-sm">{drv.fullName}</div>
-                            <div className="font-bold">
-                              {drv.isOnline ? (
-                                <span className="text-emerald-700">
-                                  ● Online {drv.activeDeliveries.length > 0 ? '(Delivering)' : drv.isMoving ? '(Moving)' : '(Stationary)'}
-                                </span>
-                              ) : (
-                                <span className="text-stone-500">○ Offline</span>
-                              )}
-                            </div>
-                            <div>{getVehicleBadgeLabel(drv.vehicleType)}</div>
-                            {drv.phone && (
-                              <div>
-                                <a href={`tel:${drv.phone}`} className="text-blue-700 font-bold underline">
-                                  Call {drv.phone}
-                                </a>
-                              </div>
-                            )}
-                          </div>
-                        </Popup>
-                      </Marker>
-                    );
-                  })}
-
-                  {/* Active pickup store markers for HQ drivers */}
-                  {activeHqDeliveries.map(order => {
-                    const rest = restaurants.find(r => r.id === order.restaurantId);
-                    const pLat = order.pickupLocation?.lat || rest?.lat;
-                    const pLng = order.pickupLocation?.lng || rest?.lng;
-                    if (!isValidCoordinates(pLat, pLng)) return null;
-                    return (
-                      <Marker
-                        key={`pickup-${order.id}`}
-                        position={[Number(pLat), Number(pLng)]}
-                        icon={hqPickupPinIcon}
-                      >
-                        <Popup>
-                          <div className="text-stone-900 text-xs space-y-1">
-                            <div className="font-black">{order.restaurantName}</div>
-                            <div>Order #{order.id.slice(-6).toUpperCase()}</div>
-                            <div>Driver: {order.driverName}</div>
-                          </div>
-                        </Popup>
-                      </Marker>
-                    );
-                  })}
-                </MapContainer>
-              </div>
-            </div>
-
-            {/* Online / Offline Driver Status Sidebar */}
-            <div className="bg-white/5 border border-white/10 rounded-[2.5rem] p-5 space-y-4 max-h-[540px] overflow-y-auto">
-              <h3 className="text-sm font-black uppercase italic text-white border-b border-white/10 pb-3">
-                Fleet Online / Offline Status
-              </h3>
-
-              {fleetDrivers.length === 0 ? (
-                <p className="text-xs text-white/40 text-center py-8">Register drivers in the Drivers tab to monitor them here.</p>
-              ) : (
-                <div className="space-y-2.5">
-                  {fleetDrivers.map(drv => {
-                    const hasCoords = isValidCoordinates(drv.lat, drv.lng);
-                    return (
-                      <div
-                        key={drv.key}
-                        onClick={() => hasCoords && setMapFocusPos([drv.lat, drv.lng])}
+          return (
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+              <div className="lg:col-span-2 bg-white/5 border border-white/10 rounded-[2.5rem] overflow-hidden shadow-2xl min-h-[500px] flex flex-col">
+                <div className="p-4 border-b border-white/10 flex flex-wrap items-center justify-between gap-3 bg-black/40">
+                  <div className="flex items-center gap-2">
+                    <MapIcon size={18} className="text-primary" />
+                    <span className="text-xs font-black uppercase tracking-wider text-white">Live Fleet Map</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(['all', 'online', 'offline'] as const).map(f => (
+                      <button
+                        key={f}
+                        onClick={() => setMapFilter(f)}
                         className={cn(
-                          'p-3.5 rounded-2xl border transition-all',
-                          hasCoords ? 'cursor-pointer hover:border-primary/50' : '',
-                          drv.isOnline ? 'bg-emerald-500/10 border-emerald-500/30' : 'bg-black/40 border-white/10 opacity-75'
+                          'min-h-[36px] px-3 py-1 rounded-lg text-[10px] font-black uppercase tracking-wider cursor-pointer transition-all whitespace-nowrap',
+                          mapFilter === f ? 'bg-primary text-white' : 'bg-white/5 text-white/60 hover:text-white'
                         )}
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="font-black text-sm text-white truncate">{drv.fullName}</div>
-                          <span
-                            className={cn(
-                              'px-2 py-0.5 rounded-full text-[9px] font-black uppercase shrink-0',
-                              drv.isOnline ? 'bg-emerald-500 text-stone-950' : 'bg-white/10 text-white/60'
-                            )}
-                          >
-                            {drv.isOnline ? 'Online' : 'Offline'}
-                          </span>
-                        </div>
-                        <div className="text-[11px] text-white/60 mt-1 flex flex-wrap items-center gap-2">
-                          <span>{getVehicleBadgeLabel(drv.vehicleType)}</span>
-                          {drv.isOnline && (
-                            <span className="text-amber-300 font-bold">
-                              {drv.activeDeliveries.length > 0
-                                ? `Delivering (${drv.activeDeliveries.length})`
-                                : drv.isMoving
-                                  ? 'Moving'
-                                  : 'Stationary (Idle)'}
-                            </span>
-                          )}
-                        </div>
-                        <div className="mt-2 flex items-center justify-between text-[10px]">
-                          <span className="text-white/40">
-                            {hasCoords ? `${drv.lat.toFixed(4)}, ${drv.lng.toFixed(4)}` : 'Waiting for GPS'}
-                          </span>
-                          {drv.phone && (
-                            <a
-                              href={`tel:${drv.phone}`}
-                              onClick={(e) => e.stopPropagation()}
-                              className="text-emerald-300 font-bold hover:underline flex items-center gap-1"
-                            >
-                              <Phone size={10} /> {drv.phone}
-                            </a>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
+                        {f === 'all'
+                          ? `All (${fleetDrivers.length})`
+                          : f === 'online'
+                            ? `Online (${onlineDriversCount})`
+                            : `Offline (${offlineDriversCount})`}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => setFitAllNonce((n) => n + 1)}
+                      className="min-h-[36px] px-3 py-1 rounded-lg text-[10px] font-black uppercase tracking-wider cursor-pointer bg-white/10 hover:bg-white/20 text-white border border-white/15 flex items-center gap-1 whitespace-nowrap"
+                    >
+                      <Navigation size={11} />
+                      Auto-Fit Fleet
+                    </button>
+                  </div>
                 </div>
-              )}
+
+                <div className="flex-1 min-h-[440px] relative">
+                  <MapContainer
+                    center={initialMapCenter}
+                    zoom={12}
+                    style={{ height: '100%', width: '100%', minHeight: '440px' }}
+                    scrollWheelZoom={true}
+                  >
+                    <TileLayer url={mapTileConfig.url} attribution={mapTileConfig.attribution} />
+                    <HqMapAutoFocus
+                      focusPos={mapFocusPos}
+                      focusNonce={mapFocusNonce}
+                      fitPoints={fleetFitPoints}
+                      fitAllNonce={fitAllNonce}
+                    />
+
+                    {mapDriversFiltered.map(drv => {
+                      const initials = drv.fullName
+                        .split(' ')
+                        .map(p => p[0])
+                        .join('')
+                        .slice(0, 2)
+                        .toUpperCase() || 'DR';
+                      const pinStatus = !drv.isOnline
+                        ? 'offline'
+                        : drv.activeDeliveries.length > 0
+                          ? 'online_busy'
+                          : 'online_idle';
+
+                      return (
+                        <SmoothDriverMarker
+                          key={drv.key}
+                          position={[drv.lat, drv.lng]}
+                          icon={createFleetDriverIcon(pinStatus, initials, drv.isMoving)}
+                        >
+                          <Popup>
+                            <div className="text-stone-900 text-xs space-y-1 min-w-[180px]">
+                              <div className="font-black text-sm">{drv.fullName}</div>
+                              <div className="font-bold">
+                                {drv.isOnline ? (
+                                  <span className="text-emerald-700">
+                                    ● Online {drv.activeDeliveries.length > 0 ? '(Delivering)' : drv.isMoving ? '(Moving)' : '(Stationary)'}
+                                  </span>
+                                ) : (
+                                  <span className="text-stone-500">○ Offline</span>
+                                )}
+                              </div>
+                              <div className="text-[11px] text-stone-600">
+                                {getVehicleBadgeLabel(drv.vehicleType)} · {formatUpdatedAgo(drv.lastUpdatedMs)}
+                              </div>
+                              {drv.phone && (
+                                <div>
+                                  <a href={`tel:${drv.phone}`} className="text-blue-700 font-bold underline">
+                                    Call {drv.phone}
+                                  </a>
+                                </div>
+                              )}
+                            </div>
+                          </Popup>
+                        </SmoothDriverMarker>
+                      );
+                    })}
+
+                    {/* Active pickup & delivery route polylines for HQ drivers */}
+                    {activeHqDeliveries.map(order => {
+                      const rest = restaurants.find(r => r.id === order.restaurantId);
+                      const pLat = order.pickupLocation?.lat || rest?.lat;
+                      const pLng = order.pickupLocation?.lng || rest?.lng;
+                      const hasPickup = isValidCoordinates(pLat, pLng);
+                      const dLat = order.location?.lat;
+                      const dLng = order.location?.lng;
+                      const hasDropoff = isValidCoordinates(dLat, dLng);
+
+                      const assignedDriver = fleetDrivers.find(
+                        d =>
+                          (order.driverId && d.uid === order.driverId) ||
+                          (order.driverEmail && d.email === order.driverEmail.toLowerCase())
+                      );
+                      const hasDriverPos = Boolean(assignedDriver && isValidCoordinates(assignedDriver.lat, assignedDriver.lng));
+                      const targetPos: [number, number] | null =
+                        order.status === 'out_for_delivery' && hasDropoff
+                          ? [Number(dLat), Number(dLng)]
+                          : hasPickup
+                            ? [Number(pLat), Number(pLng)]
+                            : null;
+
+                      return (
+                        <React.Fragment key={`hq-route-${order.id}`}>
+                          {hasPickup && (
+                            <Marker
+                              position={[Number(pLat), Number(pLng)]}
+                              icon={hqPickupPinIcon}
+                            >
+                              <Popup>
+                                <div className="text-stone-900 text-xs space-y-1">
+                                  <div className="font-black">{order.restaurantName}</div>
+                                  <div>Order #{order.id.slice(-6).toUpperCase()}</div>
+                                  <div>Driver: {order.driverName}</div>
+                                </div>
+                              </Popup>
+                            </Marker>
+                          )}
+                          {order.status === 'out_for_delivery' && hasDropoff && (
+                            <Marker
+                              position={[Number(dLat), Number(dLng)]}
+                              icon={hqCustomerPinIcon}
+                            >
+                              <Popup>
+                                <div className="text-stone-900 text-xs space-y-1">
+                                  <div className="font-black">Dropoff: {order.customerName}</div>
+                                  <div>{order.location?.address || 'Customer destination'}</div>
+                                </div>
+                              </Popup>
+                            </Marker>
+                          )}
+                          {hasDriverPos && targetPos && assignedDriver && (
+                            <Polyline
+                              positions={[
+                                [assignedDriver.lat, assignedDriver.lng],
+                                targetPos
+                              ]}
+                              pathOptions={{ color: '#f59e0b', weight: 3.5, dashArray: '6, 6' }}
+                            />
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
+                  </MapContainer>
+                </div>
+              </div>
+
+              {/* Online / Offline Driver Status Sidebar */}
+              <div className="bg-white/5 border border-white/10 rounded-[2.5rem] p-5 space-y-4 max-h-[540px] overflow-y-auto">
+                <h3 className="text-sm font-black uppercase italic text-white border-b border-white/10 pb-3">
+                  Fleet Online / Offline Status
+                </h3>
+
+                {fleetDrivers.length === 0 ? (
+                  <p className="text-xs text-white/40 text-center py-8">Register drivers in the Drivers tab to monitor them here.</p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {fleetDrivers.map(drv => {
+                      const hasCoords = isValidCoordinates(drv.lat, drv.lng);
+                      return (
+                        <div
+                          key={drv.key}
+                          onClick={() => {
+                            if (hasCoords) {
+                              setMapFocusPos([drv.lat, drv.lng]);
+                              setMapFocusNonce((n) => n + 1);
+                            }
+                          }}
+                          className={cn(
+                            'p-3.5 rounded-2xl border transition-all',
+                            hasCoords ? 'cursor-pointer hover:border-primary/50' : '',
+                            drv.isOnline ? 'bg-emerald-500/10 border-emerald-500/30' : 'bg-black/40 border-white/10 opacity-75'
+                          )}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="font-black text-sm text-white truncate">{drv.fullName}</div>
+                            <span
+                              className={cn(
+                                'px-2 py-0.5 rounded-full text-[9px] font-black uppercase shrink-0',
+                                drv.isOnline ? 'bg-emerald-500 text-stone-950' : 'bg-white/10 text-white/60'
+                              )}
+                            >
+                              {drv.isOnline ? 'Online' : 'Offline'}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-white/60 mt-1 flex flex-wrap items-center gap-2">
+                            <span>{getVehicleBadgeLabel(drv.vehicleType)}</span>
+                            {drv.isOnline && (
+                              <span className="text-amber-300 font-bold">
+                                {drv.activeDeliveries.length > 0
+                                  ? `Delivering (${drv.activeDeliveries.length})`
+                                  : drv.isMoving
+                                    ? 'Moving'
+                                    : 'Stationary (Idle)'}
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-2 flex items-center justify-between text-[10px] tabular-nums">
+                            <span className="text-white/45">
+                              {hasCoords ? `${formatUpdatedAgo(drv.lastUpdatedMs)} · ${drv.lat.toFixed(4)}, ${drv.lng.toFixed(4)}` : 'Waiting for GPS'}
+                            </span>
+                            {drv.phone && (
+                              <a
+                                href={`tel:${drv.phone}`}
+                                onClick={(e) => e.stopPropagation()}
+                                className="text-emerald-300 font-bold hover:underline flex items-center gap-1"
+                              >
+                                <Phone size={10} /> {drv.phone}
+                              </a>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {/* TAB 3: REGISTER & MANAGE UNLIMITED HQ DRIVERS */}
         {activeTab === 'drivers' && (

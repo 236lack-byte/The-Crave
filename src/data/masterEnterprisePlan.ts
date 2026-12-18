@@ -27,12 +27,12 @@ export const COMPREHENSIVE_MASTER_BUSINESS_PLAN: BusinessPlanData = {
       heading: "1. Executive Summary & Investment Opportunity",
       content: [
         "The Crave Logistics & Marketplace (Pty) Ltd ('The Crave') is an advanced, algorithmically powered food delivery marketplace and hyper-local logistics infrastructure engineered specifically for the South African commercial food sector. Operating across metropolitan hubs and growing township/suburban nodes, The Crave bridges restaurant profitability with consumer affordability.",
-        "Traditional food delivery platforms in South Africa have historically imposed unsustainably high commissions (25% to 35%) on restaurant partners while burdening couriers with opaque deductions. The Crave solves these structural inefficiencies through a unified fee-only agency model: transparent merchant commissions added on top of original menu prices (7% Basic, 8% Silver, 9% Gold, 5%–6.9% Owner Special, plus 10% on menu Extras/Add-ons), unified R2.70 (<R50) / R3.00 (>=R50) customer service fees, 65% platform / 35% restaurant Paystack fee sharing, 95% delivery fee retention (5% platform logistics fee) and 85% tip retention (15% platform tip fee) for independent contractor couriers.",
+        "Traditional food delivery platforms in South Africa have historically imposed unsustainably high commissions (25% to 35%) on restaurant partners while burdening couriers with opaque deductions. The Crave solves these structural inefficiencies through a unified fee-only agency model: transparent merchant commissions added on top of original menu prices (7% Basic, 8% Silver, 9% Gold, 5%–6.9% Owner Special, plus 10% on menu Extras/Add-ons), unified R2.70 (<R50) / R3.00 (>=R50) customer service fees, 100% platform-absorbed Paystack processing fees (0% deducted from merchants or drivers), 95% delivery fee retention (5% platform logistics fee) and 85% tip retention (15% platform tip fee) for independent contractor couriers.",
         "Under strict Principal vs. Agency accounting, merchant subaccount settlements and independent contractor driver pass-throughs are excluded from Platform SARS Turnover, yielding exceptional capital efficiency and clean statutory tax governance as The Crave scales across South Africa."
       ],
       bullets: [
         "Core Market Opportunity: ZAR 18.5 Billion addressable food delivery market in South Africa with 18.4% projected CAGR through 2030.",
-        "Differentiated Value Proposition: Merchants keep 100% of original menu food value (less 35% Paystack share); contractors keep 95% of delivery fees & 85% of tips with 0% Paystack fees.",
+        "Differentiated Value Proposition: Merchants keep 100% of original menu food value (0% Paystack fee deduction); contractors keep 95% of delivery fees & 85% of tips with 0% Paystack fees.",
         "5-Year Platform Fee Revenue Target: Projected Gross Merchandise Value (GMV) of ZAR 480 Million+ with high-margin net platform fee earnings exceeding ZAR 52 Million by Year 5.",
         "Resilient FinTech Stack: Direct Paystack subaccount splits, automatic 60-second late payment webhook verification, and duplicate multi-charge merchant ledger reconciliation."
       ],
@@ -67,7 +67,7 @@ export const COMPREHENSIVE_MASTER_BUSINESS_PLAN: BusinessPlanData = {
       content: [
         "The South African quick-service food delivery sector is currently contested by international aggregators and legacy logistics operators whose high commissions squeeze restaurant profitability.",
         "Uber Eats and Mr D Food impose legacy 25–30% commissions deducted directly from merchant menu prices, forcing inflated menu markups. Legacy dispatch models also deduct hidden charges or delay settlements.",
-        "The Crave positions itself as the 'Transparent Fee-Only & Agency Marketplace'—adding unified 7% Basic, 8% Silver, 9% Gold, or 5%–6.9% Owner Special commissions (+10% Extras) on top of original menu prices, charging R2.70 (<R50) / R3.00 (>=R50) customer service fees, splitting Paystack costs 65% Platform / 35% Restaurant, and routing 95% of delivery fees & 85% of tips to independent contractor drivers."
+        "The Crave positions itself as the 'Transparent Fee-Only & Agency Marketplace'—adding unified 7% Basic, 8% Silver, 9% Gold, or 5%–6.9% Owner Special commissions (+10% Extras) on top of original menu prices, charging R2.70 (<R50) / R3.00 (>=R50) customer service fees, absorbing 100% of Paystack gateway costs at the platform level, and routing 95% of delivery fees & 85% of tips to independent contractor drivers."
       ],
       table: {
         headers: ["Platform Attribute", "The Crave Marketplace", "Uber Eats", "Mr D Food", "Bolt Food"],
@@ -77,7 +77,7 @@ export const COMPREHENSIVE_MASTER_BUSINESS_PLAN: BusinessPlanData = {
           ["Smart Batching Window", "Silent 5-Min Background Window", "Ad-hoc / Manual", "Limited Batching", "Ad-hoc Dispatch"],
           ["Driver Pay & Tips", "95% Delivery Fee & 85% Tips (0% Paystack)", "Algorithmic Variable", "Algorithmic Variable", "Algorithmic Variable"],
           ["Handover PIN Security", "Mandatory 4-Digit PIN", "Optional / Inconsistent", "Inconsistent", "Inconsistent"],
-          ["Paystack Settlement", "Direct Subaccounts (65/35 Split)", "Delayed Weekly Batch", "Delayed Weekly Batch", "Weekly Payout"]
+          ["Paystack Settlement", "Direct Subaccounts (100% Platform Fee Coverage)", "Delayed Weekly Batch", "Delayed Weekly Batch", "Weekly Payout"]
         ]
       }
     },
@@ -89,7 +89,7 @@ export const COMPREHENSIVE_MASTER_BUSINESS_PLAN: BusinessPlanData = {
         "Food revenue settles directly to merchants via Paystack Subaccounts (or COD collection) and courier fees pass directly to independent contractors (#2010 / SARS 3616), leaving The Crave with pure, high-margin platform fee revenue:"
       ],
       bullets: [
-        "1. Unified Merchant Commission Tiers (Added On Top of Original Menu Prices): 7% Basic (2 free ad banners/mo), 8% Silver (4 banners/mo), 9% Gold (10 banners/mo), and 5.0%–6.9% Owner Special (2 banners/mo), plus 10% on menu Extras & Add-ons. Paystack fees (2.0% + VAT on Ozow/Capitec) are split 65% Platform / 35% Restaurant.",
+        "1. Unified Merchant Commission Tiers (Added On Top of Original Menu Prices): 7% Basic (2 free ad banners/mo), 8% Silver (4 banners/mo), 9% Gold (10 banners/mo), and 5.0%–6.9% Owner Special (2 banners/mo), plus 10% on menu Extras & Add-ons. Paystack fees (2.0% + VAT on Ozow/Capitec) are 100% absorbed by the platform (0% charged to Restaurants).",
         "2. Unified Customer Service Fee & Full Delivery Pricing: R2.70 on baskets under R50.00 or R3.00 on baskets R50.00+ (plus any configured small-order fee), applied uniformly across all restaurants and collection orders, alongside full Owner-configured delivery fees with zero customer discounts.",
         "3. Logistics Fee Cuts & Batched Base Share: 5% platform logistics fee on single-order platform-fleet delivery fees; on batched runs, drivers earn a R20.00 base fee per order (less 5%) while the R5.00 base difference goes directly to the platform (offset alongside the 5% fee on COD Thursday EFT payouts). In-house delivery fees carry a 5% platform fee only above R10.00 (0% if <= R10.00).",
         "4. Tip Processing Fee (15%): 15% platform fee on digital customer tips, with 85% remitted directly to the independent contractor driver."
@@ -132,7 +132,7 @@ export const COMPREHENSIVE_MASTER_BUSINESS_PLAN: BusinessPlanData = {
         "Central HQ Master Portal: Broadcast global menu updates, promotional pricing, and brand standards across 50+ stores simultaneously.",
         "Direct Paystack Subaccounts: Each branch receives its original food value automatically upon online payment settlement.",
         "Franchise Simulation Mode: Authorized franchise admins inspect live metrics, kitchen queues, and order compliance across any branch.",
-        "Unified Corporate Tiers: 5.0%–6.9% Owner Special or 7%–9% Standard Tiers (+10% Extras) paired with 65/35 Paystack fee sharing."
+        "Unified Corporate Tiers: 5.0%–6.9% Owner Special or 7%–9% Standard Tiers (+10% Extras) paired with 100% platform-absorbed Paystack fees."
       ]
     },
     {
@@ -184,8 +184,8 @@ export const COMPREHENSIVE_MASTER_BUSINESS_PLAN: BusinessPlanData = {
           ["Platform Delivery Share (Full R25 Customer Fee)", "R 1.25 (5% cut; Driver R23.75)", "R 6.00 (R5 base diff + R1.00 5% cut; Driver R19.00)", "Platform Earned Revenue (Driver keeps 95% of R20 base)"],
           ["15% Platform Cut on R10 Tip", "R 1.50", "R 1.50", "Platform Earned Revenue (85% to Driver)"],
           ["Total Platform Earned Revenue", "R 17.75", "R 22.50", "100% Basis for SARS R1M VAT Threshold"],
-          ["Platform 65% Paystack Gateway Cost", "-R 2.99", "-R 2.99", "Deductible OpEx (35% borne by Merchant)"],
-          ["Net Platform Fee Profit / Order", "R 14.76 (83.2%)", "R 19.51 (86.7%)", "Clean Fee-Only Platform Contribution"]
+          ["Platform 100% Paystack Gateway Cost", "-R 4.60", "-R 4.60", "Deductible OpEx (0% Merchant / 0% Driver)"],
+          ["Net Platform Fee Profit / Order", "R 13.15 (74.1%)", "R 17.90 (79.6%)", "Clean Fee-Only Platform Contribution"]
         ]
       }
     },
@@ -201,10 +201,10 @@ export const COMPREHENSIVE_MASTER_BUSINESS_PLAN: BusinessPlanData = {
           ["Monthly Orders (Year-End)", "15,000", "45,000", "120,000", "250,000", "450,000"],
           ["Annual Gross GMV Facilitated", "R 22,500,000", "R 74,250,000", "R 216,000,000", "R 480,000,000", "R 945,000,000"],
           ["Platform Earned Fee Revenue (~12%)", "R 2,700,000", "R 8,910,000", "R 25,920,000", "R 57,600,000", "R 113,400,000"],
-          ["Net Paystack Gateway Cost (65%)", "R 540,000", "R 1,710,000", "R 4,850,000", "R 10,600,000", "R 20,400,000"],
-          ["Gross Platform Fee Profit", "R 2,160,000", "R 7,200,000", "R 21,070,000", "R 47,000,000", "R 93,000,000"],
+          ["Paystack Gateway Cost (100% Platform)", "R 830,000", "R 2,630,000", "R 7,460,000", "R 16,310,000", "R 31,380,000"],
+          ["Gross Platform Fee Profit", "R 1,870,000", "R 6,280,000", "R 18,460,000", "R 41,290,000", "R 82,020,000"],
           ["Operating Expenses & Salaried Staff (#2020)", "R 1,550,000", "R 4,100,000", "R 10,500,000", "R 21,200,000", "R 38,500,000"],
-          ["EBITDA Margin (on Fee Revenue)", "R 610,000 (22.6%)", "R 3,100,000 (34.8%)", "R 10,570,000 (40.8%)", "R 25,800,000 (44.8%)", "R 54,500,000 (48.1%)"]
+          ["EBITDA Margin (on Fee Revenue)", "R 320,000 (11.9%)", "R 2,180,000 (24.5%)", "R 7,960,000 (30.7%)", "R 20,090,000 (34.9%)", "R 43,520,000 (38.4%)"]
         ]
       }
     },

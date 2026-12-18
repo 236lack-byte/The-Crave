@@ -34,8 +34,11 @@ export interface DeliveryRun {
   paystackFeeTotal: number;
 }
 
-export const PAYSTACK_PLATFORM_FEE_SHARE_RATIO = 0.65;
-export const PAYSTACK_RESTAURANT_FEE_SHARE_RATIO = 0.35;
+export const PAYSTACK_PLATFORM_FEE_SHARE_RATIO = 1.0;
+export const PAYSTACK_RESTAURANT_FEE_SHARE_RATIO = 0.0;
+export const HISTORICAL_PAYSTACK_PLATFORM_FEE_SHARE_RATIO = 0.65;
+export const HISTORICAL_PAYSTACK_RESTAURANT_FEE_SHARE_RATIO = 0.35;
+export const PAYSTACK_100_ABSORPTION_CUTOFF_ISO = '2026-12-18T08:15:00.000Z';
 export const PLATFORM_TIP_FEE_RATE = 0.15;
 export const DRIVER_TIP_SHARE_RATE = 0.85;
 export const PLATFORM_DRIVER_DELIVERY_COMMISSION_RATE = 0.05; // 5% platform cut on driver delivery fee earnings
@@ -123,7 +126,7 @@ export function calculatePaystackFee(amount: number): number {
 }
 
 /**
- * Calculates the restaurant's 35% share of the Paystack transaction fee.
+ * Calculates the restaurant's current share of the Paystack transaction fee (0% going forward — 100% platform absorbed).
  */
 export function calculateRestaurantPaystackFeeShare(amount: number): number {
   const totalFee = calculatePaystackFee(amount);
@@ -131,12 +134,72 @@ export function calculateRestaurantPaystackFeeShare(amount: number): number {
 }
 
 /**
- * Calculates the platform's 65% share of the Paystack transaction fee.
+ * Calculates the platform's current share of the Paystack transaction fee (100% platform absorbed going forward).
  */
 export function calculatePlatformPaystackFeeShare(amount: number): number {
   const totalFee = calculatePaystackFee(amount);
   const restaurantShare = calculateRestaurantPaystackFeeShare(amount);
   return Math.round((totalFee - restaurantShare) * 100) / 100;
+}
+
+/**
+ * Order-aware Paystack fee split helper:
+ * - Orders placed going forward (flagged paystackFeePlatformAbsorbed or created at/after cutoff)
+ *   have 100% of Paystack fees absorbed by the platform and 0% deducted from restaurants.
+ * - Historical pre-cutoff orders preserve their recorded 65% platform / 35% restaurant split.
+ */
+export function calculateOrderPaystackFeeSplit(
+  order: Partial<Order> & { total?: number }
+): {
+  totalFee: number;
+  platformShare: number;
+  restaurantShare: number;
+  platformRatio: number;
+  restaurantRatio: number;
+  isPlatform100Absorbed: boolean;
+} {
+  if (!order || order.paymentMethod !== 'online') {
+    return {
+      totalFee: 0,
+      platformShare: 0,
+      restaurantShare: 0,
+      platformRatio: 1,
+      restaurantRatio: 0,
+      isPlatform100Absorbed: true,
+    };
+  }
+
+  const totalAmount = Math.max(0, Number(order.totalAmount ?? order.total ?? 0));
+  const totalFee = calculatePaystackFee(totalAmount);
+
+  let restaurantRatio = PAYSTACK_RESTAURANT_FEE_SHARE_RATIO;
+  if (order.paystackFeePlatformAbsorbed === true || order.paystackFeeRestaurantShareRatio === 0) {
+    restaurantRatio = 0;
+  } else if (
+    typeof order.paystackFeeRestaurantShareRatio === 'number' &&
+    Number.isFinite(order.paystackFeeRestaurantShareRatio)
+  ) {
+    restaurantRatio = Math.min(1, Math.max(0, order.paystackFeeRestaurantShareRatio));
+  } else {
+    const createdDate = toDate(order.createdAt);
+    const cutoffMs = Date.parse(PAYSTACK_100_ABSORPTION_CUTOFF_ISO);
+    if (createdDate && Number.isFinite(cutoffMs) && createdDate.getTime() < cutoffMs) {
+      restaurantRatio = HISTORICAL_PAYSTACK_RESTAURANT_FEE_SHARE_RATIO;
+    }
+  }
+
+  const platformRatio = Math.max(0, Math.round((1 - restaurantRatio) * 10000) / 10000);
+  const restaurantShare = Math.round(totalFee * restaurantRatio * 100) / 100;
+  const platformShare = Math.max(0, Math.round((totalFee - restaurantShare) * 100) / 100);
+
+  return {
+    totalFee,
+    platformShare,
+    restaurantShare,
+    platformRatio,
+    restaurantRatio,
+    isPlatform100Absorbed: restaurantRatio === 0,
+  };
 }
 
 /**
@@ -215,12 +278,32 @@ export function resolveEffectiveDeliveryRates(
 }
 
 /**
+ * Calculates marginal extra-distance fee for Platform Fleet deliveries beyond the 3 km base zone:
+ * - 0–3 km: R0 extra (covered by base fee)
+ * - > 3 km up to 8 km (max 5 km): basePerKmRate per km
+ * - > 8 km up to 15 km (max 7 km): (basePerKmRate + 1) per km
+ * - > 15 km: (basePerKmRate + 2) per km
+ */
+export function calculateProgressiveDistanceExtraFee(distanceKm: number, basePerKmRate: number): number {
+  const dist = Number(distanceKm);
+  if (!Number.isFinite(dist) || dist <= 3) return 0;
+
+  const rate = Math.max(0, Number(basePerKmRate) || 0);
+  const tier1Km = Math.max(0, Math.min(dist, 8) - 3);
+  const tier2Km = Math.max(0, Math.min(dist, 15) - 8);
+  const tier3Km = Math.max(0, dist - 15);
+
+  const extra = (tier1Km * rate) + (tier2Km * (rate + 1)) + (tier3Km * (rate + 2));
+  return Math.round(extra * 100) / 100;
+}
+
+/**
  * Calculates gross & net (95%) driver delivery earnings for a single order using the
  * Owner Portal Delivery & Logistical Pricing Configuration:
  * - Unbatched Distance <= 3 km: OSM Base Fee
  * - Batched orders: Driver base fee is capped at R20.00 per order; the difference from the
  *   customer base fee (e.g., R5.00 on a R25 base) is retained directly by the platform.
- * - Distance > 3 km: Base Fee + ((Distance - 3) * Per KM Rate)
+ * - Distance > 3 km: Base Fee + progressive tier pay (3–8km at Rate/km, 8–15km at Rate+R1/km, >15km at Rate+R2/km)
  * - Distance unavailable: Standard Fallback Flat Fee (capped at R20 if batched)
  * - Platform retains 5% of gross driver delivery earnings (+ R5 batched base fee retention); driver receives 95%.
  */
@@ -271,7 +354,7 @@ export function calculateOrderDeliveryEarningsFromPricing(
 
   if (distanceKm > 0) {
     unbatchedBaseFee = rates.baseFee;
-    extraDistancePayout = Math.max(0, distanceKm - 3) * rates.perKmRate;
+    extraDistancePayout = calculateProgressiveDistanceExtraFee(distanceKm, rates.perKmRate);
   } else {
     usedFallback = true;
     unbatchedBaseFee = rates.fallbackFee;
@@ -306,9 +389,9 @@ export function calculateOrderDeliveryEarningsFromPricing(
 /**
  * 2. Payout & Delivery Run Tracking
  * Platform drivers are paid directly from the Owner Portal Delivery & Logistical Pricing
- * Configuration (OSM Base Fee <= 3km or R20.00 base on batched orders, Base Fee + ((Distance - 3) * Per KM Rate) > 3km,
- * or Standard Fallback Flat Fee when distance is unavailable), less a 5% platform fee
- * (driver keeps 95% of delivery earnings + 85% of customer tips; platform retains R5 base fee difference on batched orders).
+ * Configuration (OSM Base Fee <= 3km or R20.00 base on batched orders, progressive >3km tiers
+ * [3–8km at Rate/km, 8–15km at Rate+R1/km, >15km at Rate+R2/km], or Standard Fallback Flat Fee when distance is unavailable),
+ * less a 5% platform fee (driver keeps 95% of delivery earnings + 85% of customer tips; platform retains R5 base fee difference on batched orders).
  */
 export const CAT_UTC_OFFSET_MS = 2 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -602,7 +685,7 @@ function createDeliveryRun(
     codPlatformDeduction = Math.round(codPlatformDeduction * 100) / 100;
     batchBasePlatformShare = Math.round(batchBasePlatformShare * 100) / 100;
 
-    // 4. Paystack processing fee (Drivers are excluded; split 65% platform / 35% restaurant)
+    // 4. Paystack processing fee (Drivers & Restaurants are excluded going forward; 100% platform absorbed)
     for (const order of orders) {
       if (order.paymentMethod === 'online') {
         const fee = calculatePaystackFee(order.totalAmount);

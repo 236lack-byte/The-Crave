@@ -457,6 +457,9 @@ export interface Order {
   paystackGatewayMode?: 'live' | 'test';
   paystackDomain?: 'live' | 'test';
   paystackPublicKey?: string;
+  paystackFeePlatformAbsorbed?: boolean;
+  paystackFeePlatformShareRatio?: number;
+  paystackFeeRestaurantShareRatio?: number;
   rating?: number;
   ratingComment?: string;
   ratedAt?: string;
@@ -519,6 +522,12 @@ export interface Order {
   customerDismissedMessageAt?: string;
   unreadForCustomerCount?: number;
   unreadForRestaurantCount?: number;
+
+  // Driver Package Item Inspection Confirmation
+  packageVerifiedByDriver?: boolean;
+  packageVerifiedAt?: string;
+  packageVerifiedByDriverId?: string;
+  packageVerifiedByDriverName?: string;
 }
 
 export interface OrderMessage {

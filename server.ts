@@ -4,10 +4,12 @@ import path from "path";
 import fs from "fs";
 import crypto from "crypto";
 import dotenv from "dotenv";
+import dns from "dns";
 import { getApps, initializeApp as initClientApp } from "firebase/app";
 import { 
   getFirestore as getClientFirestore, 
   initializeFirestore as initializeClientFirestore,
+  setLogLevel as setClientFirestoreLogLevel,
   doc as clientDoc, 
   getDoc as getClientDoc, 
   setDoc as setClientDoc, 
@@ -20,6 +22,10 @@ import {
   orderBy as clientOrderBy,
   serverTimestamp 
 } from "firebase/firestore/lite";
+
+try {
+  dns.setDefaultResultOrder("ipv4first");
+} catch {}
 import { Resend } from 'resend';
 import { GoogleGenAI, Type } from "@google/genai";
 import admin from "firebase-admin";
@@ -166,6 +172,10 @@ async function startServer() {
   if (!db) {
     try {
       console.log("[Firebase] Initializing Client-side SDK fallback for backend...");
+      try {
+        setClientFirestoreLogLevel('silent');
+      } catch {}
+
       const clientApp = getApps().length ? getApps()[0] : initClientApp(firebaseConfig);
       const dbId = (firebaseConfig as any).firestoreDatabaseId || "ai-studio-43f294b2-e896-4822-bde9-763a785c7a51";
       let clientDb: any;
@@ -178,6 +188,42 @@ async function startServer() {
           ? getClientFirestore(clientApp, dbId)
           : getClientFirestore(clientApp);
       }
+
+      const isTransientFirestoreNetError = (err: any): boolean => {
+        const code = String(err?.code || '').toLowerCase();
+        const msg = String(err?.message || '').toLowerCase();
+        return (
+          code === 'unknown' ||
+          code === 'unavailable' ||
+          code === 'deadline-exceeded' ||
+          code === 'aborted' ||
+          msg.includes('request failed with error: undefined') ||
+          msg.includes('fetch failed') ||
+          msg.includes('network') ||
+          msg.includes('econnreset') ||
+          msg.includes('etimedout') ||
+          msg.includes('socket')
+        );
+      };
+
+      const retryFirestoreOp = async <T>(op: () => Promise<T>, maxAttempts = 3): Promise<T> => {
+        let lastErr: any;
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+          try {
+            return await op();
+          } catch (err: any) {
+            lastErr = err;
+            if (attempt < maxAttempts && isTransientFirestoreNetError(err)) {
+              const delayMs = attempt * 250 + Math.floor(Math.random() * 120);
+              await new Promise((resolve) => setTimeout(resolve, delayMs));
+              continue;
+            }
+            throw err;
+          }
+        }
+        throw lastErr;
+      };
+
       const formatDocSnapshot = (snap: any) => {
         const exists = typeof snap.exists === 'function' ? snap.exists() : !!snap.exists;
         return {
@@ -189,7 +235,7 @@ async function startServer() {
             delete: async () => {
               try {
                 if (snap.ref) {
-                  await deleteClientDoc(snap.ref);
+                  await retryFirestoreOp(() => deleteClientDoc(snap.ref));
                 }
               } catch (e) {
                 console.warn('[Firestore Adapter] doc ref.delete error:', e);
@@ -201,7 +247,7 @@ async function startServer() {
 
       const executeQuery = async (queryRef: any) => {
         try {
-          const snap = await getClientDocs(queryRef);
+          const snap = await retryFirestoreOp(() => getClientDocs(queryRef));
           const docs = snap.docs.map(formatDocSnapshot);
           return {
             empty: snap.empty,
@@ -210,7 +256,9 @@ async function startServer() {
             forEach: (cb: (doc: any) => void) => docs.forEach(cb)
           };
         } catch (queryErr: any) {
-          console.warn("[Firestore Adapter] Query get failed:", queryErr?.message || queryErr);
+          if (!isTransientFirestoreNetError(queryErr)) {
+            console.warn("[Firestore Adapter] Query get failed:", queryErr?.message || queryErr);
+          }
           return {
             empty: true,
             size: 0,
@@ -233,18 +281,46 @@ async function startServer() {
         get: () => executeQuery(currentQuery)
       });
 
-      const createDocAdapter = (colName: string, docId?: string) => {
-        const colRef = clientCollection(clientDb, colName);
-        const docRef = docId ? clientDoc(clientDb, colName, docId) : clientDoc(colRef);
+      const createCollectionAdapter = (colPathSegments: string[]): any => {
+        const colRef = clientCollection(clientDb, colPathSegments[0], ...colPathSegments.slice(1));
+        return {
+          doc: (docId?: string) => createDocAdapter(colPathSegments, docId),
+          get: () => executeQuery(colRef),
+          where: (field: string, op: any, value: any) => {
+            return createQueryAdapter(clientQuery(colRef, clientWhere(field, op, value)));
+          },
+          limit: (n: number) => {
+            return createQueryAdapter(clientQuery(colRef, clientLimit(n)));
+          },
+          orderBy: (field: string, direction?: "asc" | "desc") => {
+            return createQueryAdapter(clientQuery(colRef, clientOrderBy(field, direction)));
+          },
+          add: async (data: any) => {
+            const docAdapter = createDocAdapter(colPathSegments);
+            await docAdapter.set(data);
+            return { id: docAdapter.id };
+          }
+        };
+      };
+
+      const createDocAdapter = (colPathSegments: string[], docId?: string): any => {
+        const colRef = clientCollection(clientDb, colPathSegments[0], ...colPathSegments.slice(1));
+        const docRef = docId
+          ? clientDoc(clientDb, colPathSegments[0], ...colPathSegments.slice(1), docId)
+          : clientDoc(colRef);
         const id = docRef.id;
         return {
           id,
+          collection: (subCollectionName: string) =>
+            createCollectionAdapter([...colPathSegments, id, subCollectionName]),
           get: async () => {
             try {
-              const snap = await getClientDoc(docRef);
+              const snap = await retryFirestoreOp(() => getClientDoc(docRef));
               return formatDocSnapshot(snap);
             } catch (docErr: any) {
-              console.warn(`[Firestore Adapter] doc get (${colName}/${id}) failed:`, docErr?.message || docErr);
+              if (!isTransientFirestoreNetError(docErr)) {
+                console.warn(`[Firestore Adapter] doc get (${colPathSegments.join('/')}/${id}) failed:`, docErr?.message || docErr);
+              }
               return {
                 id,
                 exists: false,
@@ -254,40 +330,20 @@ async function startServer() {
           },
           set: async (data: any, options?: { merge?: boolean }) => {
             return options
-              ? await setClientDoc(docRef, data, options)
-              : await setClientDoc(docRef, data);
+              ? await retryFirestoreOp(() => setClientDoc(docRef, data, options))
+              : await retryFirestoreOp(() => setClientDoc(docRef, data));
           },
           update: async (data: any) => {
-            return await setClientDoc(docRef, data, { merge: true });
+            return await retryFirestoreOp(() => setClientDoc(docRef, data, { merge: true }));
           },
           delete: async () => {
-            return await deleteClientDoc(docRef);
+            return await retryFirestoreOp(() => deleteClientDoc(docRef));
           }
         };
       };
 
       db = {
-        collection: (collectionName: string) => {
-          const colRef = clientCollection(clientDb, collectionName);
-          return {
-            doc: (docId?: string) => createDocAdapter(collectionName, docId),
-            get: () => executeQuery(colRef),
-            where: (field: string, op: any, value: any) => {
-              return createQueryAdapter(clientQuery(colRef, clientWhere(field, op, value)));
-            },
-            limit: (n: number) => {
-              return createQueryAdapter(clientQuery(colRef, clientLimit(n)));
-            },
-            orderBy: (field: string, direction?: "asc" | "desc") => {
-              return createQueryAdapter(clientQuery(colRef, clientOrderBy(field, direction)));
-            },
-            add: async (data: any) => {
-              const docAdapter = createDocAdapter(collectionName);
-              await docAdapter.set(data);
-              return { id: docAdapter.id };
-            }
-          };
-        },
+        collection: (collectionName: string) => createCollectionAdapter([collectionName]),
         batch: () => {
           const ops: Array<() => Promise<any>> = [];
           return {
@@ -2599,8 +2655,7 @@ EXTRACT THE FOLLOWING STRUCTURE:
         if (!peerId || peerId === candidateId) return;
         const d = docSnap.data() || {};
         if (d.trackingActive === false) return;
-        const tsMs = resolveLocMs(d);
-        if (tsMs > 0 && Date.now() - tsMs > 1800000) return;
+        resolveLocMs(d);
 
         const peerEmail = typeof d.driverEmail === 'string' ? d.driverEmail.toLowerCase() : '';
         const matchesHq =
@@ -3389,7 +3444,7 @@ Return a structured JSON object:
 
       if (subaccount) {
         body.subaccount = subaccount;
-        body.bearer = req.body.bearer || "account"; // Platform absorbs 65% of Paystack fee; restaurant's 35% share included in transaction_charge
+        body.bearer = req.body.bearer || "account"; // Platform absorbs 100% of Paystack fee on food orders
         if (transaction_charge) {
           body.transaction_charge = Math.round(Number(transaction_charge) * 100);
         }
@@ -3972,7 +4027,7 @@ Return a structured JSON object:
     activePaystackWatchTimers.set(reference, timers);
   };
 
-  // Backup sweeper every 5s so expired watch windows still finalize even across server restarts
+  // Backup sweeper every 15s so expired watch windows still finalize even across server restarts
   const latePaystackWatchSweeper = setInterval(async () => {
     if (!db) return;
     try {
@@ -3995,7 +4050,7 @@ Return a structured JSON object:
     } catch {
       // Quietly ignore transient sweep errors
     }
-  }, 5000);
+  }, 15_000);
 
   server.on('close', () => {
     clearInterval(latePaystackWatchSweeper);
@@ -5994,6 +6049,16 @@ Return a structured JSON object:
     return R * c;
   };
 
+  const calculateProgressiveDistanceExtraFeeServer = (distanceKm: number, basePerKmRate: number): number => {
+    const dist = Number(distanceKm);
+    if (!Number.isFinite(dist) || dist <= 3) return 0;
+    const rate = Math.max(0, Number(basePerKmRate) || 0);
+    const tier1Km = Math.max(0, Math.min(dist, 8) - 3);
+    const tier2Km = Math.max(0, Math.min(dist, 15) - 8);
+    const tier3Km = Math.max(0, dist - 15);
+    return Math.round(((tier1Km * rate) + (tier2Km * (rate + 1)) + (tier3Km * (rate + 2))) * 100) / 100;
+  };
+
   const isLiveCourierCodOrderServer = (o: any): boolean => {
     if (!o) return false;
     if (o.isTestOrder || o.isTestPayment) return false;
@@ -6167,7 +6232,7 @@ Return a structured JSON object:
         const batchBasePlatformShare = isBatched
           ? Math.max(0, Math.round((unbatchedBaseFee - orderBaseFee) * 100) / 100)
           : 0;
-        const orderExtraKm = distanceKm > 0 ? Math.max(0, distanceKm - 3) * effectivePerKmRate : 0;
+        const orderExtraKm = distanceKm > 0 ? calculateProgressiveDistanceExtraFeeServer(distanceKm, effectivePerKmRate) : 0;
         const orderGross = Math.round((orderBaseFee + orderExtraKm) * 100) / 100;
         const orderPlatformFee = Math.round(orderGross * 0.05 * 100) / 100;
         const orderTotalPlatformShare = Math.round((batchBasePlatformShare + orderPlatformFee) * 100) / 100;
@@ -7377,8 +7442,16 @@ Do NOT wrap output in markdown code block fence or add commentary text.`;
           let deliveryFees5Percent = 0;
           let tipFees15Percent = 0;
           let deliveryPromoSubsidies = 0;
-          let paystackPlatformFeesNet65 = 0;
+          let paystackPlatformFeesNet = 0;
           let grossGmvProcessed = 0;
+          const PAYSTACK_100_ABSORPTION_CUTOFF_MS = Date.parse('2026-12-18T08:15:00.000Z');
+          const getOrderCreatedMsServer = (rawCreatedAt: any): number => {
+            if (!rawCreatedAt) return NaN;
+            if (typeof rawCreatedAt?.toDate === 'function') return rawCreatedAt.toDate().getTime();
+            if (typeof rawCreatedAt?.seconds === 'number') return rawCreatedAt.seconds * 1000;
+            if (typeof rawCreatedAt?._seconds === 'number') return rawCreatedAt._seconds * 1000;
+            return Date.parse(String(rawCreatedAt));
+          };
           let restaurantSubaccountExcluded = 0;
           let onlineDriverPassThrough = 0;
 
@@ -7409,7 +7482,7 @@ Do NOT wrap output in markdown code block fence or add commentary text.`;
             const batchBasePlatformShare = isBatched
               ? Math.max(0, Math.round((unbatchedBaseFee - orderBaseFee) * 100) / 100)
               : 0;
-            const orderExtraKm = distanceKm > 0 ? Math.max(0, distanceKm - 3) * effectivePerKmRate : 0;
+            const orderExtraKm = distanceKm > 0 ? calculateProgressiveDistanceExtraFeeServer(distanceKm, effectivePerKmRate) : 0;
             const grossDel = Math.round((orderBaseFee + orderExtraKm) * 100) / 100;
             const fivePct = Math.round(grossDel * 0.05 * 100) / 100;
             const totalPlatformDel = Math.round((batchBasePlatformShare + fivePct) * 100) / 100;
@@ -7465,16 +7538,25 @@ Do NOT wrap output in markdown code block fence or add commentary text.`;
             }
 
             const psTotalFee = Math.round((total * 0.02 * 1.15) * 100) / 100;
-            const psRest35 = Math.round(psTotalFee * 0.35 * 100) / 100;
-            const psPlat65 = Math.max(0, Math.round((psTotalFee - psRest35) * 100) / 100);
+            const createdMs = getOrderCreatedMsServer(o.createdAt);
+            let psRestRatio = 0;
+            if (o.paystackFeePlatformAbsorbed === true || o.paystackFeeRestaurantShareRatio === 0) {
+              psRestRatio = 0;
+            } else if (typeof o.paystackFeeRestaurantShareRatio === 'number' && Number.isFinite(o.paystackFeeRestaurantShareRatio)) {
+              psRestRatio = Math.min(1, Math.max(0, o.paystackFeeRestaurantShareRatio));
+            } else if (Number.isFinite(createdMs) && createdMs < PAYSTACK_100_ABSORPTION_CUTOFF_MS) {
+              psRestRatio = 0.35;
+            }
+            const psRestShare = Math.round(psTotalFee * psRestRatio * 100) / 100;
+            const psPlatShare = Math.max(0, Math.round((psTotalFee - psRestShare) * 100) / 100);
 
             grossGmvProcessed += total;
             platformServiceFees += svcRev;
             merchantCommissions += commRev;
             deliveryFees5Percent += platDelRev;
             tipFees15Percent += tipFee15;
-            paystackPlatformFeesNet65 += psPlat65;
-            restaurantSubaccountExcluded += Math.max(0, restFood + restInHouseDel - psRest35);
+            paystackPlatformFeesNet += psPlatShare;
+            restaurantSubaccountExcluded += Math.max(0, restFood + restInHouseDel - psRestShare);
           });
 
           let codDriver5PctFees = 0;
@@ -7484,7 +7566,7 @@ Do NOT wrap output in markdown code block fence or add commentary text.`;
           deliveryFees5Percent = Math.round((deliveryFees5Percent + codDriver5PctFees) * 100) / 100;
           liveTurnover = Math.round((platformServiceFees + merchantCommissions + deliveryFees5Percent + tipFees15Percent) * 100) / 100;
 
-          let totalOperatingExpenses = deliveryPromoSubsidies + paystackPlatformFeesNet65;
+          let totalOperatingExpenses = deliveryPromoSubsidies + paystackPlatformFeesNet;
           let vatEligibleExpenses = 0;
           if (expSnap?.docs) {
             expSnap.docs.forEach((d: any) => {
@@ -7538,7 +7620,7 @@ Do NOT wrap output in markdown code block fence or add commentary text.`;
               deliveryFees5Percent: Number(deliveryFees5Percent.toFixed(2)),
               tipFees15Percent: Number(tipFees15Percent.toFixed(2)),
             },
-            paystackPlatformNetFeesDeducted: Number(paystackPlatformFeesNet65.toFixed(2)),
+            paystackPlatformNetFeesDeducted: Number(paystackPlatformFeesNet.toFixed(2)),
             vatThresholdAmount,
             voluntaryVatThreshold,
             progressPercentage: Math.min(100, (liveTurnover / vatThresholdAmount) * 100),
@@ -8377,7 +8459,7 @@ Status: DISPATCHED_SUCCESSFULLY
     }
   }, 6 * 60 * 60 * 1000);
 
-  // Server-side 5-second sweeper for HQ Driver Portal 60-second peer call reminder push
+  // Server-side 15-second sweeper for HQ Driver Portal 60-second peer call reminder push
   setInterval(async () => {
     try {
       if (!db) return;
@@ -8401,7 +8483,7 @@ Status: DISPATCHED_SUCCESSFULLY
     } catch {
       // Quietly ignore transient background sweep read errors
     }
-  }, 5000);
+  }, 15_000);
 
   // Dedicated Webhook endpoint for /api/crave/webhook
   app.post("/api/crave/webhook", async (req, res) => {
@@ -8436,6 +8518,136 @@ Status: DISPATCHED_SUCCESSFULLY
   });
 
 
+
+  // Keepalive-friendly live driver GPS relay endpoint (supports Firebase Auth and in-house driver sessions)
+  app.post("/api/driver/location", async (req: express.Request, res: express.Response) => {
+    if (!db) return res.status(503).json({ success: false, error: "Location database is unavailable" });
+
+    const body = req.body || {};
+    const driverId = typeof body.driverId === 'string' ? body.driverId.trim() : '';
+    const lat = Number(body.lat);
+    const lng = Number(body.lng);
+    const heading = typeof body.heading === 'number' && Number.isFinite(body.heading) ? body.heading : 0;
+    const speed = typeof body.speed === 'number' && Number.isFinite(body.speed) ? body.speed : 0;
+    const status = body.status === 'offline' ? 'offline' : 'online';
+    const trackingActive = status === 'online' && body.trackingActive !== false;
+
+    if (!driverId) {
+      return res.status(400).json({ success: false, error: "driverId is required" });
+    }
+
+    const hasValidCoords =
+      Number.isFinite(lat) &&
+      Number.isFinite(lng) &&
+      Math.abs(lat) <= 90 &&
+      Math.abs(lng) <= 180 &&
+      !(lat === 0 && lng === 0);
+
+    if (status === 'online' && trackingActive && !hasValidCoords && !body.heartbeatOnly) {
+      return res.status(400).json({ success: false, error: "Valid lat and lng coordinates are required" });
+    }
+
+    try {
+      let authorized = false;
+      const idToken = extractFirebaseIdToken(req);
+
+      if (idToken) {
+        try {
+          const decoded = await verifyFirebaseToken(idToken);
+          const callerEmail = String(decoded.email || '').toLowerCase();
+          if (decoded.uid === driverId) {
+            authorized = true;
+          } else {
+            const callerSnap = await db.collection('users').doc(decoded.uid).get();
+            const callerProfile = callerSnap.exists ? callerSnap.data() || {} : {};
+            const expectedInHouseId = callerProfile.inHouseRestaurantId && (callerProfile.inHouseDriverEmail || callerEmail)
+              ? `inhouse_${callerProfile.inHouseRestaurantId}_${String(callerProfile.inHouseDriverEmail || callerEmail).toLowerCase().replace(/[^a-z0-9]/g, '_')}`
+              : '';
+            if (
+              ['admin', 'admin_senior', 'admin_junior', 'owner'].includes(callerProfile.role) ||
+              (expectedInHouseId && driverId === expectedInHouseId)
+            ) {
+              authorized = true;
+            }
+          }
+        } catch {
+          // Fall through to in-house credential check if provided
+        }
+      }
+
+      if (!authorized && body.isInHouseDriver && body.inHouseRestaurantId && body.driverEmail && body.inHouseAccessCode) {
+        const cleanEmail = String(body.driverEmail).trim().toLowerCase();
+        const restId = String(body.inHouseRestaurantId).trim();
+        const expectedInHouseId = `inhouse_${restId}_${cleanEmail.replace(/[^a-z0-9]/g, '_')}`;
+        if (driverId === expectedInHouseId) {
+          const ihSnap = await db.collection('in_house_drivers').doc(`${restId}_${cleanEmail}`).get();
+          const ihData = ihSnap.exists ? ihSnap.data() || {} : null;
+          if (ihData && ihData.status !== 'revoked' && String(ihData.accessCode || '').trim() === String(body.inHouseAccessCode).trim()) {
+            authorized = true;
+          } else {
+            const restSnap = await db.collection('restaurants').doc(restId).get();
+            const restList = restSnap.exists && Array.isArray(restSnap.data()?.inHouseDrivers) ? restSnap.data().inHouseDrivers : [];
+            const matched = restList.find(
+              (d: any) =>
+                d?.status !== 'revoked' &&
+                String(d?.email || '').trim().toLowerCase() === cleanEmail &&
+                String(d?.accessCode || '').trim() === String(body.inHouseAccessCode).trim()
+            );
+            if (matched) authorized = true;
+          }
+        }
+      }
+
+      if (!authorized) {
+        return res.status(401).json({ success: false, error: "Unauthorized driver location update" });
+      }
+
+      const payload: Record<string, any> = {
+        driverId,
+        status,
+        trackingActive,
+        lastUpdated: FieldValue.serverTimestamp(),
+        lastPingIso: new Date().toISOString(),
+      };
+
+      if (typeof body.driverName === 'string' && body.driverName.trim()) {
+        payload.driverName = body.driverName.trim();
+      }
+      if (typeof body.driverEmail === 'string' && body.driverEmail.trim()) {
+        payload.driverEmail = body.driverEmail.trim().toLowerCase();
+      }
+      if (typeof body.driverPhone === 'string' && body.driverPhone.trim()) {
+        payload.driverPhone = body.driverPhone.trim();
+      }
+      if (typeof body.vehicleType === 'string' && body.vehicleType.trim()) {
+        payload.vehicleType = body.vehicleType.trim();
+      }
+      if (body.isInHouseDriver) {
+        payload.isInHouseDriver = true;
+        if (typeof body.inHouseRestaurantId === 'string') payload.inHouseRestaurantId = body.inHouseRestaurantId;
+        if (typeof body.inHouseDriverId === 'string') payload.inHouseDriverId = body.inHouseDriverId;
+      } else if (typeof body.hqId === 'string' && body.hqId.trim()) {
+        payload.hqId = body.hqId.trim();
+        payload.hqName = typeof body.hqName === 'string' ? body.hqName : '';
+        payload.hqEmail = typeof body.hqEmail === 'string' ? body.hqEmail : '';
+      }
+
+      if (hasValidCoords && status === 'online' && trackingActive) {
+        payload.lat = lat;
+        payload.lng = lng;
+        payload.heading = heading;
+        payload.speed = speed;
+        payload.locationUpdatedAt = FieldValue.serverTimestamp();
+        payload.locationUpdatedIso = new Date().toISOString();
+      }
+
+      await db.collection('driver_locations').doc(driverId).set(payload, { merge: true });
+      return res.status(200).json({ success: true, driverId, status, hasCoords: hasValidCoords });
+    } catch (err: any) {
+      console.error('[Driver Location Relay] Failed:', err?.message || err);
+      return res.status(500).json({ success: false, error: err?.message || 'Failed to update driver location' });
+    }
+  });
 
   // Vite middleware for development
   if (process.env.NODE_ENV !== "production") {

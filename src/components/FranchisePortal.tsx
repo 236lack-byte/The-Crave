@@ -1600,7 +1600,7 @@ export default function FranchisePortal() {
         <div className="space-y-8">
           <div>
             <h3 className="font-extrabold text-stone-900 text-base">Promotional Ad Banners</h3>
-            <p className="text-xs text-stone-500 mt-0.5">Upload custom promotional ad banners for your franchise outlets. Banners are targeted to local customers within 6km of your outlets.</p>
+            <p className="text-xs text-stone-500 mt-0.5">Upload custom promotional ad banners for your franchise outlets. Banners are targeted to local customers within each outlet&apos;s configured visibility perimeter.</p>
           </div>
 
           {/* Monthly Allowance Badge Banner */}

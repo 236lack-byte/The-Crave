@@ -2,7 +2,7 @@ import { Order, UserProfile, DriverHq } from '../types';
 import {
   calculateDriverTipShare,
   calculatePlatformTipFee,
-  calculatePaystackFee,
+  calculateOrderPaystackFeeSplit,
   calculateOrderDeliveryEarningsFromPricing,
   isOrderBatched,
   DeliveryPricingConfig
@@ -496,9 +496,9 @@ export interface AccountingSummary {
 
   // Cost of Sales & Operational Expenses
   courierPayoutsExpense: number; // Platform-borne delivery subsidies / direct manual driver expenses (excl. 95%/85% pass-through)
-  paystackProcessingFees: number; // Platform's 65% net share of Paystack fees (after 35% merchant recovery)
-  paystackGrossTotalFees: number; // Gross 2% + VAT across checkout volume before 35% merchant recovery
-  paystackRestaurantRecovery35Percent: number; // 35% Paystack fee recovered from merchant subaccount splits
+  paystackProcessingFees: number; // Platform's net Paystack fee expense (100% going forward; 65% on pre-cutoff legacy orders)
+  paystackGrossTotalFees: number; // Gross 2% + VAT across checkout volume
+  paystackRestaurantRecovery35Percent: number; // Historical 35% Paystack fee recovered from pre-cutoff merchant subaccount splits (0 going forward)
   cloudRunHostingExpense: number;
   marketingExpense: number;
   salariesAndWages: number;
@@ -523,7 +523,7 @@ export interface AccountingSummary {
   // Paystack T+1 Settlement Pipeline & Cash Timing Gap
   paystackGrossSales: number; // Gross customer checkout volume on Paystack
   paystackPlatformGrossCollected: number; // Platform + Driver portion routed to Platform Paystack account (excl. merchant subaccounts)
-  paystackEstimatedFees: number; // Platform's net Paystack fee cost (65% share)
+  paystackEstimatedFees: number; // Platform's net Paystack fee cost (100% going forward; 65% historical)
   paystackNetExpected: number; // Net cash expected to settle into Platform Capitec account
   paystackDepositedInBank: number;
   paystackInTransitPipeline: number;
@@ -621,7 +621,7 @@ export interface PlatformOrderRevenueBreakdown {
  * 1) Platform Earned Taxable Revenue (Service Fees + Merchant Commissions + 5% Delivery Fees + 15% Tip Fees)
  * 2) Restaurant Paystack Subaccount Pass-Through (Excluded from Platform Turnover & Output VAT)
  * 3) Independent Contractor Driver Pass-Through (95% Delivery + 85% Tip -> #2010 SARS 3616, Excluded from Revenue & PAYE)
- * 4) 65% Platform / 35% Restaurant Paystack Fee Split
+ * 4) 100% Platform Paystack Fee Absorption going forward (preserving pre-cutoff 65%/35% legacy orders)
  */
 export function calculatePlatformOrderBreakdown(
   o: Order,
@@ -710,12 +710,14 @@ export function calculatePlatformOrderBreakdown(
       100
   ) / 100;
 
-  const paystackTotalGatewayFee = calculatePaystackFee(total);
-  const paystackRestaurantRecovery35 = Math.round(paystackTotalGatewayFee * 0.35 * 100) / 100;
-  const paystackPlatformNetFee65 = Math.max(
-    0,
-    Math.round((paystackTotalGatewayFee - paystackRestaurantRecovery35) * 100) / 100
-  );
+  const paystackFeeSplit = calculateOrderPaystackFeeSplit({
+    ...o,
+    paymentMethod: 'online',
+    totalAmount: total,
+  });
+  const paystackTotalGatewayFee = paystackFeeSplit.totalFee;
+  const paystackRestaurantRecovery35 = paystackFeeSplit.restaurantShare;
+  const paystackPlatformNetFee65 = paystackFeeSplit.platformShare;
 
   const restaurantGrossShare = Math.round((restaurantOriginalFoodShare + restaurantInHouseDeliveryShare) * 100) / 100;
   const restaurantSubaccountPassThrough = Math.max(
@@ -903,7 +905,7 @@ export function calculateAccountingData(
   // Only Platform Fees + Driver Contractor Pass-Through route into Platform Clearing Account #1050/#1020.
   // Restaurant food & in-house delivery shares settle directly to Merchant Paystack Subaccounts.
   const paystackGrossSales = Math.round(grossCustomerPayments * 100) / 100;
-  const paystackEstimatedFees = paystackProcessingFees; // Platform's 65% net fee share after 35% merchant recovery
+  const paystackEstimatedFees = paystackProcessingFees; // Platform's net Paystack fee cost (100% going forward; 65% historical)
 
   let paystackDepositedInBank = 0;
   bankTxs.forEach(bt => {
@@ -1595,7 +1597,7 @@ export async function exportToGoogleSheets(
     [periodEndingDate, 'GJ-005', '2020 Salaried Staff Payroll (SARS EMP201)', '', monthSummary.salariedStaffPayrollLiability.toFixed(2), 'Net Staff Salary Liability'],
     [periodEndingDate, 'GJ-005', '2100 SARS PAYE Tax Payable', '', monthSummary.payeTaxWithheld.toFixed(2), 'Employee Tax Withheld for SARS'],
     [periodEndingDate, 'GJ-005', '2150 SARS UIF Payable', '', monthSummary.uifTotalDeductions.toFixed(2), 'UIF Employee & Employer Deductions'],
-    [periodEndingDate, 'GJ-006', '6010 Bank & Paystack Processing Fees (65% Platform Net)', monthSummary.bankSpeedpointFees.toFixed(2), '', 'Platform 65% Paystack Net Cost (after 35% Merchant Recovery) + Capitec Bank Fees'],
+    [periodEndingDate, 'GJ-006', '6010 Bank & Paystack Processing Fees (Platform Net)', monthSummary.bankSpeedpointFees.toFixed(2), '', monthSummary.paystackRestaurantRecovery35Percent > 0 ? 'Platform Paystack Net Cost (incl. historical 35% merchant recovery) + Capitec Bank Fees' : '100% Platform-Absorbed Paystack Fees + Capitec Bank Fees'],
     [periodEndingDate, 'GJ-006', '1010 Capitec Settled Bank Account', '', monthSummary.bankSpeedpointFees.toFixed(2), 'Bank & Gateway Fees Deducted'],
     ...monthBankTxs.flatMap((bt, idx) => {
       const isDeposit = bt.type === 'INFLOW' || bt.amount > 0;
@@ -1716,7 +1718,7 @@ export async function exportToGoogleSheets(
     ['5100', 'Google Cloud Run Hosting Expense', 'Expense (Period / YTD)', (priorSummary?.cloudRunHostingExpense || 0).toFixed(2), monthSummary.cloudRunHostingExpense.toFixed(2), cumulativeSummary.cloudRunHostingExpense.toFixed(2)],
     ['5200', 'Marketing & Promo Expenditure', 'Expense (Period / YTD)', (priorSummary?.marketingExpense || 0).toFixed(2), monthSummary.marketingExpense.toFixed(2), cumulativeSummary.marketingExpense.toFixed(2)],
     ['5300', 'Salaries & Staff Wages (Employees Only)', 'Expense (Period / YTD)', (priorSummary?.salariesAndWages || 0).toFixed(2), monthSummary.salariesAndWages.toFixed(2), cumulativeSummary.salariesAndWages.toFixed(2)],
-    ['6010', 'Bank & Paystack Processing Fees (65% Platform Net)', 'Operational Expense (Period / YTD)', (priorSummary?.bankSpeedpointFees || 0).toFixed(2), monthSummary.bankSpeedpointFees.toFixed(2), cumulativeSummary.bankSpeedpointFees.toFixed(2)]
+    ['6010', 'Bank & Paystack Processing Fees (Platform Net)', 'Operational Expense (Period / YTD)', (priorSummary?.bankSpeedpointFees || 0).toFixed(2), monthSummary.bankSpeedpointFees.toFixed(2), cumulativeSummary.bankSpeedpointFees.toFixed(2)]
   ];
 
   valueRanges.push({
@@ -1746,7 +1748,7 @@ export async function exportToGoogleSheets(
     ['5100', 'Google Cloud Run Hosting', (priorSummary?.cloudRunHostingExpense || 0).toFixed(2), monthSummary.cloudRunHostingExpense.toFixed(2), cumulativeSummary.cloudRunHostingExpense.toFixed(2), '0.00'],
     ['5200', 'Marketing Expenses', (priorSummary?.marketingExpense || 0).toFixed(2), monthSummary.marketingExpense.toFixed(2), cumulativeSummary.marketingExpense.toFixed(2), '0.00'],
     ['5300', 'Salaries & Wages', (priorSummary?.salariesAndWages || 0).toFixed(2), monthSummary.salariesAndWages.toFixed(2), cumulativeSummary.salariesAndWages.toFixed(2), '0.00'],
-    ['6010', 'Bank & Paystack Fees (65% Platform Net)', (priorSummary?.bankSpeedpointFees || 0).toFixed(2), monthSummary.bankSpeedpointFees.toFixed(2), cumulativeSummary.bankSpeedpointFees.toFixed(2), '0.00'],
+    ['6010', 'Bank & Paystack Fees (Platform Net)', (priorSummary?.bankSpeedpointFees || 0).toFixed(2), monthSummary.bankSpeedpointFees.toFixed(2), cumulativeSummary.bankSpeedpointFees.toFixed(2), '0.00'],
     [],
     ['TOTALS', 'ACCOUNTING BALANCE VERIFICATION (THROUGH MONTH-END)', '', '', totalDebits.toFixed(2), totalCredits.toFixed(2)],
     ['BANK CONTINUITY CHECK', `Opening B/F (${openingCash.toFixed(2)}) + Inflows (${monthSummary.reconciliationAudit.totalPeriodInflows.toFixed(2)}) - Outflows (${monthSummary.reconciliationAudit.totalPeriodOutflows.toFixed(2)}) = Closing (${bankClosing.toFixed(2)})`, '', '', '', `${monthSummary.reconciliationAudit.varianceZAR.toFixed(2)} ZAR Variance`]
@@ -1782,7 +1784,7 @@ export async function exportToGoogleSheets(
     ['Google Cloud Run Hosting & Infrastructure', (-monthSummary.cloudRunHostingExpense).toFixed(2)],
     ['Marketing & Brand Promotion', (-monthSummary.marketingExpense).toFixed(2)],
     ['Salaries, Staff Wages & Allowances (EMP201 Employees Only)', (-monthSummary.salariesAndWages).toFixed(2)],
-    ['Paystack (65% Platform Net) & Capitec Bank Fees (#6010)', (-monthSummary.bankSpeedpointFees).toFixed(2)],
+    ['Paystack & Capitec Bank Fees (#6010 Platform Net)', (-monthSummary.bankSpeedpointFees).toFixed(2)],
     ['Other General Operational Expenses', (-monthSummary.otherExpenses).toFixed(2)],
     ['TOTAL OPERATING EXPENSES', (-monthSummary.totalExpenses + monthSummary.courierPayoutsExpense).toFixed(2)],
     [],
@@ -2166,10 +2168,12 @@ export function generateErpJournalEntriesCsv(
     [
       dateStr,
       '#6010',
-      'Capitec Bank & Paystack Net Fees (65% Platform Period)',
+      'Capitec Bank & Paystack Net Fees (Platform Period)',
       summary.bankSpeedpointFees.toFixed(2),
       '0.00',
-      `Period Account Fees & 65% Platform Net Gateway Charges — ${periodLabel}`,
+      summary.paystackRestaurantRecovery35Percent > 0
+        ? `Period Account Fees & Platform Net Gateway Charges — ${periodLabel}`
+        : `Period Account Fees & 100% Platform Gateway Charges — ${periodLabel}`,
       'INPUT_VAT',
       'VERIFIED'
     ]

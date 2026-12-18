@@ -118,7 +118,7 @@ The Platform and the Merchant may collectively be referred to as the "Parties" a
     d) Owner Special Tier: 5% - 6.9% Owner-approved commission rate (includes 2 free ad banners/month).
     e) Extras / Add-ons Fee: 10% applied to optional menu add-ons and extras.
     f) Unified Customer Service Fee & Full Delivery Pricing: Customer service fees are R2.70 on food subtotals under R50.00 and R3.00 on subtotals R50.00 and above. Customers pay full delivery fees with zero promotional or batch delivery fee discounts.
-3.2 Payment Processing, Subaccount Splits & Gateway Fees: Transactions are collected via Paystack. Paystack card processing fees (2.0% + 15% VAT on fee) are split 65% Platform and 35% Merchant. The Merchant's original food payout (less its 35% Paystack fee share and any active ledger debt recoveries, such as duplicate multi-charge refund reversals under pendingRefundDebt) settles directly into the Merchant's linked Paystack Subaccount, while Platform fees and driver funds settle separately.
+3.2 Payment Processing, Subaccount Splits & Gateway Fees: Transactions are collected via Paystack. Paystack card processing fees (2.0% + 15% VAT on fee) are 100% absorbed by The Crave Platform (0% deducted from the Merchant and 0% deducted from Drivers). The Merchant's original food payout (less any active ledger debt recoveries, such as duplicate multi-charge refund reversals under pendingRefundDebt) settles directly into the Merchant's linked Paystack Subaccount, while Platform fees and driver funds settle separately.
 3.3 Payout Cycles: Subaccount settlements run via Paystack's payout rail, with fallback EFT settlements processed weekly on Fridays to the Merchant’s verified business bank account. The Platform will explicitly reject payouts to unverified personal bank accounts.
 3.4 Independent Tax Liability: The Platform only declares its earned service fees, commissions, 5% delivery fees (plus R5.00/order batched base retention), and 15% tip fees to SARS. The Merchant bears 100% sole statutory responsibility for declaring and paying SARS taxes on its subaccount food sales.
 
@@ -248,7 +248,7 @@ NOW THEREFORE, the Parties agree as follows under South African law:
 5. LOW COMMISSION RATES AND FINANCIAL TERMS
 ------------------------------------------------------------------------
 5.1 Informal Outlet Commission Tier: Informal Kota Spots operate on the unified 7% Basic / 8% Silver / 9% Gold (or 5% - 6.9% Owner Special) commission tier + 10% Extras fee, with a unified customer service fee of R2.70 (subtotals under R50.00) or R3.00 (R50.00+). For in-house deliveries, a 5% platform logistics fee applies only if the delivery fee exceeds R10.00.
-5.2 Shared Gateway Fees & Duplicate Refund Ledger: Paystack payment gateway card processing fees are split 65% Platform and 35% Merchant. If an accidental multi-charge duplicate payment is refunded to a customer after Paystack subaccount splitting, the Merchant's subaccount portion is reconciled via the pendingRefundDebt ledger.
+5.2 Platform-Absorbed Gateway Fees & Duplicate Refund Ledger: Paystack payment gateway card processing fees are 100% absorbed by the Platform (0% charged to the Merchant). If an accidental multi-charge duplicate payment is refunded to a customer after Paystack subaccount splitting, the Merchant's subaccount portion is reconciled via the pendingRefundDebt ledger.
 5.3 Subaccount & Weekly Payouts: Merchant food shares settle via Paystack subaccount splits or weekly Friday EFT payouts to the Merchant's nominated bank account.
 
 ------------------------------------------------------------------------
@@ -385,12 +385,12 @@ DIGITAL LOGGING AND AUDIT TRAIL DATA
                 <Check className="text-[#0a9396] shrink-0 mt-0.5" size={16} />
                 <div>
                   <h4 className="text-xs font-bold text-white">
-                    {isInformalSpot ? 'Unified Low Tiers (7%–9% / 5%–6.9%)' : 'Fair Tiers (7%–9%) & 65/35 Gateway Split'}
+                    {isInformalSpot ? 'Unified Low Tiers (7%–9% / 5%–6.9%)' : 'Fair Tiers (7%–9%) & 0% Paystack Fees'}
                   </h4>
                   <p className="text-[10px] text-stone-400">
                     {isInformalSpot 
-                      ? '7% Basic / 8% Silver / 9% Gold (5%–6.9% Owner Special) + 10% Extras, R2.70/R3.00 service fee, and 65% platform / 35% merchant Paystack fee split.' 
-                      : 'Unified 7% Basic, 8% Silver, 9% Gold (or 5%–6.9% Owner Special) + 10% Extras, added on top of your menu price with a 65/35 Paystack fee split.'}
+                      ? '7% Basic / 8% Silver / 9% Gold (5%–6.9% Owner Special) + 10% Extras, R2.70/R3.00 service fee, and 100% platform-absorbed Paystack fees (0% merchant fee).' 
+                      : 'Unified 7% Basic, 8% Silver, 9% Gold (or 5%–6.9% Owner Special) + 10% Extras, added on top of your menu price with 100% platform-absorbed Paystack fees.'}
                   </p>
                 </div>
               </div>
@@ -555,7 +555,7 @@ DIGITAL LOGGING AND AUDIT TRAIL DATA
                   <h3 className="text-xs font-bold text-white uppercase mt-4">5. LOW COMMISSION RATES AND FINANCIAL TERMS</h3>
                   5.1 <strong className="text-white">Informal Outlet Commission Tier:</strong> Informal Kota Spots operate on the unified <strong className="text-purple-400">7% Basic / 8% Silver / 9% Gold (or 5% - 6.9% Owner Special) commission tier + 10% Extras</strong> with a customer service fee of R2.70 (under R50.00) or R3.00 (R50.00+). In-house deliveries carry a 5% platform logistics fee only when the delivery fee exceeds R10.00.
                   <br/>
-                  5.2 <strong className="text-white">Shared Gateway Fees &amp; Duplicate Refunds:</strong> Paystack payment gateway card processing fees are split 65% Platform and 35% Merchant. Subaccount-split duplicate refunds are reconciled via pendingRefundDebt.
+                  5.2 <strong className="text-white">Platform-Absorbed Gateway Fees &amp; Duplicate Refunds:</strong> Paystack payment gateway card processing fees are 100% absorbed by the Platform (0% charged to the Merchant). Subaccount-split duplicate refunds are reconciled via pendingRefundDebt.
                   <br/>
                   5.3 <strong className="text-white">Payout Schedule:</strong> Paystack subaccounts settle directly, with fallback EFT payouts processed weekly on Fridays.
                   
@@ -612,7 +612,7 @@ DIGITAL LOGGING AND AUDIT TRAIL DATA
                   <br/>
                   • <strong className="text-purple-400">Owner Special (5% - 6.9%) &amp; Extras (10%):</strong> Owner-approved rates (2 free ad banners/mo); 10% platform fee on optional extras. Unified customer service fee: R2.70 (&lt;R50) / R3.00 (R50+); full delivery fees apply with no discounts.
                   <br/>
-                  3.2 <strong className="text-white">Payment Processing &amp; Subaccounts:</strong> Paystack gateway card processing fees are split <strong className="text-white">65% Platform and 35% Merchant</strong>. Original menu payouts (less 35% Paystack share and any active debt/duplicate refund recovery via <code className="text-amber-300">pendingRefundDebt</code>) route directly to the Merchant&apos;s Paystack Subaccount.
+                  3.2 <strong className="text-white">Payment Processing &amp; Subaccounts:</strong> Paystack gateway card processing fees are <strong className="text-white">100% absorbed by the Platform (0% Merchant)</strong>. Original menu payouts (less any active debt/duplicate refund recovery via <code className="text-amber-300">pendingRefundDebt</code>) route directly to the Merchant&apos;s Paystack Subaccount.
                   <br/>
                   3.3 <strong className="text-white">Payout Cycles &amp; Tax Responsibility:</strong> Subaccounts settle directly via Paystack, with fallback EFT payouts processed <strong className="text-white">Weekly on Fridays</strong> to verified business accounts. Each Merchant is 100% solely responsible for SARS tax filings on its own food sales revenue.
                   

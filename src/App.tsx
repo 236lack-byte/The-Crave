@@ -300,9 +300,11 @@ const Home = () => {
 
   const isResolvingAuth = loading || authChecking;
 
-  // If auth check completes and confirms there is no active session, clear the flag
+  // Keep flag synchronized with active restoration or confirmed sign-out
   useEffect(() => {
-    if (!isResolvingAuth && !user) {
+    if (user || (isResolvingAuth && hasPreviousLoginSession())) {
+      setHadPreviousSession(true);
+    } else if (!isResolvingAuth && !user) {
       setHadPreviousSession(false);
     }
   }, [isResolvingAuth, user]);

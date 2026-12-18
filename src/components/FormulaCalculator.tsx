@@ -132,7 +132,7 @@ export default function FormulaCalculator() {
           cardFee = order.subtotal * (restMerchantCardRate / 100);
         } else if (restCardFeeMode === 'paystack') {
           // Paystack charges on the entire transaction (subtotal + deliveryFee + serviceFee + orderExtraDistance)
-          // Current live split: 65% Platform / 35% Restaurant (configurable via paystackRestaurantSplitPct)
+          // Current live split: 100% Platform / 0% Restaurant (configurable via paystackRestaurantSplitPct)
           const fullGatewayFee = calculatePaystackFeeValue(order.subtotal + order.deliveryFee + order.serviceFee + orderExtraDistance);
           cardFee = Math.round(fullGatewayFee * (paystackRestaurantSplitPct / 100) * 100) / 100;
         }
@@ -639,14 +639,14 @@ export default function FormulaCalculator() {
                           </button>
                           <button
                             type="button"
-                            onClick={() => setPaystackRestaurantSplitPct(50)}
+                            onClick={() => setPaystackRestaurantSplitPct(35)}
                             className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition-all ${
-                              paystackRestaurantSplitPct === 50
+                              paystackRestaurantSplitPct === 35
                                 ? 'bg-stone-900 border-stone-900 text-white'
                                 : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-100'
                             }`}
                           >
-                            50/50
+                            65/35 Legacy
                           </button>
                           <input
                             type="number"
@@ -943,7 +943,7 @@ export default function FormulaCalculator() {
                     {formatZAR(restResult.totalRestaurantPayout)}
                   </div>
                   <p className="text-[11px] text-stone-400 mt-1">
-                    Combined net pay transferred to the merchant subaccount for all orders after platform commissions ({restResult.activeCommissionRate}%) and 35% gateway deductions.
+                    Combined net pay transferred to the merchant subaccount for all orders after platform commissions ({restResult.activeCommissionRate}%) and {restCardFeeMode === 'paystack' ? (paystackRestaurantSplitPct === 0 ? '0% gateway deductions (100% absorbed by platform)' : `${paystackRestaurantSplitPct}% gateway deductions`) : restCardFeeMode === 'percentage' ? `${restMerchantCardRate}% gateway deductions` : '0% gateway deductions'}.
                   </p>
                 </div>
 

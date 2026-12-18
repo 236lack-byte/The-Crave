@@ -135,7 +135,7 @@ For each additional dependent: R246 per month`;
       ['Platform Merchant Commissions (7%-9% / 5%-6.9% + 10% Extras)', (complianceStatus.platformFeeBreakdown?.merchantCommissions || 0).toFixed(2)],
       ['Platform 5% Delivery Fees (Online, COD & In-House >R10)', (complianceStatus.platformFeeBreakdown?.deliveryFees5Percent || 0).toFixed(2)],
       ['Platform 15% Tip Fees', (complianceStatus.platformFeeBreakdown?.tipFees15Percent || 0).toFixed(2)],
-      ['Platform Net Paystack Gateway Fees Deducted (65% Share)', (complianceStatus.paystackPlatformNetFeesDeducted || 0).toFixed(2)],
+      ['Platform Net Paystack Gateway Fees Deducted', (complianceStatus.paystackPlatformNetFeesDeducted || 0).toFixed(2)],
       [''],
       ['--- SARS VAT201 RETURN (VALUE ADDED TAX ON PLATFORM FEES ONLY) ---'],
       ['Platform Taxable Turnover (ZAR)', complianceStatus.cumulativeTurnover.toFixed(2)],
