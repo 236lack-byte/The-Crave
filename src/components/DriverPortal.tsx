@@ -6,8 +6,8 @@ import { sendOrderReceipt } from '../services/emailService';
 import { dispatchDriverArrivedPush } from '../services/pushNotificationService';
 import { formatCurrency, cn } from '../lib/utils';
 import { playOrderAlarm, stopOrderAlarm } from '../lib/sound';
-import { moveToNextDriver, findAndQueueDrivers, getEffectiveDeliveryDistanceKm, normalizeVehicleType, escalateHqOfferAtOneMinute } from '../utils/assignment';
-import { Truck, MapPin, Phone, MessageSquare, ExternalLink, Loader2, CheckCircle, Navigation, Map as MapIcon, List, Route as RouteIcon, Store, Clock, CreditCard, RefreshCw, Award, Info, User, Landmark, Shield, FileText, Check, AlertCircle, Bike, LogOut, X, Key, BellRing, CheckCircle2, Banknote, ArrowUp, CornerUpLeft, CornerUpRight, ChevronDown, ChevronUp, Crosshair, Flag, Volume2, VolumeX, SkipBack, SkipForward } from 'lucide-react';
+import { moveToNextDriver, findAndQueueDrivers, getEffectiveDeliveryDistanceKm, getHaversineDistance, getMaxOrdersForVehicle, normalizeVehicleType, escalateHqOfferAtOneMinute, optimizeStopsByOsrmDuration, StopSequenceCandidate } from '../utils/assignment';
+import { Truck, MapPin, Phone, MessageSquare, ExternalLink, Loader2, CheckCircle, Navigation, Map as MapIcon, List, Route as RouteIcon, Store, Clock, CreditCard, RefreshCw, Award, Info, User, Landmark, Shield, FileText, Check, AlertCircle, Bike, LogOut, X, Key, BellRing, CheckCircle2, Banknote, ArrowUp, CornerUpLeft, CornerUpRight, ChevronDown, ChevronUp, Crosshair, Flag, Volume2, VolumeX, SkipBack, SkipForward, Wrench, LifeBuoy, Maximize2 } from 'lucide-react';
 import { calculateDriverDue, calculateDriverTipShare, resolveEffectiveDeliveryRates, DeliveryPricingConfig } from '../lib/payouts';
 import { completeOrderDeliveryWithCodSettlement } from '../utils/codSettlement';
 import { isOwnerAccount236, isTheCraveRestaurant } from '../utils/ownerScoping';
@@ -42,7 +42,7 @@ const getOrderIcon = (index: number) => {
   if (cached) return cached;
   const icon = L.divIcon({
     className: 'custom-div-icon',
-    html: `<div style="background-color: #0a9396; color: white; width: 28px; height: 28px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-weight: bold; border: 2px solid white; box-shadow: 0 2px 5px rgba(0,0,0,0.2); font-size: 12px;">${index + 1}</div>`,
+    html: `<div style="background-color: #0a9396; color: white; width: 28px; height: 28px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-weight: 800; border: 2px solid white; box-shadow: 0 2px 6px rgba(0,0,0,0.35); font-size: 12px;">${index + 1}</div>`,
     iconSize: [28, 28],
     iconAnchor: [14, 14]
   });
@@ -50,20 +50,36 @@ const getOrderIcon = (index: number) => {
   return icon;
 };
 
+// Cached Continuous Stop Numbered Pickup Icons (1..N unified with delivery sequence)
+const pickupStopIconCache = new Map<string, L.DivIcon>();
+const getPickupStopIcon = (stepNum: number, variant: 'pickup' | 'rescue' = 'pickup') => {
+  const cacheKey = `${variant}-${stepNum}`;
+  const cached = pickupStopIconCache.get(cacheKey);
+  if (cached) return cached;
+  const bg = variant === 'rescue' ? '#e11d48' : '#d97706';
+  const icon = L.divIcon({
+    className: 'custom-div-icon',
+    html: `<div style="background-color: ${bg}; color: white; width: 32px; height: 32px; border-radius: 10px; display: flex; align-items: center; justify-content: center; font-weight: 900; border: 2.5px solid white; box-shadow: 0 4px 10px rgba(0,0,0,0.35); font-size: 13px;">${stepNum}</div>`,
+    iconSize: [32, 32],
+    iconAnchor: [16, 16]
+  });
+  pickupStopIconCache.set(cacheKey, icon);
+  return icon;
+};
+
+const detourStopIcon = L.divIcon({
+  className: 'custom-div-icon',
+  html: `<div style="background-color: #ef4444; color: white; width: 24px; height: 24px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-weight: 900; border: 2px dashed white; box-shadow: 0 2px 8px rgba(239, 68, 68, 0.55); font-size: 11px;">+</div>`,
+  iconSize: [24, 24],
+  iconAnchor: [12, 12]
+});
+
 // Highlighted OSM Turn Step Marker
 const turnFocusIcon = L.divIcon({
   className: 'custom-div-icon',
   html: `<div style="width: 22px; height: 22px; border-radius: 9999px; background: #10b981; border: 3px solid #ffffff; box-shadow: 0 0 0 6px rgba(16, 185, 129, 0.35), 0 4px 12px rgba(0,0,0,0.5);"></div>`,
   iconSize: [22, 22],
   iconAnchor: [11, 11]
-});
-
-// Custom Restaurant Pickup Icon
-const pickupMarkerIcon = L.divIcon({
-  className: 'custom-div-icon',
-  html: `<div style="background-color: #bb3e03; color: white; width: 32px; height: 32px; border-radius: 10px; display: flex; align-items: center; justify-content: center; border: 3px solid white; box-shadow: 0 4px 10px rgba(187, 62, 3, 0.3);"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m2 7 4.41-4.41A2 2 0 0 1 7.83 2h8.34a2 2 0 0 1 1.42.59L22 7"/><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><path d="M15 22v-4a2 2 0 0 0-2-2h-2a2 2 0 0 0-2 2v4"/><path d="M2 7h20"/><path d="M22 7v3a2 2 0 0 1-2 2v0a2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 16 12a2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 12 12a2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 8 12a2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 4 12v0a2 2 0 0 1-2-2V7"/></svg></div>`,
-  iconSize: [32, 32],
-  iconAnchor: [16, 16]
 });
 
 interface OsmGuideStep {
@@ -226,7 +242,8 @@ function MapStabilityController({
   isDefaultCenter = false,
   focusVersion = 0,
   focusPoints = null,
-  stepFocusTarget = null
+  stepFocusTarget = null,
+  isFullScreenMap = false
 }: {
   center: [number, number];
   zoom: number;
@@ -234,12 +251,24 @@ function MapStabilityController({
   focusVersion?: number;
   focusPoints?: [number, number][] | null;
   stepFocusTarget?: { lat: number; lng: number; seq: number } | null;
+  isFullScreenMap?: boolean;
 }) {
   const map = useMap();
   const hasCenteredOnRealLocationRef = useRef(false);
   const hasUserInteractedRef = useRef(false);
   const lastFocusVersionRef = useRef(0);
   const lastStepSeqRef = useRef(0);
+
+  useEffect(() => {
+    const t1 = window.setTimeout(() => { try { map.invalidateSize({ animate: false }); } catch {} }, 60);
+    const t2 = window.setTimeout(() => { try { map.invalidateSize({ animate: false }); } catch {} }, 220);
+    const t3 = window.setTimeout(() => { try { map.invalidateSize({ animate: false }); } catch {} }, 420);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+      window.clearTimeout(t3);
+    };
+  }, [map, isFullScreenMap]);
 
   useEffect(() => {
     const container = map.getContainer();
@@ -403,6 +432,17 @@ export default function DriverPortal() {
   });
   const [stepFocusTarget, setStepFocusTarget] = useState<{ lat: number; lng: number; seq: number } | null>(null);
   const [isRoutePanelCollapsed, setIsRoutePanelCollapsed] = useState<boolean>(false);
+  const [isFullScreenMap, setIsFullScreenMap] = useState<boolean>(false);
+  const [osrmOrderedStopIds, setOsrmOrderedStopIds] = useState<string[] | null>(null);
+  const [redDetourPreview, setRedDetourPreview] = useState<{
+    offerId: string;
+    coordinates: [number, number][];
+    extraKm: number;
+    extraMinutes: number;
+    targetStopPoints: Array<{ lat: number; lng: number; label: string }>;
+  } | null>(null);
+  const skipNextAutoRerouteRef = useRef<boolean>(false);
+  const prevActiveRouteSigRef = useRef<string>('');
   const [voiceNavEnabled, setVoiceNavEnabled] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('driver_voice_nav_enabled');
@@ -414,6 +454,17 @@ export default function DriverPortal() {
   const voiceNavEnabledRef = useRef(voiceNavEnabled);
   const spokenPreAlertStepRef = useRef<number>(-1);
   const spokenTurnStepRef = useRef<number>(-1);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    if (isFullScreenMap && viewMode === 'map') {
+      const prevOverflow = document.body.style.overflow;
+      document.body.style.overflow = 'hidden';
+      return () => {
+        document.body.style.overflow = prevOverflow;
+      };
+    }
+  }, [isFullScreenMap, viewMode]);
 
   useEffect(() => {
     voiceNavEnabledRef.current = voiceNavEnabled;
@@ -465,6 +516,34 @@ export default function DriverPortal() {
   // Driver "I'm Here" Arrival Notification State
   const [arrivedNotifyingIds, setArrivedNotifyingIds] = useState<string[]>([]);
   const [arrivalSuccessBanner, setArrivalSuccessBanner] = useState<string | null>(null);
+
+  // 20m Pickup Arrival Pop-up State
+  const [pickupArrivalPrompt, setPickupArrivalPrompt] = useState<{
+    stopKey: string;
+    restaurantId: string;
+    restaurantName: string;
+    distanceMeters: number;
+    orders: Order[];
+    nearbyStopsCount?: number;
+  } | null>(null);
+  const dismissedArrivalStopKeysRef = useRef<Set<string>>(new Set());
+
+  // Mechanical Breakdown Cancel & Rescue Handoff State
+  const [mechanicalCancelModal, setMechanicalCancelModal] = useState<{
+    title: string;
+    subtitle: string;
+    orders: Order[];
+    allScopeOrders?: Order[];
+    isPostPickup: boolean;
+  } | null>(null);
+  const [mechanicalIncludeAllVehicleOrders, setMechanicalIncludeAllVehicleOrders] = useState<boolean>(true);
+  const [mechanicalGoOffline, setMechanicalGoOffline] = useState<boolean>(true);
+  const [isSubmittingMechanicalCancel, setIsSubmittingMechanicalCancel] = useState<boolean>(false);
+  const [mechanicalActionFeedback, setMechanicalActionFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [confirmingRescueGroupKey, setConfirmingRescueGroupKey] = useState<string | null>(null);
 
   // In-House Driver Session State
   const [inHouseSession, setInHouseSession] = useState<{
@@ -1078,21 +1157,52 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
     return raw;
   }, [inHouseSession?.vehicleType, vehicleType, profile?.vehicleType]);
 
+  const currentDriverKey = useMemo(() => {
+    return (
+      user?.uid ||
+      inHouseSession?.driverId ||
+      inHouseSession?.driverEmail ||
+      activeLocationDocId ||
+      ''
+    );
+  }, [user?.uid, inHouseSession?.driverId, inHouseSession?.driverEmail, activeLocationDocId]);
+
+  const matchesCurrentDriver = useCallback(
+    (idVal?: string | null, emailVal?: string | null) => {
+      if (user?.uid && idVal === user.uid) return true;
+      if (activeLocationDocId && idVal === activeLocationDocId) return true;
+      if (inHouseSession) {
+        if (idVal && (idVal === inHouseSession.driverId || idVal === inHouseSession.driverEmail)) return true;
+        if (emailVal && emailVal.toLowerCase() === inHouseSession.driverEmail.toLowerCase()) return true;
+      }
+      return false;
+    },
+    [user?.uid, activeLocationDocId, inHouseSession]
+  );
+
   const activeOffer = useMemo(() => {
     const activeDriverEmail = inHouseSession?.driverEmail || user?.email || profile?.email;
     const restrictToCrave = isOwnerAccount236(activeDriverEmail);
     return orders.find(o => {
+      const isPickupOffer = o.status === 'preparing' || o.status === 'ready_for_collection';
+      const isBreakdownRescueOffer =
+        o.status === 'out_for_delivery' &&
+        o.handoffType === 'mechanical_breakdown' &&
+        o.handoffStatus === 'searching';
       if (
-        (o.status !== 'preparing' && o.status !== 'ready_for_collection') ||
+        (!isPickupOffer && !isBreakdownRescueOffer) ||
         o.isCollection ||
         o.orderType === 'collection' ||
         o.assignmentStatus !== 'offered'
       ) {
         return false;
       }
+      if (isBreakdownRescueOffer && matchesCurrentDriver(o.handoffFromDriverId, o.handoffFromDriverEmail)) {
+        return false;
+      }
       if (inHouseSession) {
         if (o.restaurantId !== inHouseSession.restaurantId) return false;
-        if (o.dispatchedToPlatformDriver || o.driverType === 'platform_fleet') return false;
+        if (!isBreakdownRescueOffer && (o.dispatchedToPlatformDriver || o.driverType === 'platform_fleet')) return false;
         const ihEmail = inHouseSession.driverEmail.toLowerCase();
         if (o.assignmentCandidateEmail?.toLowerCase() === ihEmail) return true;
         if (
@@ -1110,11 +1220,16 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
       if (activeLocationDocId && o.assignmentCandidateId === activeLocationDocId) return true;
       return false;
     });
-  }, [orders, user?.uid, user?.email, profile?.email, activeLocationDocId, inHouseSession]);
+  }, [orders, user?.uid, user?.email, profile?.email, activeLocationDocId, inHouseSession, matchesCurrentDriver]);
 
   useEffect(() => {
     if (activeOffer && (isOnline || trackingActive)) {
-      playOrderAlarm("NEW DELIVERY OFFER AVAILABLE!", "/driver", "driver-portal");
+      const isRescue = activeOffer.handoffType === 'mechanical_breakdown' && activeOffer.handoffStatus === 'searching';
+      playOrderAlarm(
+        isRescue ? "ROADSIDE RESCUE PICKUP OFFER AVAILABLE!" : "NEW DELIVERY OFFER AVAILABLE!",
+        "/driver",
+        "driver-portal"
+      );
     } else {
       stopOrderAlarm("driver-portal");
     }
@@ -1123,57 +1238,204 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
     };
   }, [activeOffer, isOnline, trackingActive]);
 
+  const buildDriverAuthHeadersAndPayload = async () => {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    let idToken = '';
+    if (user) {
+      try {
+        idToken = await user.getIdToken();
+        if (idToken) headers['X-Firebase-Auth'] = idToken;
+      } catch {}
+    }
+    const extraBody: Record<string, any> = {};
+    if (idToken) extraBody.firebaseIdToken = idToken;
+    if (inHouseSession) {
+      extraBody.isInHouseDriver = true;
+      extraBody.inHouseRestaurantId = inHouseSession.restaurantId;
+      extraBody.driverEmail = inHouseSession.driverEmail;
+      extraBody.inHouseAccessCode = inHouseSession.accessCode;
+    }
+    return { headers, extraBody };
+  };
+
+  const respondToBreakdownOfferServer = async (order: Order, action: 'accept' | 'reject') => {
+    const { headers, extraBody } = await buildDriverAuthHeadersAndPayload();
+    const res = await fetch('/api/driver-offer/respond', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        orderId: order.id,
+        action,
+        actorType: 'driver',
+        driverId: order.assignmentCandidateId || currentDriverKey,
+        ...extraBody
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data?.error || `Failed to ${action} rescue offer`);
+    }
+    return data;
+  };
+
   const handleAcceptOffer = async (orderId: string) => {
+    // Synchronously unlock SpeechSynthesis & enable voice guidance on the tap gesture
+    setVoiceNavEnabled(true);
+    voiceNavEnabledRef.current = true;
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+        const primer = new SpeechSynthesisUtterance(' ');
+        primer.volume = 0;
+        window.speechSynthesis.speak(primer);
+      } catch {}
+    }
+
     try {
       const orderDoc = orders.find(o => o.id === orderId);
+      if (
+        orderDoc &&
+        orderDoc.status === 'out_for_delivery' &&
+        orderDoc.handoffType === 'mechanical_breakdown' &&
+        orderDoc.handoffStatus === 'searching'
+      ) {
+        await respondToBreakdownOfferServer(orderDoc, 'accept');
+        setRedDetourPreview(null);
+        setMechanicalActionFeedback({
+          type: 'success',
+          text: `Rescue pickup accepted! Head to ${orderDoc.handoffPickupLocation?.address || 'the stranded driver’s GPS location'} to collect the order(s).`
+        });
+        setTimeout(() => setMechanicalActionFeedback(null), 7000);
+        const rescueLoc = orderDoc.handoffPickupLocation;
+        if (rescueLoc && typeof rescueLoc.lat === 'number' && typeof rescueLoc.lng === 'number') {
+          skipNextAutoRerouteRef.current = true;
+          void buildAndShowOsmGuide(
+            'pickup',
+            {
+              id: orderDoc.handoffGroupId || orderDoc.id,
+              name: `Rescue: ${orderDoc.handoffFromDriverName || 'Stranded Driver'}`,
+              address: rescueLoc.address,
+              lat: rescueLoc.lat,
+              lng: rescueLoc.lng
+            },
+            { openFullScreen: true }
+          );
+        }
+        return;
+      }
+
       const effectiveVehicle = activeDriverVehicleType || 'motorcycle';
       const acceptedDriverId = user?.uid || inHouseSession?.driverId || inHouseSession?.driverEmail || activeLocationDocId || '';
       const acceptedDriverName = inHouseSession?.driverName || (profile?.firstName ? `${profile.firstName} ${profile.lastName || ''}`.trim() : user?.displayName) || 'Driver';
       const acceptedDriverEmail = inHouseSession?.driverEmail || user?.email || profile?.email || '';
 
-      if (orderDoc && orderDoc.batchId) {
-        // It's a batch! Get all active orders in this batch
-        const batchOrders = orders.filter(o => o.batchId === orderDoc.batchId && o.status !== 'cancelled' && o.status !== 'delivered');
-        
-        // Prioritize orders that came in first (oldest first)
-        batchOrders.sort((a, b) => {
-          const tA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-          const tB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-          return tA - tB;
+      const groupField = orderDoc?.stackRunId ? 'stackRunId' : (orderDoc?.batchId ? 'batchId' : null);
+      const groupValue = orderDoc?.stackRunId || orderDoc?.batchId || null;
+
+      let incomingGroupOrders: Order[] = [];
+      if (orderDoc && groupField && groupValue) {
+        incomingGroupOrders = orders.filter(
+          o =>
+            (o as any)[groupField] === groupValue &&
+            o.status !== 'cancelled' &&
+            o.status !== 'delivered' &&
+            !o.driverId
+        );
+      }
+      if (orderDoc && !incomingGroupOrders.some(o => o.id === orderDoc.id)) {
+        incomingGroupOrders.unshift(orderDoc);
+      }
+      incomingGroupOrders.sort((a, b) => {
+        const tA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+        const tB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+        return tA - tB;
+      });
+      const incomingIdsSet = new Set(incomingGroupOrders.map(o => o.id));
+      incomingIdsSet.add(orderId);
+
+      const existingDriverOrders = orders.filter(o => {
+        if (incomingIdsSet.has(o.id)) return false;
+        if (o.isCollection || o.orderType === 'collection') return false;
+        if (o.status !== 'preparing' && o.status !== 'ready_for_collection' && o.status !== 'out_for_delivery') return false;
+        if (o.handoffType === 'mechanical_breakdown' && o.handoffStatus === 'searching') return false;
+        return matchesCurrentDriver(o.driverId, o.driverEmail);
+      });
+
+      const maxAllowed = getMaxOrdersForVehicle(effectiveVehicle);
+      const remainingSlots = Math.max(0, maxAllowed - existingDriverOrders.length);
+      if (remainingSlots <= 0) {
+        setMechanicalActionFeedback({
+          type: 'error',
+          text: `Vehicle limit reached (${maxAllowed} active orders max for ${effectiveVehicle}).`
         });
+        setTimeout(() => setMechanicalActionFeedback(null), 6000);
+        return;
+      }
 
-        const maxAllowed = effectiveVehicle === 'car' ? 3 : 2;
-        const toAccept = batchOrders.slice(0, maxAllowed);
-        const toRemove = batchOrders.slice(maxAllowed);
+      const toAccept: Order[] = incomingGroupOrders.length > 0 ? incomingGroupOrders.slice(0, remainingSlots) : [];
+      const toRemove: Order[] = incomingGroupOrders.length > remainingSlots ? incomingGroupOrders.slice(remainingSlots) : [];
 
-        // Update the accepted ones
-        for (let idx = 0; idx < toAccept.length; idx++) {
-          const bo = toAccept[idx];
-          const isFirst = idx === 0;
-          await updateDoc(doc(db, 'orders', bo.id), {
-            driverId: acceptedDriverId,
-            driverName: acceptedDriverName,
-            ...(acceptedDriverEmail ? { driverEmail: acceptedDriverEmail } : {}),
-            ...(!inHouseSession && profile?.phone ? { driverPhone: profile.phone } : {}),
-            ...(!inHouseSession && profile?.driverHqId ? {
-              driverHqId: profile.driverHqId,
-              driverHqName: profile.driverHqName || '',
-            } : {}),
-            driverType: inHouseSession ? 'in_house' : 'platform_fleet',
-            assignmentStatus: 'accepted',
-            assignmentAcceptedAt: new Date().toISOString(),
-            driverVehicleType: effectiveVehicle,
-            driverPrefOption1: profile?.prefOption1 || false,
-            driverPrefOption2: profile?.prefOption2 || false,
-            driverPrefOption3: profile?.prefOption3 || false,
-            isFirstInBatch: isFirst,
-            batchAddedOrder: !isFirst
-          });
-        }
+      const totalOrdersInRun = existingDriverOrders.length + (toAccept.length > 0 ? toAccept.length : 1);
+      const isBatchedRun = totalOrdersInRun >= 2;
+      const restIdsInRun = new Set<string>(
+        [...existingDriverOrders, ...toAccept]
+          .map(o => String(o.restaurantId || '').trim())
+          .filter(Boolean)
+      );
+      const isMultiRestaurantRun = restIdsInRun.size > 1;
+      const sharedStackRunId = isBatchedRun
+        ? (orderDoc?.stackRunId ||
+            existingDriverOrders.find(o => o.stackRunId)?.stackRunId ||
+            (!orderDoc?.batchId || isMultiRestaurantRun ? `stack_${Date.now()}_${orderId.slice(-4)}` : null))
+        : null;
 
-        // Remove the leftover ones from the batch
+      const acceptedAtIso = new Date().toISOString();
+      const targetIdsToWrite = toAccept.length > 0 ? toAccept.map(o => o.id) : [orderId];
+
+      for (let idx = 0; idx < targetIdsToWrite.length; idx++) {
+        const targetId = targetIdsToWrite[idx];
+        await updateDoc(doc(db, 'orders', targetId), {
+          driverId: acceptedDriverId,
+          driverName: acceptedDriverName,
+          ...(acceptedDriverEmail ? { driverEmail: acceptedDriverEmail } : {}),
+          ...(!inHouseSession && profile?.phone ? { driverPhone: profile.phone } : {}),
+          ...(!inHouseSession && profile?.driverHqId ? {
+            driverHqId: profile.driverHqId,
+            driverHqName: profile.driverHqName || '',
+          } : {}),
+          driverType: inHouseSession ? 'in_house' : 'platform_fleet',
+          assignmentStatus: 'accepted',
+          assignmentAcceptedAt: acceptedAtIso,
+          driverVehicleType: effectiveVehicle,
+          driverPrefOption1: profile?.prefOption1 || false,
+          driverPrefOption2: profile?.prefOption2 || false,
+          driverPrefOption3: profile?.prefOption3 || false,
+          ...(isBatchedRun ? {
+            is_batched: true,
+            ...(sharedStackRunId ? { stackRunId: sharedStackRunId } : {}),
+            ...(isMultiRestaurantRun ? { stackedFromMultiRestaurant: true } : {}),
+            isFirstInBatch: existingDriverOrders.length === 0 && idx === 0,
+            batchAddedOrder: existingDriverOrders.length > 0 || idx > 0
+          } : {})
+        });
+      }
+
+      // Retroactively apply is_batched + shared stackRunId across the driver's existing active orders so R5 split applies to every order in the run
+      if (isBatchedRun && existingDriverOrders.length > 0) {
+        await Promise.allSettled(
+          existingDriverOrders.map(ex =>
+            updateDoc(doc(db, 'orders', ex.id), {
+              is_batched: true,
+              ...(sharedStackRunId && !ex.stackRunId ? { stackRunId: sharedStackRunId } : {}),
+              ...(isMultiRestaurantRun ? { stackedFromMultiRestaurant: true } : {})
+            })
+          )
+        );
+      }
+
+      if (toRemove.length > 0) {
         let restaurantData: Restaurant | null = null;
-        if (toRemove.length > 0 && orderDoc) {
+        if (orderDoc?.restaurantId) {
           try {
             const restDoc = await getDoc(doc(db, 'restaurants', orderDoc.restaurantId));
             if (restDoc.exists()) {
@@ -1187,20 +1449,23 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
         for (const bo of toRemove) {
           await updateDoc(doc(db, 'orders', bo.id), {
             batchId: null,
+            stackRunId: null,
+            stackedFromMultiRestaurant: null,
             is_batched: false,
             batchStatus: null,
             isFirstInBatch: null,
             batchAddedOrder: null,
             appliedCommissionPercentage: null,
             driverId: null,
-            assignmentStatus: 'pending', // Send back to pending
+            assignmentStatus: 'pending',
             splitFromThreeOrderBatchDueToNoCar: true
           });
 
-          // Automatically send the order's request to another driver
           const boWithUpdates = {
             ...bo,
             batchId: null,
+            stackRunId: null,
+            stackedFromMultiRestaurant: null,
             is_batched: false,
             batchStatus: null,
             isFirstInBatch: null,
@@ -1213,28 +1478,28 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
 
           await findAndQueueDrivers(db, boWithUpdates, restaurantData);
         }
-      } else {
-        // Standard single order accept
-        await updateDoc(doc(db, 'orders', orderId), {
-          driverId: acceptedDriverId,
-          driverName: acceptedDriverName,
-          ...(acceptedDriverEmail ? { driverEmail: acceptedDriverEmail } : {}),
-          ...(!inHouseSession && profile?.phone ? { driverPhone: profile.phone } : {}),
-          ...(!inHouseSession && profile?.driverHqId ? {
-            driverHqId: profile.driverHqId,
-            driverHqName: profile.driverHqName || '',
-          } : {}),
-          driverType: inHouseSession ? 'in_house' : 'platform_fleet',
-          assignmentStatus: 'accepted',
-          assignmentAcceptedAt: new Date().toISOString(),
-          driverVehicleType: effectiveVehicle,
-          driverPrefOption1: profile?.prefOption1 || false,
-          driverPrefOption2: profile?.prefOption2 || false,
-          driverPrefOption3: profile?.prefOption3 || false
-        });
       }
-    } catch (error) {
+
+      // Immediately open Full-Screen Driver Map with drawn green OSRM route, 1..N stops & voice activated
+      const acceptedDocs: Order[] = (toAccept.length > 0 ? toAccept : (orderDoc ? [orderDoc] : [])).map((o) => ({
+        ...o,
+        driverId: acceptedDriverId,
+        driverEmail: acceptedDriverEmail || o.driverEmail,
+        assignmentStatus: 'accepted' as const,
+      }));
+      setRedDetourPreview(null);
+      skipNextAutoRerouteRef.current = true;
+      void buildAndShowOsmGuide('auto', undefined, {
+        optimisticOrders: acceptedDocs,
+        openFullScreen: true,
+        isAutoReroute: existingDriverOrders.length > 0,
+      });
+    } catch (error: any) {
       console.error('Error accepting offer:', error);
+      setMechanicalActionFeedback({
+        type: 'error',
+        text: error?.message || 'Could not accept delivery offer. Please try again.'
+      });
     }
   };
 
@@ -1242,6 +1507,14 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
     try {
       const orderToReject = orders.find(o => o.id === orderId);
       if (orderToReject) {
+        if (
+          orderToReject.status === 'out_for_delivery' &&
+          orderToReject.handoffType === 'mechanical_breakdown' &&
+          orderToReject.handoffStatus === 'searching'
+        ) {
+          await respondToBreakdownOfferServer(orderToReject, 'reject');
+          return;
+        }
         const rejectingDriverId =
           orderToReject.assignmentCandidateId || activeLocationDocId || user?.uid || '';
         await moveToNextDriver(db, orderToReject, {
@@ -1292,17 +1565,23 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
     const totalAllowedSeconds = activeOffer.assignmentOfferDurationSeconds || (activeOffer.assignmentCandidateHqId ? 120 : 60);
     let escalationTriggered = Boolean(activeOffer.assignmentHqReminderSent || activeOffer.assignmentHqReminderCheckedNoPeer);
     let timeoutTriggered = false;
+    const isBreakdownRescueOffer =
+      activeOffer.status === 'out_for_delivery' &&
+      activeOffer.handoffType === 'mechanical_breakdown' &&
+      activeOffer.handoffStatus === 'searching';
     const updateCountdown = () => {
       const elapsed = Math.floor((Date.now() - offerTime) / 1000);
       const remaining = Math.max(0, totalAllowedSeconds - elapsed);
       setOfferRemainingSeconds(remaining);
-      if (elapsed >= 60 && activeOffer.assignmentCandidateHqId && !escalationTriggered) {
+      if (elapsed >= 60 && activeOffer.assignmentCandidateHqId && !escalationTriggered && !isBreakdownRescueOffer) {
         escalationTriggered = true;
         void escalateHqOfferAtOneMinute(db, activeOffer);
       }
       if (remaining <= 0 && !timeoutTriggered) {
         timeoutTriggered = true;
-        void moveToNextDriver(db, activeOffer, { reason: 'timeout' });
+        if (!isBreakdownRescueOffer) {
+          void moveToNextDriver(db, activeOffer, { reason: 'timeout' });
+        }
       }
     };
 
@@ -1612,10 +1891,118 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
     });
   }, [orders, restaurants, restaurantProfiles, user, inHouseSession]);
 
-  // Active deliveries (already picked up)
+  // 20m Pickup Arrival Reminder Pop-up trigger (mall-safe queue across adjacent stores)
+  useEffect(() => {
+    if (!currentPos || pickUpPoints.length === 0) {
+      if (pickupArrivalPrompt && !pickUpPoints.some(p => p.id === pickupArrivalPrompt.restaurantId)) {
+        setPickupArrivalPrompt(null);
+      }
+      return;
+    }
+
+    const matchingPoints = pickUpPoints
+      .map(point => {
+        if (typeof point.lat !== 'number' || typeof point.lng !== 'number' || isNaN(point.lat) || isNaN(point.lng)) {
+          return null;
+        }
+        const distMeters = Math.round(
+          getHaversineDistance(
+            { lat: currentPos[0], lng: currentPos[1] },
+            { lat: point.lat, lng: point.lng }
+          ) * 1000
+        );
+        if (distMeters > 20) return null;
+        const stopKey = `${point.id}:${point.orders.map(o => o.id).sort().join(',')}`;
+        if (dismissedArrivalStopKeysRef.current.has(stopKey)) return null;
+        return { point, distMeters, stopKey };
+      })
+      .filter((item): item is { point: typeof pickUpPoints[number]; distMeters: number; stopKey: string } => item !== null)
+      .sort((a, b) => a.distMeters - b.distMeters);
+
+    if (matchingPoints.length === 0) {
+      if (pickupArrivalPrompt && !pickUpPoints.some(p => p.id === pickupArrivalPrompt.restaurantId)) {
+        setPickupArrivalPrompt(null);
+      }
+      return;
+    }
+
+    const currentStillValid = pickupArrivalPrompt
+      ? matchingPoints.find(m => m.stopKey === pickupArrivalPrompt.stopKey)
+      : undefined;
+    const chosen = currentStillValid || matchingPoints[0];
+
+    if (
+      pickupArrivalPrompt?.stopKey !== chosen.stopKey ||
+      (pickupArrivalPrompt?.nearbyStopsCount ?? 1) !== matchingPoints.length
+    ) {
+      setPickupArrivalPrompt({
+        stopKey: chosen.stopKey,
+        restaurantId: chosen.point.id,
+        restaurantName: chosen.point.name,
+        distanceMeters: chosen.distMeters,
+        orders: chosen.point.orders,
+        nearbyStopsCount: matchingPoints.length
+      });
+    }
+  }, [currentPos, pickUpPoints, pickupArrivalPrompt]);
+
+  // Orders currently undergoing roadside mechanical breakdown rescue handoff (owned by the stuck driver)
+  const stuckBreakdownOrders = useMemo(() => {
+    return orders.filter(o => {
+      if (o.isCollection || o.orderType === 'collection') return false;
+      if (o.status !== 'out_for_delivery' || o.handoffType !== 'mechanical_breakdown') return false;
+      if (o.handoffStatus !== 'searching' && o.handoffStatus !== 'rescue_en_route') return false;
+      return (
+        matchesCurrentDriver(o.handoffFromDriverId, o.handoffFromDriverEmail) ||
+        matchesCurrentDriver(o.driverId, o.driverEmail)
+      );
+    });
+  }, [orders, matchesCurrentDriver]);
+
+  // Roadside Rescue Pickups assigned to THIS driver to go collect from a broken-down driver
+  const rescuePickupGroups = useMemo(() => {
+    const rescueOrders = orders.filter(o => {
+      if (o.isCollection || o.orderType === 'collection') return false;
+      if (o.status !== 'out_for_delivery' || o.handoffType !== 'mechanical_breakdown') return false;
+      if (o.handoffStatus !== 'rescue_en_route') return false;
+      if (matchesCurrentDriver(o.handoffFromDriverId, o.handoffFromDriverEmail)) return false;
+      return matchesCurrentDriver(o.rescueDriverId, o.rescueDriverEmail);
+    });
+    if (rescueOrders.length === 0) return [];
+
+    const groups = new Map<string, Order[]>();
+    rescueOrders.forEach(o => {
+      const key = o.handoffGroupId || o.id;
+      const existing = groups.get(key);
+      if (existing) existing.push(o);
+      else groups.set(key, [o]);
+    });
+
+    return Array.from(groups.entries()).map(([groupKey, grpOrders]) => {
+      const primary = grpOrders[0];
+      return {
+        groupKey,
+        orders: grpOrders,
+        pickupLocation: primary.handoffPickupLocation || null,
+        fromDriverName: primary.handoffFromDriverName || 'Stranded Driver',
+        fromDriverPhone: primary.handoffFromDriverPhone || '',
+        fromDriverEmail: primary.handoffFromDriverEmail || '',
+        etaMinutes: primary.rescueEtaMinutes ?? null,
+        distanceKm: primary.rescueDistanceKm ?? null
+      };
+    });
+  }, [orders, matchesCurrentDriver]);
+
+  // Active deliveries (already picked up & not stranded awaiting rescue)
   const activeDeliveries = useMemo(() => {
     return orders.filter(o => {
       if (o.isCollection || o.orderType === 'collection') {
+        return false;
+      }
+      if (
+        o.handoffType === 'mechanical_breakdown' &&
+        (o.handoffStatus === 'searching' || o.handoffStatus === 'rescue_en_route')
+      ) {
         return false;
       }
       if (inHouseSession) {
@@ -1631,9 +2018,22 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
     });
   }, [orders, user, inHouseSession]);
 
-  // Nearest Neighbor Route Optimization
+  // Outbound batch stop sequence first, OSRM permutation sequence when available, else Nearest Neighbor
   const optimizedOrders = useMemo(() => {
-    if (!currentPos || activeDeliveries.length === 0) return activeDeliveries;
+    if (activeDeliveries.length === 0) return activeDeliveries;
+
+    if (osrmOrderedStopIds && osrmOrderedStopIds.length > 0) {
+      const rankMap = new Map<string, number>();
+      osrmOrderedStopIds.forEach((id, idx) => rankMap.set(id, idx));
+      const allRanked = activeDeliveries.every((o) => rankMap.has(o.id));
+      if (allRanked) {
+        return [...activeDeliveries].sort((a, b) => (rankMap.get(a.id) ?? 999) - (rankMap.get(b.id) ?? 999));
+      }
+    }
+
+    if (!currentPos) {
+      return [...activeDeliveries].sort((a, b) => (a.batchStopOrder ?? 999) - (b.batchStopOrder ?? 999));
+    }
 
     const unvisited = [...activeDeliveries];
     const optimized: Order[] = [];
@@ -1641,28 +2041,150 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
     let currentLng = currentPos[1];
 
     while (unvisited.length > 0) {
-      let closestIdx = 0;
+      // Never route a later batchStopOrder before an unvisited earlier stop in the same batch
+      const allowedCandidates = unvisited.filter((cand) => {
+        if (!cand.batchId || typeof cand.batchStopOrder !== 'number') return true;
+        return !unvisited.some(
+          (other) =>
+            other.batchId === cand.batchId &&
+            typeof other.batchStopOrder === 'number' &&
+            other.batchStopOrder < cand.batchStopOrder!
+        );
+      });
+      const pool = allowedCandidates.length > 0 ? allowedCandidates : unvisited;
+
+      let bestOrder = pool[0];
       let minDistance = Infinity;
 
-      unvisited.forEach((order, idx) => {
+      pool.forEach((order) => {
         const d = Math.sqrt(
-          Math.pow(order.location.lat - currentLat, 2) + 
+          Math.pow(order.location.lat - currentLat, 2) +
           Math.pow(order.location.lng - currentLng, 2)
         );
         if (d < minDistance) {
           minDistance = d;
-          closestIdx = idx;
+          bestOrder = order;
         }
       });
 
-      const nextOrder = unvisited.splice(closestIdx, 1)[0];
+      const removeIdx = unvisited.findIndex((o) => o.id === bestOrder.id);
+      const nextOrder = unvisited.splice(removeIdx >= 0 ? removeIdx : 0, 1)[0];
       optimized.push(nextOrder);
       currentLat = nextOrder.location.lat;
       currentLng = nextOrder.location.lng;
     }
 
     return optimized;
-  }, [activeDeliveries, currentPos]);
+  }, [activeDeliveries, currentPos, osrmOrderedStopIds]);
+
+  const driverActiveRunCount = useMemo(() => {
+    return orders.filter(o => {
+      if (o.isCollection || o.orderType === 'collection') return false;
+      if (o.status !== 'preparing' && o.status !== 'ready_for_collection' && o.status !== 'out_for_delivery') return false;
+      if (o.handoffType === 'mechanical_breakdown' && o.handoffStatus === 'searching') return false;
+      return matchesCurrentDriver(o.driverId, o.driverEmail);
+    }).length;
+  }, [orders, matchesCurrentDriver]);
+
+  const routeTimeline = useMemo(() => {
+    type TimelineStep = {
+      id: string;
+      kind: 'rescue' | 'pickup' | 'dropoff';
+      stepNum: number;
+      title: string;
+      subtitle: string;
+      address: string;
+      distanceKm: number | null;
+      statusLabel: string;
+      isReadyPickup?: boolean;
+      readyOrderIds?: string[];
+      orderIds: string[];
+      lat?: number;
+      lng?: number;
+      order?: Order;
+    };
+
+    const steps: TimelineStep[] = [];
+    const driverOrigin = currentPos ? { lat: currentPos[0], lng: currentPos[1] } : null;
+
+    rescuePickupGroups.forEach(group => {
+      const pLoc = group.pickupLocation;
+      const distKm =
+        driverOrigin && pLoc && typeof pLoc.lat === 'number' && typeof pLoc.lng === 'number'
+          ? Number(getHaversineDistance(driverOrigin, { lat: pLoc.lat, lng: pLoc.lng }).toFixed(1))
+          : null;
+      steps.push({
+        id: `rescue-${group.groupKey}`,
+        kind: 'rescue',
+        stepNum: steps.length + 1,
+        title: `Rescue: ${group.fromDriverName}`,
+        subtitle: group.orders.map(o => `#${o.id.slice(-6).toUpperCase()}`).join(', '),
+        address: pLoc?.address || 'Breakdown GPS Location',
+        distanceKm: distKm,
+        statusLabel: 'Rescue Pickup',
+        orderIds: group.orders.map(o => o.id),
+        lat: pLoc?.lat,
+        lng: pLoc?.lng
+      });
+    });
+
+    const sortedPickups = [...pickUpPoints].sort((a, b) => {
+      const aReady = a.readyCount > 0 ? 0 : 1;
+      const bReady = b.readyCount > 0 ? 0 : 1;
+      if (driverOrigin && typeof a.lat === 'number' && typeof a.lng === 'number' && typeof b.lat === 'number' && typeof b.lng === 'number') {
+        const dA = getHaversineDistance(driverOrigin, { lat: a.lat, lng: a.lng });
+        const dB = getHaversineDistance(driverOrigin, { lat: b.lat, lng: b.lng });
+        if (Math.abs(dA - dB) > 0.2) return dA - dB;
+      }
+      return aReady - bReady;
+    });
+
+    sortedPickups.forEach(point => {
+      const distKm =
+        driverOrigin && typeof point.lat === 'number' && typeof point.lng === 'number'
+          ? Number(getHaversineDistance(driverOrigin, { lat: point.lat, lng: point.lng }).toFixed(1))
+          : null;
+      const readyOrders = point.orders.filter(o => o.status === 'ready_for_collection');
+      steps.push({
+        id: `pickup-${point.id}`,
+        kind: 'pickup',
+        stepNum: steps.length + 1,
+        title: point.name,
+        subtitle: `${point.orders.map(o => `#${o.id.slice(-6).toUpperCase()}`).join(', ')} · ${point.orderCount} order${point.orderCount > 1 ? 's' : ''}`,
+        address: point.address,
+        distanceKm: distKm,
+        statusLabel: readyOrders.length > 0 ? `${readyOrders.length} Ready` : 'Preparing',
+        isReadyPickup: readyOrders.length > 0,
+        readyOrderIds: readyOrders.map(o => o.id),
+        orderIds: point.orders.map(o => o.id),
+        lat: point.lat,
+        lng: point.lng
+      });
+    });
+
+    optimizedOrders.forEach(order => {
+      const distKm =
+        driverOrigin && order.location && typeof order.location.lat === 'number' && typeof order.location.lng === 'number'
+          ? Number(getHaversineDistance(driverOrigin, { lat: order.location.lat, lng: order.location.lng }).toFixed(1))
+          : null;
+      steps.push({
+        id: `dropoff-${order.id}`,
+        kind: 'dropoff',
+        stepNum: steps.length + 1,
+        title: `${order.customerName} (#${order.id.slice(-6).toUpperCase()})`,
+        subtitle: order.restaurantName || 'Delivery',
+        address: order.location?.address || 'Customer Location',
+        distanceKm: distKm,
+        statusLabel: order.driverArrivedAt ? 'Outside' : 'Deliver',
+        orderIds: [order.id],
+        lat: order.location?.lat,
+        lng: order.location?.lng,
+        order
+      });
+    });
+
+    return steps;
+  }, [rescuePickupGroups, pickUpPoints, optimizedOrders, currentPos]);
 
   const currentLat = currentPos?.[0];
   const currentLng = currentPos?.[1];
@@ -1685,10 +2207,20 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
 
   const buildAndShowOsmGuide = async (
     requestedMode: 'auto' | 'pickup' | 'delivery' | 'combined' = 'auto',
-    specificPickup?: { id: string; name: string; address?: string; lat: number; lng: number }
+    specificPickup?: { id: string; name: string; address?: string; lat: number; lng: number },
+    options?: {
+      isAutoReroute?: boolean;
+      optimisticOrders?: Order[];
+      openFullScreen?: boolean;
+    }
   ) => {
     setOsmGuideError(null);
     setIsLoadingOsrmRoute(true);
+
+    if (options?.openFullScreen) {
+      setViewMode('map');
+      setIsFullScreenMap(true);
+    }
 
     // Unlock browser speechSynthesis synchronously on click gesture for iOS/Android Safari
     if (voiceNavEnabledRef.current && typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -1701,47 +2233,115 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
     }
 
     try {
-      // Gather valid pickup stops (ordered nearest-neighbor from start if available)
-      const rawPickupStops: OsmGuideStop[] = specificPickup
+      const optimistic = options?.optimisticOrders || [];
+      const optimisticIds = new Set(optimistic.map((o) => o.id));
+
+      // Merge live pickUpPoints with any newly accepted optimisticOrders before Firestore snapshot arrives
+      const mergedPickupPoints = [...pickUpPoints];
+      if (optimistic.length > 0) {
+        const unpickedOptimistic = optimistic.filter((o) => o.status !== 'out_for_delivery');
+        for (const ord of unpickedOptimistic) {
+          if (!ord.restaurantId) continue;
+          const existingIdx = mergedPickupPoints.findIndex((p) => p.id === ord.restaurantId);
+          if (existingIdx >= 0) {
+            const existingOrdersAtRest = mergedPickupPoints[existingIdx].orders;
+            if (!existingOrdersAtRest.some((ex) => ex.id === ord.id)) {
+              mergedPickupPoints[existingIdx] = {
+                ...mergedPickupPoints[existingIdx],
+                orderCount: mergedPickupPoints[existingIdx].orderCount + 1,
+                readyCount:
+                  mergedPickupPoints[existingIdx].readyCount + (ord.status === 'ready_for_collection' ? 1 : 0),
+                orders: [...existingOrdersAtRest, ord]
+              };
+            }
+          } else {
+            const rest = restaurants.find((r) => r.id === ord.restaurantId);
+            const rProf = restaurantProfiles.find((p) => p.restaurantId === ord.restaurantId);
+            const lat = rProf?.location?.lat ?? ord.pickupLocation?.lat ?? rest?.lat;
+            const lng = rProf?.location?.lng ?? ord.pickupLocation?.lng ?? rest?.lng;
+            mergedPickupPoints.push({
+              id: ord.restaurantId,
+              name: rest?.name || ord.restaurantName || 'Restaurant',
+              address: rProf?.location?.address || ord.pickupLocation?.address || rest?.address || 'Restaurant pickup',
+              lat,
+              lng,
+              orderCount: 1,
+              readyCount: ord.status === 'ready_for_collection' ? 1 : 0,
+              orders: [ord]
+            });
+          }
+        }
+      }
+
+      // Include both already-picked-up deliveries AND uncollected run deliveries when building full 1..N trip
+      const pendingPickupOrders = mergedPickupPoints.flatMap((p) => p.orders);
+      const combinedDeliveryCandidatesMap = new Map<string, Order>();
+      [...optimizedOrders, ...pendingPickupOrders, ...optimistic].forEach((o) => {
+        if (o && o.id && o.location && typeof o.location.lat === 'number' && !isNaN(o.location.lat) && typeof o.location.lng === 'number' && !isNaN(o.location.lng)) {
+          if (!combinedDeliveryCandidatesMap.has(o.id) || optimisticIds.has(o.id)) {
+            combinedDeliveryCandidatesMap.set(o.id, o);
+          }
+        }
+      });
+
+      const activeDeliverySet = new Set(optimizedOrders.map((o) => o.id));
+      const allRunDeliveries = Array.from(combinedDeliveryCandidatesMap.values());
+      const alreadyPickedDeliveries = allRunDeliveries.filter(
+        (o) => activeDeliverySet.has(o.id) || o.status === 'out_for_delivery'
+      );
+
+      // Gather valid pickup stops (including rescue pickups when active)
+      const rawPickupStops: Array<OsmGuideStop & { pickupKey?: string }> = specificPickup
         ? [{
             id: specificPickup.id,
             kind: 'pickup',
             label: `Pickup: ${specificPickup.name}`,
             sublabel: specificPickup.address || 'Restaurant pickup point',
             lat: specificPickup.lat,
-            lng: specificPickup.lng
+            lng: specificPickup.lng,
+            pickupKey: specificPickup.id
           }]
-        : pickUpPoints
-            .filter(p => typeof p.lat === 'number' && !isNaN(p.lat) && typeof p.lng === 'number' && !isNaN(p.lng))
-            .map(p => ({
-              id: p.id,
-              kind: 'pickup' as const,
-              label: `Pickup: ${p.name}`,
-              sublabel: `${p.orderCount} order${p.orderCount > 1 ? 's' : ''} • ${p.address}`,
-              lat: p.lat!,
-              lng: p.lng!
-            }));
-
-      const rawDeliveryStops: OsmGuideStop[] = optimizedOrders
-        .filter(o => o.location && typeof o.location.lat === 'number' && !isNaN(o.location.lat) && typeof o.location.lng === 'number' && !isNaN(o.location.lng))
-        .map((o, idx) => ({
-          id: o.id,
-          kind: 'delivery' as const,
-          label: `Drop-off #${idx + 1}: ${o.customerName}`,
-          sublabel: o.location.address || o.location.postalCode || 'Customer destination',
-          lat: o.location.lat,
-          lng: o.location.lng
-        }));
+        : [
+            ...rescuePickupGroups
+              .filter((g) => g.pickupLocation && typeof g.pickupLocation.lat === 'number' && !isNaN(g.pickupLocation.lat) && typeof g.pickupLocation.lng === 'number' && !isNaN(g.pickupLocation.lng))
+              .map((g) => ({
+                id: g.groupKey,
+                kind: 'pickup' as const,
+                label: `Rescue: ${g.fromDriverName}`,
+                sublabel: `${g.orders.length} order${g.orders.length > 1 ? 's' : ''} · ${g.pickupLocation!.address}`,
+                lat: g.pickupLocation!.lat,
+                lng: g.pickupLocation!.lng,
+                pickupKey: `rescue-${g.groupKey}`
+              })),
+            ...mergedPickupPoints
+              .filter((p) => typeof p.lat === 'number' && !isNaN(p.lat) && typeof p.lng === 'number' && !isNaN(p.lng))
+              .map((p) => ({
+                id: p.id,
+                kind: 'pickup' as const,
+                label: `Pickup: ${p.name}`,
+                sublabel: `${p.orderCount} order${p.orderCount > 1 ? 's' : ''} · ${p.address}`,
+                lat: p.lat!,
+                lng: p.lng!,
+                pickupKey: p.id
+              }))
+          ];
 
       let mode: 'pickup' | 'delivery' | 'combined' = 'delivery';
       if (requestedMode === 'pickup') mode = 'pickup';
       else if (requestedMode === 'delivery') mode = 'delivery';
       else if (requestedMode === 'combined') mode = 'combined';
       else {
-        if (rawPickupStops.length > 0 && rawDeliveryStops.length > 0) mode = 'combined';
+        if (rawPickupStops.length > 0 && allRunDeliveries.length > 0) mode = 'combined';
         else if (rawPickupStops.length > 0) mode = 'pickup';
         else mode = 'delivery';
       }
+
+      const targetDeliveries =
+        mode === 'pickup'
+          ? []
+          : mode === 'delivery'
+            ? (alreadyPickedDeliveries.length > 0 ? alreadyPickedDeliveries : allRunDeliveries)
+            : allRunDeliveries;
 
       // Resolve driver start position (use currentPos if live, otherwise quick device fix, else fallback)
       let startPos: [number, number] | null = currentPos && !isNaN(currentPos[0]) && !isNaN(currentPos[1]) ? currentPos : null;
@@ -1755,36 +2355,82 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
         } catch {}
       }
 
-      // Sort pickup stops nearest-neighbor when > 1
-      let orderedPickups = [...rawPickupStops];
-      if (!specificPickup && orderedPickups.length > 1) {
-        const refLat = startPos?.[0] ?? mapCenter[0];
-        const refLng = startPos?.[1] ?? mapCenter[1];
-        const unvisited = [...orderedPickups];
-        orderedPickups = [];
-        let curLat = refLat;
-        let curLng = refLng;
-        while (unvisited.length > 0) {
-          let bestIdx = 0;
-          let bestDist = Infinity;
-          unvisited.forEach((s, i) => {
-            const d = Math.hypot(s.lat - curLat, s.lng - curLng);
-            if (d < bestDist) {
-              bestDist = d;
-              bestIdx = i;
-            }
-          });
-          const chosen = unvisited.splice(bestIdx, 1)[0];
-          orderedPickups.push(chosen);
-          curLat = chosen.lat;
-          curLng = chosen.lng;
-        }
-      }
+      const startCoords = startPos
+        ? { lat: startPos[0], lng: startPos[1] }
+        : hasRealMapCenter
+          ? { lat: mapCenter[0], lng: mapCenter[1] }
+          : rawPickupStops[0]
+            ? { lat: rawPickupStops[0].lat, lng: rawPickupStops[0].lng }
+            : targetDeliveries[0]
+              ? { lat: targetDeliveries[0].location.lat, lng: targetDeliveries[0].location.lng }
+              : { lat: -25.7479, lng: 28.2293 };
 
       let stops: OsmGuideStop[] = [];
-      if (mode === 'pickup') stops = orderedPickups;
-      else if (mode === 'delivery') stops = rawDeliveryStops;
-      else stops = [...orderedPickups, ...rawDeliveryStops];
+      if (specificPickup) {
+        stops = rawPickupStops;
+      } else {
+        const pickupStopCandidates: StopSequenceCandidate[] =
+          mode === 'delivery'
+            ? []
+            : rawPickupStops.map((p) => ({
+                id: p.id,
+                kind: 'pickup',
+                lat: p.lat,
+                lng: p.lng,
+                pickupKey: p.pickupKey || p.id
+              }));
+
+        const uncollectedPickupKeys = new Set(pickupStopCandidates.map((p) => p.pickupKey || p.id));
+        const dropoffStopCandidates: StopSequenceCandidate[] = targetDeliveries.map((o) => ({
+          id: o.id,
+          kind: 'dropoff',
+          lat: o.location.lat,
+          lng: o.location.lng,
+          pickupKey:
+            o.handoffType === 'mechanical_breakdown' && o.handoffStatus === 'rescue_en_route'
+              ? `rescue-${o.handoffGroupId || o.id}`
+              : o.restaurantId && uncollectedPickupKeys.has(o.restaurantId)
+                ? o.restaurantId
+                : undefined,
+          batchId: o.batchId || null,
+          batchStopOrder: typeof o.batchStopOrder === 'number' ? o.batchStopOrder : null
+        }));
+
+        const osrmSeq = await optimizeStopsByOsrmDuration(startCoords, pickupStopCandidates, dropoffStopCandidates);
+
+        const deliveryOrderIdsInSeq = osrmSeq.orderedStops
+          .filter((s) => s.kind === 'dropoff')
+          .map((s) => s.id);
+        if (deliveryOrderIdsInSeq.length > 0) {
+          setOsrmOrderedStopIds(deliveryOrderIdsInSeq);
+        }
+
+        const pickupMap = new Map(rawPickupStops.map((p) => [p.id, p]));
+        const orderMap = new Map(targetDeliveries.map((o) => [o.id, o]));
+        let dropCounter = 0;
+
+        stops = osrmSeq.orderedStops
+          .map((cand): OsmGuideStop | null => {
+            if (cand.kind === 'pickup') {
+              const p = pickupMap.get(cand.id);
+              return p
+                ? { id: p.id, kind: 'pickup', label: p.label, sublabel: p.sublabel, lat: p.lat, lng: p.lng }
+                : null;
+            }
+            const o = orderMap.get(cand.id);
+            if (!o) return null;
+            dropCounter += 1;
+            return {
+              id: o.id,
+              kind: 'delivery',
+              label: `Drop-off #${dropCounter}: ${o.customerName}`,
+              sublabel: o.location.address || o.location.postalCode || 'Customer destination',
+              lat: o.location.lat,
+              lng: o.location.lng
+            };
+          })
+          .filter((s): s is OsmGuideStop => s !== null);
+      }
 
       if (stops.length === 0) {
         setOsmGuideError('No pickup or delivery coordinates found for an active order yet.');
@@ -1816,7 +2462,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
         ];
         for (const url of osrmUrls) {
           try {
-            const resp = await fetch(url);
+            const resp = await fetch(url, { signal: AbortSignal.timeout(4000) });
             if (!resp.ok) continue;
             const json = await resp.json();
             if (json?.routes?.[0]?.geometry?.coordinates?.length) {
@@ -1886,12 +2532,15 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
         steps = fallbackSteps;
       }
 
+      const pickupStopCount = stops.filter((s) => s.kind === 'pickup').length;
+      const dropStopCount = stops.filter((s) => s.kind === 'delivery').length;
+
       const title = specificPickup
         ? `Pickup: ${specificPickup.name}`
         : mode === 'pickup'
           ? `OSM Pickup Guide (${stops.length} stop${stops.length > 1 ? 's' : ''})`
           : mode === 'combined'
-            ? `OSM Full Trip (${orderedPickups.length} Pickup → ${rawDeliveryStops.length} Delivery)`
+            ? `OSM Full Trip (${pickupStopCount} Pickup → ${dropStopCount} Drop-off${dropStopCount > 1 ? 's' : ''})`
             : `OSM Delivery Guide (${stops.length} stop${stops.length > 1 ? 's' : ''})`;
 
       setActiveOsmGuide({
@@ -1902,7 +2551,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
         durationMins,
         stops,
         steps,
-        targetRestaurantId: specificPickup?.id || (mode === 'pickup' && stops[0]?.kind === 'pickup' ? stops[0].id : undefined),
+        targetRestaurantId: specificPickup?.id || (stops[0]?.kind === 'pickup' ? stops[0].id : undefined),
         isStraightLineFallback
       });
       setActiveGuideStepIdx(0);
@@ -1912,15 +2561,15 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
       spokenTurnStepRef.current = 0;
 
       if (voiceNavEnabledRef.current && steps.length > 0) {
-        const firstStopLabel = stops[0]?.label || 'your destination';
+        const firstStopLabel = stops[0]?.label || 'your next stop';
         const firstInstruction = steps[0]?.instruction || '';
         const nextInstruction = steps[1]?.instruction
           ? ` In ${formatSpokenDistance(steps[0].distanceMeters)}, ${steps[1].instruction}.`
           : '';
-        speakNavigationInstruction(
-          `Starting navigation to ${firstStopLabel}. ${distanceKm} kilometers, about ${durationMins} minutes. ${firstInstruction}.${nextInstruction}`,
-          true
-        );
+        const speechSummary = options?.isAutoReroute
+          ? `Route updated. ${stops.length} stop${stops.length > 1 ? 's' : ''} remaining, ${distanceKm} kilometers, about ${durationMins} minutes. Next stop: ${firstStopLabel}. ${firstInstruction}.`
+          : `Starting navigation to ${firstStopLabel}. ${distanceKm} kilometers, about ${durationMins} minutes. ${firstInstruction}.${nextInstruction}`;
+        speakNavigationInstruction(speechSummary, true);
       }
 
       const allFocusPts: [number, number][] = [
@@ -1935,6 +2584,247 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
       setIsLoadingOsrmRoute(false);
     }
   };
+
+  // Auto-reroute active trip & speak updated summary whenever stops change mid-trip (new add-on, pickup collected, delivery done)
+  useEffect(() => {
+    const activeRouteSig = [
+      ...rescuePickupGroups.map((g) => `r:${g.groupKey}:${g.orders.length}`),
+      ...pickUpPoints.map((p) => `p:${p.id}:${p.orderCount}`),
+      ...activeDeliveries.map((o) => `d:${o.id}`)
+    ]
+      .sort()
+      .join('|');
+
+    const prevSig = prevActiveRouteSigRef.current;
+    prevActiveRouteSigRef.current = activeRouteSig;
+
+    if (!activeRouteSig) {
+      setOsrmOrderedStopIds(null);
+      if (prevSig && activeOsmGuide) {
+        setActiveOsmGuide(null);
+      }
+      return;
+    }
+
+    if (prevSig && prevSig !== activeRouteSig) {
+      if (skipNextAutoRerouteRef.current) {
+        skipNextAutoRerouteRef.current = false;
+        return;
+      }
+      if (activeOsmGuide || isFullScreenMap) {
+        void buildAndShowOsmGuide('auto', undefined, { isAutoReroute: true });
+      }
+    }
+  }, [rescuePickupGroups, pickUpPoints, activeDeliveries, activeOsmGuide, isFullScreenMap]);
+
+  // Red OSRM Detour Preview whenever an add-on order request arrives during an active run
+  useEffect(() => {
+    if (!activeOffer || driverActiveRunCount === 0) {
+      setRedDetourPreview(null);
+      return;
+    }
+
+    const isRescueOffer =
+      activeOffer.status === 'out_for_delivery' &&
+      activeOffer.handoffType === 'mechanical_breakdown' &&
+      activeOffer.handoffStatus === 'searching';
+    if (isRescueOffer) {
+      setRedDetourPreview(null);
+      return;
+    }
+
+    let cancelled = false;
+    const computeRedDetour = async () => {
+      try {
+        const groupField = activeOffer.stackRunId ? 'stackRunId' : (activeOffer.batchId ? 'batchId' : null);
+        const groupValue = activeOffer.stackRunId || activeOffer.batchId || null;
+        let incomingList: Order[] = [];
+        if (groupField && groupValue) {
+          incomingList = orders.filter(
+            (o) => (o as any)[groupField] === groupValue && o.status !== 'cancelled' && o.status !== 'delivered' && !o.driverId
+          );
+        }
+        if (!incomingList.some((o) => o.id === activeOffer.id)) {
+          incomingList.unshift(activeOffer);
+        }
+        const maxForVeh = getMaxOrdersForVehicle(activeDriverVehicleType || 'motorcycle');
+        const slots = Math.max(1, maxForVeh - driverActiveRunCount);
+        const cappedIncoming = incomingList.slice(0, slots);
+
+        const originCoord = currentPos
+          ? { lat: currentPos[0], lng: currentPos[1] }
+          : { lat: mapCenter[0], lng: mapCenter[1] };
+
+        // Baseline active stops
+        const basePickups: StopSequenceCandidate[] = pickUpPoints
+          .filter((p) => typeof p.lat === 'number' && !isNaN(p.lat) && typeof p.lng === 'number' && !isNaN(p.lng))
+          .map((p) => ({
+            id: p.id,
+            kind: 'pickup',
+            lat: p.lat!,
+            lng: p.lng!,
+            pickupKey: p.id
+          }));
+
+        const allExistingOrders = [...optimizedOrders, ...pickUpPoints.flatMap((p) => p.orders)];
+        const existingDropsMap = new Map<string, Order>();
+        allExistingOrders.forEach((o) => {
+          if (o?.id && o.location && typeof o.location.lat === 'number' && !isNaN(o.location.lat)) {
+            existingDropsMap.set(o.id, o);
+          }
+        });
+        const basePickupKeys = new Set(basePickups.map((p) => p.pickupKey || p.id));
+        const baseDrops: StopSequenceCandidate[] = Array.from(existingDropsMap.values()).map((o) => ({
+          id: o.id,
+          kind: 'dropoff',
+          lat: o.location.lat,
+          lng: o.location.lng,
+          pickupKey: o.restaurantId && basePickupKeys.has(o.restaurantId) ? o.restaurantId : undefined,
+          batchId: o.batchId || null,
+          batchStopOrder: typeof o.batchStopOrder === 'number' ? o.batchStopOrder : null
+        }));
+
+        // Proposed combined stops (existing + incoming pickup(s) + incoming drop-off(s))
+        const combinedPickups = [...basePickups];
+        const targetStopPoints: Array<{ lat: number; lng: number; label: string }> = [];
+        for (const inc of cappedIncoming) {
+          if (inc.restaurantId && !combinedPickups.some((p) => p.id === inc.restaurantId)) {
+            const rest = restaurants.find((r) => r.id === inc.restaurantId);
+            const rProf = restaurantProfiles.find((p) => p.restaurantId === inc.restaurantId);
+            const pLat = rProf?.location?.lat ?? inc.pickupLocation?.lat ?? rest?.lat;
+            const pLng = rProf?.location?.lng ?? inc.pickupLocation?.lng ?? rest?.lng;
+            if (typeof pLat === 'number' && !isNaN(pLat) && typeof pLng === 'number' && !isNaN(pLng)) {
+              combinedPickups.push({
+                id: inc.restaurantId,
+                kind: 'pickup',
+                lat: pLat,
+                lng: pLng,
+                pickupKey: inc.restaurantId
+              });
+              targetStopPoints.push({ lat: pLat, lng: pLng, label: `New Pickup: ${inc.restaurantName}` });
+            }
+          }
+        }
+
+        const combinedPickupKeys = new Set(combinedPickups.map((p) => p.pickupKey || p.id));
+        const combinedDrops = [...baseDrops];
+        for (const inc of cappedIncoming) {
+          if (inc.location && typeof inc.location.lat === 'number' && !isNaN(inc.location.lat) && typeof inc.location.lng === 'number' && !isNaN(inc.location.lng)) {
+            if (!combinedDrops.some((d) => d.id === inc.id)) {
+              combinedDrops.push({
+                id: inc.id,
+                kind: 'dropoff',
+                lat: inc.location.lat,
+                lng: inc.location.lng,
+                pickupKey: inc.restaurantId && combinedPickupKeys.has(inc.restaurantId) ? inc.restaurantId : undefined,
+                batchId: inc.batchId || null,
+                batchStopOrder: typeof inc.batchStopOrder === 'number' ? inc.batchStopOrder : null
+              });
+              targetStopPoints.push({ lat: inc.location.lat, lng: inc.location.lng, label: `New Drop: ${inc.customerName}` });
+            }
+          }
+        }
+
+        const [baseSeq, propSeq] = await Promise.all([
+          optimizeStopsByOsrmDuration(originCoord, basePickups, baseDrops),
+          optimizeStopsByOsrmDuration(originCoord, combinedPickups, combinedDrops)
+        ]);
+
+        const dedupPts = (pts: Array<{ lat: number; lng: number }>) =>
+          pts.filter((pt, idx) => idx === 0 || Math.abs(pt.lat - pts[idx - 1].lat) > 0.00005 || Math.abs(pt.lng - pts[idx - 1].lng) > 0.00005);
+
+        const basePts = dedupPts(baseSeq.orderedPoints);
+        const propPts = dedupPts(propSeq.orderedPoints);
+        if (propPts.length < 2) {
+          if (!cancelled) setRedDetourPreview(null);
+          return;
+        }
+
+        const fetchRoute = async (pts: Array<{ lat: number; lng: number }>, fullGeo: boolean) => {
+          if (pts.length < 2) return { distanceMeters: 0, durationSec: 0, coords: [] as [number, number][] };
+          const coordStr = pts.map((p) => `${p.lng},${p.lat}`).join(';');
+          const urls = [
+            `https://router.project-osrm.org/route/v1/driving/${coordStr}?overview=${fullGeo ? 'full&geometries=geojson' : 'false'}`,
+            `https://routing.openstreetmap.de/routed-car/route/v1/driving/${coordStr}?overview=${fullGeo ? 'full&geometries=geojson' : 'false'}`
+          ];
+          for (const u of urls) {
+            try {
+              const r = await fetch(u, { signal: AbortSignal.timeout(3500) });
+              if (!r.ok) continue;
+              const j = await r.json();
+              const rt = j?.routes?.[0];
+              if (rt && typeof rt.distance === 'number') {
+                return {
+                  distanceMeters: rt.distance,
+                  durationSec: typeof rt.duration === 'number' ? rt.duration : (rt.distance / 1000 / 30) * 3600,
+                  coords: Array.isArray(rt.geometry?.coordinates)
+                    ? rt.geometry.coordinates.map((c: [number, number]) => [c[1], c[0]] as [number, number])
+                    : pts.map((p) => [p.lat, p.lng] as [number, number])
+                };
+              }
+            } catch {}
+          }
+          // Fallback Haversine
+          let havKm = 0;
+          for (let i = 0; i < pts.length - 1; i++) havKm += getHaversineDistance(pts[i], pts[i + 1]);
+          const estKm = havKm * 1.3;
+          return {
+            distanceMeters: estKm * 1000,
+            durationSec: (estKm / 30) * 3600,
+            coords: pts.map((p) => [p.lat, p.lng] as [number, number])
+          };
+        };
+
+        const [baseRt, propRt] = await Promise.all([
+          fetchRoute(basePts, false),
+          fetchRoute(propPts, true)
+        ]);
+
+        if (cancelled) return;
+        const extraKm = Math.max(0, +((propRt.distanceMeters - baseRt.distanceMeters) / 1000).toFixed(2));
+        const extraMinutes = Math.max(0, Math.round((propRt.durationSec - baseRt.durationSec) / 60));
+
+        setRedDetourPreview({
+          offerId: activeOffer.id,
+          coordinates: propRt.coords,
+          extraKm,
+          extraMinutes,
+          targetStopPoints
+        });
+      } catch {
+        if (!cancelled) setRedDetourPreview(null);
+      }
+    };
+
+    void computeRedDetour();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeOffer, driverActiveRunCount, orders, pickUpPoints, optimizedOrders, currentPos, mapCenter, restaurants, restaurantProfiles, activeDriverVehicleType]);
+
+  // Continuous 1..N stop numbering shared across Pickups, Rescue, Deliveries, Timeline & Map Pins
+  const stopNumberMap = useMemo(() => {
+    const map = new Map<string, number>();
+    if (activeOsmGuide?.stops && activeOsmGuide.stops.length > 0) {
+      activeOsmGuide.stops.forEach((s, idx) => {
+        const prefix = s.kind === 'pickup' ? 'pickup:' : 'drop:';
+        map.set(`${prefix}${s.id}`, idx + 1);
+      });
+    } else {
+      routeTimeline.forEach((step) => {
+        if (step.kind === 'pickup') {
+          const restId = step.id.replace(/^pickup-/, '');
+          map.set(`pickup:${restId}`, step.stepNum);
+        } else if (step.kind === 'rescue') {
+          const grpKey = step.id.replace(/^rescue-/, '');
+          map.set(`rescue:${grpKey}`, step.stepNum);
+        } else if (step.order) {
+          map.set(`drop:${step.order.id}`, step.stepNum);
+        }
+      });
+    }
+    return map;
+  }, [activeOsmGuide, routeTimeline]);
 
   // Live GPS Turn-by-Turn Voice Guidance Loop (auto-advances turns and calls out maneuvers)
   useEffect(() => {
@@ -2234,6 +3124,146 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
     const pinSnippet = deliveryPin ? `\n\n🔑 *Your 4-Digit Delivery PIN:* ${deliveryPin}` : '';
     const message = encodeURIComponent(`🚗 *Hi ${name}! I'm outside with your Crave order #${orderId.slice(-6).toUpperCase()}!* 🍽️\n\nPlease come outside to meet me.${pinSnippet}`);
     window.open(`https://wa.me/${cleanPhone}?text=${message}`, '_blank');
+  };
+
+  const openMechanicalCancelPrompt = (params: {
+    title: string;
+    subtitle: string;
+    orders: Order[];
+    allScopeOrders?: Order[];
+    isPostPickup: boolean;
+  }) => {
+    setMechanicalActionFeedback(null);
+    setMechanicalIncludeAllVehicleOrders(true);
+    setMechanicalGoOffline(true);
+    setMechanicalCancelModal(params);
+  };
+
+  const handleConfirmMechanicalCancel = async () => {
+    if (!mechanicalCancelModal) return;
+    const targetOrders =
+      mechanicalCancelModal.isPostPickup &&
+      mechanicalCancelModal.allScopeOrders &&
+      mechanicalCancelModal.allScopeOrders.length > 1 &&
+      mechanicalIncludeAllVehicleOrders
+        ? mechanicalCancelModal.allScopeOrders
+        : mechanicalCancelModal.orders;
+
+    if (targetOrders.length === 0) {
+      setMechanicalCancelModal(null);
+      return;
+    }
+
+    setIsSubmittingMechanicalCancel(true);
+    setMechanicalActionFeedback(null);
+
+    try {
+      const { headers, extraBody } = await buildDriverAuthHeadersAndPayload();
+      let resolvedLat = currentPos?.[0];
+      let resolvedLng = currentPos?.[1];
+      if (typeof resolvedLat !== 'number' || typeof resolvedLng !== 'number' || isNaN(resolvedLat) || isNaN(resolvedLng)) {
+        try {
+          const freshLoc = await getCurrentDeviceLocation({ enableHighAccuracy: true, timeoutMs: 4000 });
+          if (freshLoc && freshLoc.source !== 'default' && freshLoc.lat !== 0 && freshLoc.lng !== 0) {
+            resolvedLat = freshLoc.lat;
+            resolvedLng = freshLoc.lng;
+          }
+        } catch {}
+      }
+
+      const res = await fetch('/api/driver/mechanical-cancel', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          driverId: currentDriverKey,
+          orderIds: targetOrders.map(o => o.id),
+          goOffline: mechanicalGoOffline,
+          ...(typeof resolvedLat === 'number' && typeof resolvedLng === 'number' && !isNaN(resolvedLat) && !isNaN(resolvedLng)
+            ? {
+                lat: resolvedLat,
+                lng: resolvedLng,
+                address: `Breakdown Spot (${resolvedLat.toFixed(5)}, ${resolvedLng.toFixed(5)})`
+              }
+            : {}),
+          ...extraBody
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || 'Could not cancel orders for mechanical breakdown.');
+      }
+
+      if (mechanicalGoOffline) {
+        setIsOnline(false);
+        setTrackingActive(false);
+        setCurrentPos(null);
+        try {
+          localStorage.setItem('driver_is_online', 'false');
+          localStorage.setItem('driver_tracking_active', 'false');
+        } catch {}
+        window.__driverSessionState = { isOnline: false, trackingActive: false };
+        window.dispatchEvent(new Event('driver_online_changed'));
+      }
+
+      const hasPost = Array.isArray(data.postPickupHandoffIds) && data.postPickupHandoffIds.length > 0;
+      const hasPre = Array.isArray(data.prePickupCancelledIds) && data.prePickupCancelledIds.length > 0;
+
+      if (hasPost) {
+        setMechanicalActionFeedback({
+          type: 'success',
+          text: data.nextDriverName
+            ? `Rescue pickup assigned to ${data.nextDriverName}. Track their live ETA above.`
+            : 'Searching for a nearby driver to pick up your order(s). Admins have been alerted.'
+        });
+      } else if (hasPre) {
+        setMechanicalActionFeedback({
+          type: 'success',
+          text: `Pickup order(s) cancelled and re-queued for another driver${mechanicalGoOffline ? '. You are now offline.' : '.'}`
+        });
+      }
+      setMechanicalCancelModal(null);
+    } catch (err: any) {
+      setMechanicalActionFeedback({
+        type: 'error',
+        text: err?.message || 'Failed to submit breakdown cancellation.'
+      });
+    } finally {
+      setIsSubmittingMechanicalCancel(false);
+    }
+  };
+
+  const handleConfirmRescuePickup = async (group: { groupKey: string; orders: Order[] }) => {
+    if (!group || group.orders.length === 0) return;
+    setConfirmingRescueGroupKey(group.groupKey);
+    setMechanicalActionFeedback(null);
+    try {
+      const { headers, extraBody } = await buildDriverAuthHeadersAndPayload();
+      const res = await fetch('/api/driver/rescue-pickup', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          rescueDriverId: currentDriverKey,
+          orderIds: group.orders.map(o => o.id),
+          ...extraBody
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || 'Could not confirm rescue pickup.');
+      }
+      setMechanicalActionFeedback({
+        type: 'success',
+        text: `Rescue pickup confirmed! ${group.orders.length} order${group.orders.length > 1 ? 's are' : ' is'} now in your Active Deliveries and delivery fees transferred to your account.`
+      });
+      setTimeout(() => setMechanicalActionFeedback(null), 8000);
+    } catch (err: any) {
+      setMechanicalActionFeedback({
+        type: 'error',
+        text: err?.message || 'Failed to confirm rescue pickup.'
+      });
+    } finally {
+      setConfirmingRescueGroupKey(null);
+    }
   };
 
   if (loading) return <div className="flex justify-center items-center h-screen bg-[#0a0a0a] text-white"><Loader2 className="animate-spin text-primary" size={40} /></div>;
@@ -2669,6 +3699,34 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
         </AnimatePresence>
 
         <AnimatePresence>
+          {mechanicalActionFeedback && (
+            <motion.div
+              initial={{ opacity: 0, y: -10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -10 }}
+              className={cn(
+                "mb-6 px-5 py-3.5 rounded-2xl flex items-center justify-between shadow-xl border backdrop-blur-md",
+                mechanicalActionFeedback.type === 'success'
+                  ? "bg-emerald-600/90 border-emerald-400/40 text-white"
+                  : "bg-red-600/90 border-red-400/40 text-white"
+              )}
+            >
+              <div className="flex items-center gap-3">
+                <AlertCircle size={18} className="shrink-0" />
+                <span className="text-xs sm:text-sm font-bold">{mechanicalActionFeedback.text}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMechanicalActionFeedback(null)}
+                className="text-white/70 hover:text-white p-1 rounded-lg cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        <AnimatePresence>
           {activeOffer && (
             <motion.div
               initial={{ opacity: 0, y: -20, scale: 0.95 }}
@@ -2681,24 +3739,125 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
 
               <div className="flex flex-col md:flex-row gap-6 justify-between items-start md:items-center relative z-10 font-sans w-full">
                 {(() => {
-                  if (activeOffer.batchId) {
+                  const isBreakdownRescueOffer =
+                    activeOffer.status === 'out_for_delivery' &&
+                    activeOffer.handoffType === 'mechanical_breakdown' &&
+                    activeOffer.handoffStatus === 'searching';
+
+                  if (isBreakdownRescueOffer) {
+                    const rescueGroupOrders = orders.filter(
+                      o =>
+                        o.id === activeOffer.id ||
+                        (activeOffer.handoffGroupId && o.handoffGroupId === activeOffer.handoffGroupId)
+                    );
+                    const totalFeeTransfer = rescueGroupOrders.reduce(
+                      (sum, o) => sum + Number(o.deliveryFee || 0),
+                      0
+                    );
+                    return (
+                      <div className="space-y-4 w-full">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="px-3 py-1 bg-rose-500 text-white text-[9px] font-black uppercase tracking-widest rounded-full animate-pulse flex items-center gap-1.5">
+                            <LifeBuoy size={12} /> ROADSIDE RESCUE PICKUP ({rescueGroupOrders.length} Order{rescueGroupOrders.length > 1 ? 's' : ''})
+                          </span>
+                          <span className="px-2.5 py-0.5 bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[9px] font-black uppercase tracking-wider rounded-md">
+                            Delivery Fee Transfers to You: {formatCurrency(totalFeeTransfer)}
+                          </span>
+                          <span className="text-[10px] text-white/50 font-bold uppercase tracking-wider tabular-nums">
+                            Expires in {offerRemainingSeconds ?? (activeOffer.assignmentOfferDurationSeconds || 45)}s
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 w-full">
+                          <div className="space-y-3">
+                            <h2 className="text-2xl font-black text-white italic uppercase tracking-tight">
+                              Collect from {activeOffer.handoffFromDriverName || 'Stranded Driver'}
+                            </h2>
+                            <p className="text-amber-300 text-xs font-bold flex items-start gap-1.5">
+                              <MapPin size={14} className="shrink-0 mt-0.5 text-rose-400" />
+                              <span>
+                                Pickup Spot (Breakdown GPS): {activeOffer.handoffPickupLocation?.address || 'Roadside Coordinates Ready'}
+                              </span>
+                            </p>
+                            <div className="space-y-2 bg-white/5 border border-white/10 p-3.5 rounded-2xl">
+                              <span className="text-[9px] font-black uppercase text-white/40 tracking-widest block">
+                                Orders to Collect &amp; Deliver:
+                              </span>
+                              {rescueGroupOrders.map((ro) => (
+                                <div key={ro.id} className="p-2.5 bg-white/5 border border-white/10 rounded-xl text-xs">
+                                  <div className="flex items-center justify-between gap-2 font-bold text-white">
+                                    <span>#{ro.id.slice(-6).toUpperCase()} · {ro.customerName}</span>
+                                    <span className="text-emerald-300 tabular-nums">+{formatCurrency(ro.deliveryFee || 0)}</span>
+                                  </div>
+                                  <div className="text-[11px] text-white/55 mt-0.5 truncate">
+                                    Drop-off: {ro.location?.address || 'Customer Location'}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="flex flex-col justify-end gap-3">
+                            <div className="p-3.5 bg-emerald-500/10 border border-emerald-500/25 rounded-2xl text-xs text-emerald-200 font-semibold">
+                              Once you accept, navigate to the stranded driver&apos;s location above, collect the parcel(s), and tap <strong className="text-white">Confirm Rescue Pickup</strong> to transfer ownership and full delivery fees to you.
+                            </div>
+                            <div className="flex gap-3 w-full">
+                              <button
+                                type="button"
+                                onClick={() => handleRejectOffer(activeOffer.id)}
+                                className="flex-1 min-h-[48px] py-3.5 bg-white/5 border border-white/10 hover:bg-white/10 text-white font-bold text-xs uppercase tracking-widest rounded-2xl transition-all cursor-pointer"
+                              >
+                                Decline
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleAcceptOffer(activeOffer.id)}
+                                className="flex-1 min-h-[48px] py-3.5 bg-emerald-500 hover:bg-emerald-400 text-stone-950 font-black text-xs uppercase tracking-widest rounded-2xl transition-all shadow-lg shadow-emerald-500/20 cursor-pointer"
+                              >
+                                Accept Rescue Pickup
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  if (activeOffer.batchId || activeOffer.stackRunId) {
+                    const groupField = activeOffer.stackRunId ? 'stackRunId' : 'batchId';
+                    const groupValue = activeOffer.stackRunId || activeOffer.batchId;
                     const batchOrders = orders
-                      .filter(o => o.batchId === activeOffer.batchId && o.status !== 'cancelled' && o.status !== 'delivered')
+                      .filter(o => (o as any)[groupField] === groupValue && o.status !== 'cancelled' && o.status !== 'delivered' && !o.driverId)
                       .sort((a, b) => {
+                        const sA = typeof a.batchStopOrder === 'number' ? a.batchStopOrder : 999;
+                        const sB = typeof b.batchStopOrder === 'number' ? b.batchStopOrder : 999;
+                        if (sA !== sB) return sA - sB;
                         const tA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
                         const tB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
                         return tA - tB;
                       });
-                    const vehicleType = profile?.vehicleType || 'motorcycle';
-                    const maxAllowed = vehicleType === 'car' ? 3 : 2;
-                    const shownOrders = batchOrders.slice(0, maxAllowed);
-                    const overflowCount = Math.max(0, batchOrders.length - maxAllowed);
+                    const displayBatchOrders = batchOrders.length > 0 ? batchOrders : [activeOffer];
+                    const resolvedVehicle = activeDriverVehicleType || 'motorcycle';
+                    const normalizedVeh = normalizeVehicleType(resolvedVehicle);
+                    const maxAllowed = getMaxOrdersForVehicle(resolvedVehicle);
+                    const remainingSlots = Math.max(0, maxAllowed - driverActiveRunCount);
+                    const shownOrders = displayBatchOrders.slice(0, remainingSlots);
+                    const overflowCount = Math.max(0, displayBatchOrders.length - remainingSlots);
+                    const uniqueRestaurants = Array.from(new Set(displayBatchOrders.map(o => o.restaurantName).filter(Boolean)));
+                    const isMultiRestaurant = uniqueRestaurants.length > 1;
+                    const vehicleLimitLabel =
+                      normalizedVeh === 'car'
+                        ? 'Car Limit: Max 4'
+                        : normalizedVeh === 'bicycle'
+                          ? 'Bicycle Limit: Max 2'
+                          : 'Scooter/Moto Limit: Max 3';
 
                     return (
                       <div className="space-y-4 w-full">
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="px-3 py-1 bg-amber-500 text-stone-950 text-[9px] font-black uppercase tracking-widest rounded-full animate-pulse flex items-center gap-1">
-                            <Clock size={11} className="animate-spin" /> NEW BATCH REQUEST ({batchOrders.length} Orders)
+                            <Clock size={11} className="animate-spin" />
+                            {isMultiRestaurant ? `MULTI-STORE STACK (${displayBatchOrders.length} Orders)` : `NEW BATCH REQUEST (${displayBatchOrders.length} Orders)`}
                           </span>
                           <span className={cn(
                             "px-2.5 py-0.5 text-[9px] font-black uppercase tracking-wider rounded-md border",
@@ -2708,66 +3867,74 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                           )}>
                             {activeOffer.status === 'preparing' ? 'Kitchen Preparing' : 'Ready for Collection'}
                           </span>
-                          <span className="text-[10px] text-white/40 font-bold uppercase tracking-wider">
-                            Expires in {offerRemainingSeconds ?? (activeOffer.assignmentOfferDurationSeconds || (activeOffer.assignmentCandidateHqId ? 120 : 60))}s
-                          </span>
-                          <span className="px-2.5 py-0.5 bg-amber-400/20 text-amber-400 border border-amber-400/20 text-[9px] font-black uppercase tracking-wider rounded-md">
-                            {vehicleType === 'car' ? 'Car Limit: Max 3' : 'Bike Limit: Max 2'}
+                          <span className="text-[10px] text-white/50 font-bold uppercase tracking-wider tabular-nums">
+                            Expires in {offerRemainingSeconds ?? (activeOffer.assignmentOfferDurationSeconds || (activeOffer.assignmentCandidateHqId ? 120 : 60))}s · {vehicleLimitLabel}
+                            {driverActiveRunCount > 0 ? ` · Run Load ${driverActiveRunCount}/${maxAllowed}` : ''}
                           </span>
                         </div>
 
                         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 w-full">
                           <div>
                             <h2 className="text-2xl font-black text-white italic uppercase tracking-tight">
-                              {activeOffer.restaurantName}
+                              {isMultiRestaurant ? uniqueRestaurants.join(' + ') : activeOffer.restaurantName}
                             </h2>
-                            <p className="text-white/40 text-[10px] font-bold uppercase tracking-wider mt-1">
-                              Pick up multiple orders at this restaurant
+                            <p className="text-white/50 text-[11px] font-semibold mt-1 tabular-nums">
+                              {isMultiRestaurant
+                                ? `OSRM time-efficient route across ${uniqueRestaurants.length} nearby stores · Batched R20 base + distance pay`
+                                : 'Pick up multiple orders at this restaurant · Batched R20 base + distance pay'}
+                              {driverActiveRunCount > 0 && redDetourPreview && redDetourPreview.offerId === activeOffer.id
+                                ? ` · Red Detour: +${redDetourPreview.extraKm} km · +${redDetourPreview.extraMinutes} min`
+                                : ''}
                             </p>
                             <div className="mt-4 space-y-3 bg-white/5 border border-white/10 p-4 rounded-2xl">
                               <span className="text-[9px] font-black uppercase text-white/40 tracking-widest block mb-1">
-                                {batchOrders.length === 3 && vehicleType !== 'car' 
-                                  ? "Delivery Drop-offs (Bike Limit: Suggesting Later Order for Removal)" 
-                                  : "Delivery Drop-offs:"}
+                                {overflowCount > 0
+                                  ? `Delivery Drop-offs (Capacity Limit: ${remainingSlots} slot${remainingSlots === 1 ? '' : 's'} remaining)`
+                                  : 'Delivery Drop-offs:'}
                               </span>
-                              {batchOrders.map((bo, idx) => {
-                                const isOverage = vehicleType !== 'car' && idx >= maxAllowed;
-                                const orderTime = bo.createdAt 
-                                  ? new Date(bo.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) 
+                              {displayBatchOrders.map((bo, idx) => {
+                                const isOverage = idx >= remainingSlots;
+                                const orderTime = bo.createdAt
+                                  ? new Date(bo.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
                                   : 'N/A';
 
                                 return (
-                                  <div 
-                                    key={bo.id} 
+                                  <div
+                                    key={bo.id}
                                     className={cn(
                                       "text-xs font-semibold p-3 rounded-xl transition-all",
-                                      isOverage 
-                                        ? "bg-red-500/10 border border-dashed border-red-500/30 text-white/40" 
+                                      isOverage
+                                        ? "bg-red-500/10 border border-dashed border-red-500/30 text-white/40"
                                         : "bg-white/5 border border-white/5 text-white/85"
                                     )}
                                   >
                                     <div className="flex items-start gap-2">
                                       <span className={cn(
-                                        "w-5 h-5 rounded-md flex items-center justify-center font-mono text-[10px] shrink-0 mt-0.5",
-                                        isOverage 
-                                          ? "bg-red-500/20 text-red-400 border border-red-500/25" 
+                                        "w-5 h-5 rounded-md flex items-center justify-center font-mono text-[10px] shrink-0 mt-0.5 tabular-nums",
+                                        isOverage
+                                          ? "bg-red-500/20 text-red-400 border border-red-500/25"
                                           : "bg-amber-500/20 text-amber-400 border border-amber-500/25"
                                       )}>
                                         {idx + 1}
                                       </span>
-                                      <div className="flex-1">
-                                        <div className="flex items-center justify-between">
-                                          <span className={cn("font-bold", isOverage ? "text-red-400/80 line-through" : "text-white")}>
-                                            {bo.customerName}
+                                      <div className="flex-1 min-w-0">
+                                        <div className="flex items-center justify-between gap-2">
+                                          <span className={cn("font-bold truncate", isOverage ? "text-red-400/80 line-through" : "text-white")}>
+                                            #{bo.id.slice(-6).toUpperCase()} · {bo.customerName}
                                           </span>
-                                          <span className="text-[9px] font-mono opacity-60">
-                                            Time: {orderTime}
+                                          <span className="text-[9px] font-mono opacity-60 shrink-0 tabular-nums">
+                                            {orderTime}
                                           </span>
                                         </div>
-                                        <div className="text-white/50 text-[10px] mt-0.5">{bo.location?.address || 'Standard Location'}</div>
+                                        {isMultiRestaurant && (
+                                          <div className="text-[10px] font-bold text-amber-300 mt-0.5">
+                                            Pickup: {bo.restaurantName}
+                                          </div>
+                                        )}
+                                        <div className="text-white/50 text-[10px] mt-0.5 truncate">{bo.location?.address || 'Standard Location'}</div>
                                         {isOverage && (
-                                          <div className="text-[9px] font-black uppercase tracking-wider text-red-400 mt-1 flex items-center gap-1 bg-red-500/10 p-1 rounded-md border border-red-500/20">
-                                            ⚠️ Later order suggestion to be removed (Bike Limit)
+                                          <div className="text-[9px] font-black uppercase tracking-wider text-red-400 mt-1">
+                                            Auto-requeued due to vehicle capacity ({maxAllowed} max)
                                           </div>
                                         )}
                                       </div>
@@ -2789,24 +3956,42 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                                 ))}
                               </div>
                               <div className="pt-2">
-                                <span className="text-xs font-bold text-amber-400 bg-amber-400/10 border border-amber-400/20 px-3 py-1.5 rounded-xl">
-                                  Total Batch Earnings: {formatCurrency(shownOrders.reduce((sum, bo) => sum + bo.totalAmount, 0))}
+                                <span className="text-xs font-bold text-amber-400 bg-amber-400/10 border border-amber-400/20 px-3 py-1.5 rounded-xl inline-block tabular-nums">
+                                  Order Value: {formatCurrency(shownOrders.reduce((sum, bo) => sum + Number(bo.totalAmount || 0), 0))}
                                 </span>
                               </div>
                             </div>
 
                             <div className="flex gap-3 w-full">
+                              {driverActiveRunCount > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setViewMode('map');
+                                    setIsFullScreenMap(true);
+                                  }}
+                                  className="min-h-[48px] px-4 py-3.5 bg-red-500/20 border border-red-500/40 hover:bg-red-500/30 text-red-200 font-black text-xs uppercase tracking-wider rounded-2xl transition-all cursor-pointer whitespace-nowrap shrink-0 flex items-center gap-1.5"
+                                >
+                                  <MapIcon size={14} />
+                                  <span>View Red Detour</span>
+                                </button>
+                              )}
                               <button
                                 onClick={() => handleRejectOffer(activeOffer.id)}
-                                className="flex-1 py-4 bg-white/5 border border-white/10 hover:bg-white/10 text-white font-bold text-xs uppercase tracking-widest rounded-2xl transition-all"
+                                className="flex-1 min-h-[48px] py-3.5 bg-white/5 border border-white/10 hover:bg-white/10 text-white font-bold text-xs uppercase tracking-widest rounded-2xl transition-all cursor-pointer whitespace-nowrap"
                               >
                                 Decline
                               </button>
                               <button
                                 onClick={() => handleAcceptOffer(activeOffer.id)}
-                                className="flex-1 py-4 bg-amber-500 hover:bg-amber-400 text-stone-950 font-black text-xs uppercase tracking-widest rounded-2xl transition-all shadow-lg shadow-amber-500/20"
+                                disabled={remainingSlots <= 0}
+                                className="flex-1 min-h-[48px] py-3.5 bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-stone-950 font-black text-xs uppercase tracking-widest rounded-2xl transition-all shadow-lg shadow-amber-500/20 cursor-pointer whitespace-nowrap"
                               >
-                                {vehicleType === 'car' ? 'Accept Batch' : 'Accept 2 Prioritised Orders'}
+                                {overflowCount > 0
+                                  ? `Accept ${remainingSlots} Prioritised`
+                                  : isMultiRestaurant
+                                    ? 'Accept Stacked Run'
+                                    : 'Accept Batch'}
                               </button>
                             </div>
                           </div>
@@ -2815,13 +4000,17 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                     );
                   }
 
-                  // Non-batch standard single order request layout
+                  const singleMaxAllowed = getMaxOrdersForVehicle(activeDriverVehicleType || 'motorcycle');
+                  const isAddingToActiveRun = driverActiveRunCount > 0;
+
+                  // Non-batch standard single order request layout (or adding 1 order onto an active run)
                   return (
                     <>
                       <div className="space-y-3 flex-1">
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="px-3 py-1 bg-amber-500 text-stone-950 text-[9px] font-black uppercase tracking-widest rounded-full animate-pulse flex items-center gap-1">
-                            <Clock size={11} className="animate-spin" /> NEW ORDER REQUEST
+                            <Clock size={11} className="animate-spin" />
+                            {isAddingToActiveRun ? `STACK ADD-ON (${driverActiveRunCount + 1}/${singleMaxAllowed})` : 'NEW ORDER REQUEST'}
                           </span>
                           <span className={cn(
                             "px-2.5 py-0.5 text-[9px] font-black uppercase tracking-wider rounded-md border",
@@ -2831,7 +4020,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                           )}>
                             {activeOffer.status === 'preparing' ? 'Kitchen Preparing' : 'Ready for Collection'}
                           </span>
-                          <span className="text-[10px] text-white/40 font-bold uppercase tracking-wider">
+                          <span className="text-[10px] text-white/40 font-bold uppercase tracking-wider tabular-nums">
                             Expires in {offerRemainingSeconds ?? (activeOffer.assignmentOfferDurationSeconds || (activeOffer.assignmentCandidateHqId ? 120 : 60))}s
                           </span>
                         </div>
@@ -2841,9 +4030,18 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                             {activeOffer.restaurantName}
                           </h2>
                           <p className="text-white/60 text-xs font-semibold flex items-center gap-1 mt-1">
-                            <MapPin size={12} className="text-amber-400" />
-                            Delivery to: {activeOffer.location.address}
+                            <MapPin size={12} className="text-amber-400 shrink-0" />
+                            <span>Delivery to: {activeOffer.location.address}</span>
                           </p>
+                          {isAddingToActiveRun && (
+                            <p className="text-amber-300 text-[11px] font-semibold mt-1 tabular-nums">
+                              On your active OSRM corridor
+                              {redDetourPreview && redDetourPreview.offerId === activeOffer.id
+                                ? ` · Red Detour: +${redDetourPreview.extraKm} km · +${redDetourPreview.extraMinutes} min`
+                                : ' · Checking red OSRM detour...'}
+                              {' · Run converts to batched payout (R20 base + distance)'}
+                            </p>
+                          )}
                         </div>
 
                         <div className="flex flex-wrap gap-3 pt-1">
@@ -2852,24 +4050,37 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                               {item.name} (x{item.quantity})
                             </span>
                           ))}
-                          <span className="text-[10px] font-black text-amber-400 bg-amber-400/10 border border-amber-400/20 px-2.5 py-1 rounded-lg">
+                          <span className="text-[10px] font-black text-amber-400 bg-amber-400/10 border border-amber-400/20 px-2.5 py-1 rounded-lg tabular-nums">
                             Value: {formatCurrency(activeOffer.totalAmount)}
                           </span>
                         </div>
                       </div>
 
                       <div className="flex gap-3 w-full md:w-auto self-end md:self-center">
+                        {isAddingToActiveRun && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setViewMode('map');
+                              setIsFullScreenMap(true);
+                            }}
+                            className="min-h-[48px] px-4 py-3.5 bg-red-500/20 border border-red-500/40 hover:bg-red-500/30 text-red-200 font-black text-xs uppercase tracking-wider rounded-2xl transition-all cursor-pointer whitespace-nowrap shrink-0 flex items-center gap-1.5"
+                          >
+                            <MapIcon size={14} />
+                            <span>View Red Detour</span>
+                          </button>
+                        )}
                         <button
                           onClick={() => handleRejectOffer(activeOffer.id)}
-                          className="flex-1 md:px-6 py-4 bg-white/5 border border-white/10 hover:bg-white/10 text-white font-bold text-xs uppercase tracking-widest rounded-2xl transition-all"
+                          className="flex-1 md:px-6 min-h-[48px] py-3.5 bg-white/5 border border-white/10 hover:bg-white/10 text-white font-bold text-xs uppercase tracking-widest rounded-2xl transition-all cursor-pointer whitespace-nowrap"
                         >
                           Decline
                         </button>
                         <button
                           onClick={() => handleAcceptOffer(activeOffer.id)}
-                          className="flex-1 md:px-10 py-4 bg-amber-500 hover:bg-amber-400 text-stone-950 font-black text-xs uppercase tracking-widest rounded-2xl transition-all shadow-lg shadow-amber-500/20"
+                          className="flex-1 md:px-10 min-h-[48px] py-3.5 bg-amber-500 hover:bg-amber-400 text-stone-950 font-black text-xs uppercase tracking-widest rounded-2xl transition-all shadow-lg shadow-amber-500/20 cursor-pointer whitespace-nowrap"
                         >
-                          Accept & Assign
+                          {isAddingToActiveRun ? 'Add to Run' : 'Accept & Assign'}
                         </button>
                       </div>
                     </>
@@ -2896,9 +4107,136 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
           )}
         </AnimatePresence>
 
+        {/* Unified Multi-Stop Next Step Timeline */}
+        {routeTimeline.length > 0 && (viewMode === 'list' || viewMode === 'map') && (() => {
+          const nextStep = routeTimeline[0];
+          const remainingSteps = routeTimeline.slice(1);
+          const maxForVeh = getMaxOrdersForVehicle(activeDriverVehicleType || 'motorcycle');
+          const primaryTagColor =
+            nextStep.kind === 'rescue'
+              ? 'bg-rose-500 text-white'
+              : nextStep.kind === 'pickup'
+                ? 'bg-amber-500 text-stone-950'
+                : 'bg-emerald-500 text-stone-950';
+
+          return (
+            <div className="mb-6 bg-white/5 border border-white/10 rounded-2xl p-4 sm:p-5 text-white">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className={cn("px-2.5 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wider whitespace-nowrap shrink-0", primaryTagColor)}>
+                      {nextStep.kind === 'rescue' ? 'Next: Rescue Pickup' : nextStep.kind === 'pickup' ? 'Next: Restaurant Pickup' : 'Next: Customer Drop-off'}
+                    </span>
+                    <span className="text-xs font-semibold text-white/60 tabular-nums">
+                      Step 1 of {routeTimeline.length}
+                      {nextStep.distanceKm !== null ? ` · ${nextStep.distanceKm} km away` : ''}
+                      {` · ${nextStep.statusLabel}`}
+                      {` · Load ${driverActiveRunCount}/${maxForVeh}`}
+                    </span>
+                  </div>
+                  <h3 className="text-base sm:text-lg font-extrabold text-white truncate">
+                    {nextStep.title}
+                  </h3>
+                  <p className="text-xs text-white/65 truncate">
+                    {nextStep.subtitle} · {nextStep.address}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                  {typeof nextStep.lat === 'number' && typeof nextStep.lng === 'number' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (nextStep.kind === 'dropoff') {
+                          void buildAndShowOsmGuide('delivery');
+                        } else {
+                          handleFetchAndShowOsrmRoute(nextStep.lat!, nextStep.lng!, nextStep.title, nextStep.id);
+                        }
+                      }}
+                      className="min-h-[44px] px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Navigation size={14} />
+                      <span>OSRM Route</span>
+                    </button>
+                  )}
+                  {nextStep.kind === 'pickup' && nextStep.isReadyPickup && nextStep.readyOrderIds && nextStep.readyOrderIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        nextStep.readyOrderIds?.forEach(id => void handleMarkAsPickedUp(id));
+                      }}
+                      className="min-h-[44px] px-4 py-2.5 bg-primary hover:opacity-90 text-white rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <CheckCircle2 size={14} />
+                      <span>{nextStep.readyOrderIds.length > 1 ? `Pick Up (${nextStep.readyOrderIds.length})` : 'Pick Up'}</span>
+                    </button>
+                  )}
+                  {nextStep.kind === 'dropoff' && nextStep.order && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handleDriverArrived(nextStep.order!)}
+                        disabled={arrivedNotifyingIds.includes(nextStep.order.id)}
+                        className={cn(
+                          "min-h-[44px] px-3.5 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer",
+                          nextStep.order.driverArrivedAt
+                            ? "bg-white/10 border border-white/15 text-emerald-300"
+                            : "bg-amber-500 hover:bg-amber-400 text-stone-950"
+                        )}
+                      >
+                        <BellRing size={14} />
+                        <span>{nextStep.order.driverArrivedAt ? 'Outside' : "I'm Here"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmingOrderId(nextStep.order!.id)}
+                        className="min-h-[44px] px-3.5 py-2.5 bg-primary hover:opacity-90 text-white rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <CheckCircle size={14} />
+                        <span>PIN &amp; Deliver</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {remainingSteps.length > 0 && (
+                <div className="mt-3 pt-3 border-t border-white/10 flex items-center gap-2 overflow-x-auto pb-0.5">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-white/45 shrink-0">
+                    Up Next:
+                  </span>
+                  {remainingSteps.map(step => (
+                    <button
+                      key={step.id}
+                      type="button"
+                      onClick={() => {
+                        if (typeof step.lat === 'number' && typeof step.lng === 'number') {
+                          if (step.kind === 'dropoff') void buildAndShowOsmGuide('delivery');
+                          else handleFetchAndShowOsrmRoute(step.lat, step.lng, step.title, step.id);
+                        }
+                      }}
+                      className="min-h-[36px] px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-left flex items-center gap-2 shrink-0 cursor-pointer"
+                    >
+                      <span className="text-[11px] font-black text-amber-400 tabular-nums">{step.stepNum}.</span>
+                      <span className="text-xs font-semibold text-white whitespace-nowrap">{step.title}</span>
+                      <span className="text-[11px] text-white/50 whitespace-nowrap tabular-nums">
+                        · {step.kind === 'pickup' ? 'Pickup' : step.kind === 'rescue' ? 'Rescue' : 'Drop'}
+                        {step.distanceKm !== null ? ` · ${step.distanceKm} km` : ''}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
         {viewMode === 'map' ? (
-          <div className="space-y-4">
-            <div className="bg-white/5 border border-white/10 rounded-[2rem] p-0 overflow-hidden relative h-[540px] sm:h-[620px]">
+          <div className={isFullScreenMap ? "fixed inset-0 z-[1800] bg-[#0a0a0a] flex flex-col" : "space-y-4"}>
+            <div className={isFullScreenMap
+              ? "relative flex-1 w-full h-full overflow-hidden"
+              : "bg-white/5 border border-white/10 rounded-[2rem] p-0 overflow-hidden relative h-[540px] sm:h-[620px]"
+            }>
               {isMounted ? (
                 <MapContainer
                   center={mapCenter}
@@ -2968,16 +4306,52 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                     </>
                   )}
 
-                  {/* Pickup Point Markers */}
-                  {pickUpPoints.map((point) => (
-                    point.lat && point.lng ? (
+                  {/* Red OSRM Detour Preview Line when an add-on order offer arrives during an active run */}
+                  {redDetourPreview && redDetourPreview.coordinates.length > 1 && (
+                    <>
+                      <Polyline
+                        positions={redDetourPreview.coordinates}
+                        color="#7f1d1d"
+                        weight={10}
+                        opacity={0.55}
+                      />
+                      <Polyline
+                        positions={redDetourPreview.coordinates}
+                        color="#ef4444"
+                        weight={5}
+                        dashArray="10, 8"
+                        opacity={1}
+                      />
+                      {redDetourPreview.targetStopPoints.map((tp, tIdx) => (
+                        <Marker
+                          key={`detour-pt-${tIdx}`}
+                          position={[tp.lat, tp.lng]}
+                          icon={detourStopIcon}
+                        >
+                          <Popup>
+                            <div className="p-1 text-stone-900 font-sans text-xs font-bold">
+                              {tp.label}
+                            </div>
+                          </Popup>
+                        </Marker>
+                      ))}
+                    </>
+                  )}
+
+                  {/* Pickup Point Markers numbered continuously 1..N */}
+                  {pickUpPoints.map((point, pIdx) => {
+                    const stepNum = stopNumberMap.get(`pickup:${point.id}`) ?? (pIdx + 1);
+                    return point.lat && point.lng ? (
                       <Marker
                         key={`pickup-${point.id}`}
                         position={[point.lat, point.lng]}
-                        icon={pickupMarkerIcon}
+                        icon={getPickupStopIcon(stepNum, 'pickup')}
                       >
                         <Popup>
                           <div className="p-2.5 min-w-[180px] text-stone-900 font-sans">
+                            <div className="text-[10px] font-black uppercase text-amber-600 mb-0.5">
+                              Stop #{stepNum} · Pickup
+                            </div>
                             <div className="font-extrabold text-xs text-stone-950 uppercase mb-1">{point.name}</div>
                             <div className="text-[10px] text-stone-500 mb-3">{point.address}</div>
                             <div className="flex flex-col gap-1 mb-3 bg-stone-100 p-2 rounded-lg">
@@ -3009,17 +4383,50 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                           </div>
                         </Popup>
                       </Marker>
-                    ) : null
-                  ))}
+                    ) : null;
+                  })}
 
-                  {optimizedOrders.map((order, idx) => (
+                  {/* Roadside Rescue Pickup Markers numbered continuously */}
+                  {rescuePickupGroups.map((group, gIdx) => {
+                    const stepNum = stopNumberMap.get(`rescue:${group.groupKey}`) ?? (gIdx + 1);
+                    return group.pickupLocation && typeof group.pickupLocation.lat === 'number' && typeof group.pickupLocation.lng === 'number' ? (
+                      <Marker
+                        key={`rescue-pickup-${group.groupKey}`}
+                        position={[group.pickupLocation.lat, group.pickupLocation.lng]}
+                        icon={getPickupStopIcon(stepNum, 'rescue')}
+                      >
+                        <Popup>
+                          <div className="p-2.5 min-w-[200px] text-stone-900 font-sans">
+                            <div className="font-black text-xs text-rose-700 uppercase mb-1">Stop #{stepNum} · Rescue Pickup</div>
+                            <div className="text-[11px] font-bold text-stone-900">{group.fromDriverName}</div>
+                            <div className="text-[10px] text-stone-600 mb-2">{group.pickupLocation.address}</div>
+                            <button
+                              type="button"
+                              onClick={() => handleFetchAndShowOsrmRoute(group.pickupLocation!.lat, group.pickupLocation!.lng, `Rescue Pickup (${group.fromDriverName})`, group.groupKey)}
+                              className="w-full py-2 bg-emerald-600 text-white rounded-lg text-[9px] font-black uppercase tracking-widest hover:bg-emerald-500 transition-all flex items-center justify-center gap-1.5 shadow-sm"
+                            >
+                              <Navigation size={10} />
+                              OSRM Route to Stranded Driver
+                            </button>
+                          </div>
+                        </Popup>
+                      </Marker>
+                    ) : null;
+                  })}
+
+                  {optimizedOrders.map((order, idx) => {
+                    const stepNum = stopNumberMap.get(`drop:${order.id}`) ?? (pickUpPoints.length + idx + 1);
+                    return (
                     <Marker
                       key={order.id}
                       position={[order.location.lat, order.location.lng]}
-                      icon={getOrderIcon(idx)}
+                      icon={getOrderIcon(stepNum - 1)}
                     >
                       <Popup>
                         <div className="p-2 text-stone-900 min-w-[200px]">
+                          <div className="text-[10px] font-black uppercase text-teal-700 mb-0.5">
+                            Stop #{stepNum} · Drop-off
+                          </div>
                           <div className="font-extrabold text-sm mb-0.5">{order.customerName}</div>
                           <div className="text-[10px] text-stone-500 mb-2 leading-tight">{order.location.address}</div>
 
@@ -3057,7 +4464,8 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                         </div>
                       </Popup>
                     </Marker>
-                  ))}
+                    );
+                  })}
 
                   {/* Dashed preview line for active deliveries when full OSM guide hasn't been opened yet */}
                   {!activeOsmGuide && currentPos && optimizedOrders.length > 0 && (
@@ -3082,6 +4490,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                     focusVersion={routeFocusState.version}
                     focusPoints={routeFocusState.points}
                     stepFocusTarget={stepFocusTarget}
+                    isFullScreenMap={isFullScreenMap}
                   />
                 </MapContainer>
               ) : (
@@ -3091,12 +4500,44 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                 </div>
               )}
 
+              {/* Full-Screen Close Button / Expand Map Control */}
+              <div
+                onTouchStart={(e) => e.stopPropagation()}
+                onWheel={(e) => e.stopPropagation()}
+                className="absolute top-3 right-3 z-[1050] flex items-center gap-2"
+              >
+                {isFullScreenMap ? (
+                  <button
+                    type="button"
+                    onClick={() => setIsFullScreenMap(false)}
+                    className="min-h-[44px] px-4 py-2 rounded-2xl bg-stone-950/95 hover:bg-stone-900 border border-white/25 text-white font-black text-xs uppercase tracking-wider flex items-center gap-1.5 shadow-2xl cursor-pointer whitespace-nowrap shrink-0"
+                    title="Close Full-Screen Map"
+                  >
+                    <X size={16} />
+                    <span>Close</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setIsFullScreenMap(true)}
+                    className="min-h-[40px] px-3 py-2 rounded-xl bg-stone-950/90 hover:bg-stone-900 border border-white/15 text-white font-bold text-[11px] uppercase tracking-wider flex items-center gap-1.5 shadow-xl cursor-pointer whitespace-nowrap shrink-0"
+                    title="Open Full-Screen Map"
+                  >
+                    <Maximize2 size={14} />
+                    <span>Full Screen</span>
+                  </button>
+                )}
+              </div>
+
               {/* Compact Next-Turn OSM HUD Banner when an In-App OSM Guide is active */}
               {activeOsmGuide && (
                 <div
                   onTouchStart={(e) => e.stopPropagation()}
                   onWheel={(e) => e.stopPropagation()}
-                  className="absolute top-3 left-14 right-3 sm:left-14 sm:right-auto sm:max-w-md z-[1000] bg-stone-950/95 text-white border border-emerald-500/50 px-3.5 py-2.5 rounded-2xl shadow-2xl backdrop-blur-md"
+                  className={cn(
+                    "absolute top-3 left-14 z-[1000] bg-stone-950/95 text-white border border-emerald-500/50 px-3.5 py-2.5 rounded-2xl shadow-2xl backdrop-blur-md",
+                    isFullScreenMap ? "right-28 sm:right-auto sm:max-w-md" : "right-32 sm:right-auto sm:max-w-md"
+                  )}
                 >
                   <div className="flex items-center justify-between gap-2">
                     <button
@@ -3120,8 +4561,8 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                         )}
                       </div>
                       <div className="min-w-0">
-                        <div className="text-[10px] font-black uppercase tracking-wider text-emerald-400 truncate">
-                          {activeOsmGuide.distanceKm} km • ~{activeOsmGuide.durationMins} mins
+                        <div className="text-[10px] font-black uppercase tracking-wider text-emerald-400 truncate tabular-nums">
+                          {activeOsmGuide.distanceKm} km · ~{activeOsmGuide.durationMins} mins · {activeOsmGuide.stops.length} stop{activeOsmGuide.stops.length > 1 ? 's' : ''}
                         </div>
                         <div className="text-xs font-extrabold text-white truncate">
                           {activeOsmGuide.steps[activeGuideStepIdx]?.instruction || activeOsmGuide.title}
@@ -3161,26 +4602,28 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                       >
                         <Crosshair size={14} />
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          stopVoiceGuidance();
-                          setActiveOsmGuide(null);
-                        }}
-                        className="p-1.5 bg-white/10 hover:bg-white/20 rounded-lg text-white/70 hover:text-white transition-all"
-                        title="Clear OSM Guide"
-                      >
-                        <X size={14} />
-                      </button>
+                      {!isFullScreenMap && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            stopVoiceGuidance();
+                            setActiveOsmGuide(null);
+                          }}
+                          className="p-1.5 bg-white/10 hover:bg-white/20 rounded-lg text-white/70 hover:text-white transition-all"
+                          title="Clear OSM Guide"
+                        >
+                          <X size={14} />
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>
               )}
 
               {isLoadingOsrmRoute && (
-                <div className="absolute top-3 right-3 z-[1000] bg-stone-950/90 text-white border border-emerald-500/30 px-4 py-2.5 rounded-2xl shadow-xl backdrop-blur-md flex items-center gap-2.5">
+                <div className="absolute top-16 right-3 z-[1000] bg-stone-950/90 text-white border border-emerald-500/30 px-4 py-2.5 rounded-2xl shadow-xl backdrop-blur-md flex items-center gap-2.5">
                   <Loader2 className="animate-spin text-emerald-400" size={16} />
-                  <span className="text-[11px] font-bold text-stone-200 uppercase tracking-wider">Building OSM Guide...</span>
+                  <span className="text-[11px] font-bold text-stone-200 uppercase tracking-wider">Updating OSRM Route...</span>
                 </div>
               )}
 
@@ -3194,12 +4637,12 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                 </div>
               )}
 
-              {/* Fuel-Efficient Route Overlay Card (positioned cleanly away from mobile pinch/zoom controls & collapsible) */}
+              {/* Fuel-Efficient Route Overlay Card (shown when OSM Guide isn't drawn yet) */}
               {!activeOsmGuide && (
                 <div
                   onTouchStart={(e) => e.stopPropagation()}
                   onWheel={(e) => e.stopPropagation()}
-                  className="absolute top-3 right-3 z-[1000] bg-[#141414]/92 backdrop-blur-md p-3 sm:p-4 rounded-2xl shadow-xl border border-white/10 w-56 sm:w-72 text-white"
+                  className="absolute top-16 right-3 z-[1000] bg-[#141414]/92 backdrop-blur-md p-3 sm:p-4 rounded-2xl shadow-xl border border-white/10 w-56 sm:w-72 text-white"
                 >
                   <button
                     type="button"
@@ -3208,7 +4651,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                   >
                     <span className="text-xs sm:text-sm font-extrabold text-white flex items-center gap-1.5">
                       <RouteIcon size={15} className="text-primary shrink-0" />
-                      <span className="truncate">Fuel-Efficient Route</span>
+                      <span className="truncate">Stops ({pickUpPoints.length + optimizedOrders.length})</span>
                     </span>
                     <span className="text-white/60 shrink-0">
                       {isRoutePanelCollapsed ? <ChevronDown size={15} /> : <ChevronUp size={15} />}
@@ -3218,65 +4661,120 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                   {!isRoutePanelCollapsed && (
                     <div className="mt-2.5">
                       <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1 custom-scrollbar">
-                        {pickUpPoints.map((point) => (
-                          <div key={`hud-pickup-${point.id}`} className="flex items-center gap-2 p-2 bg-amber-500/10 rounded-lg border border-amber-500/25">
-                            <div className="w-5 h-5 bg-amber-600 text-white rounded-full flex items-center justify-center text-[9px] font-black shrink-0">
-                              P
+                        {pickUpPoints.map((point, pIdx) => {
+                          const sNum = stopNumberMap.get(`pickup:${point.id}`) ?? (pIdx + 1);
+                          return (
+                            <div key={`hud-pickup-${point.id}`} className="flex items-center gap-2 p-2 bg-amber-500/10 rounded-lg border border-amber-500/25">
+                              <div className="w-5 h-5 bg-amber-600 text-white rounded-md flex items-center justify-center text-[10px] font-black shrink-0 tabular-nums">
+                                {sNum}
+                              </div>
+                              <div className="flex-1 min-w-0">
+                                <div className="text-[10px] font-bold text-amber-200 truncate">{point.name}</div>
+                                <div className="text-[9px] text-white/50 truncate">{point.orderCount} pickup order{point.orderCount > 1 ? 's' : ''}</div>
+                              </div>
                             </div>
-                            <div className="flex-1 min-w-0">
-                              <div className="text-[10px] font-bold text-amber-200 truncate">{point.name}</div>
-                              <div className="text-[9px] text-white/50 truncate">{point.orderCount} pickup order{point.orderCount > 1 ? 's' : ''}</div>
+                          );
+                        })}
+                        {optimizedOrders.map((order, idx) => {
+                          const sNum = stopNumberMap.get(`drop:${order.id}`) ?? (pickUpPoints.length + idx + 1);
+                          return (
+                            <div key={order.id} className="flex items-center gap-2 p-2 bg-white/5 rounded-lg border border-white/10">
+                              <div className="w-5 h-5 bg-primary text-white rounded-full flex items-center justify-center text-[10px] font-bold shrink-0 tabular-nums">
+                                {sNum}
+                              </div>
+                              <div className="flex-1 min-w-0">
+                                <div id={`driver-seq-name-${order.id}`} className="text-[10px] sm:text-[11px] font-bold text-white truncate">#{order.id.slice(-6).toUpperCase()} - {order.customerName}</div>
+                                <div className="text-[9px] text-white/40 truncate">{order.location.postalCode}</div>
+                              </div>
                             </div>
-                          </div>
-                        ))}
-                        {optimizedOrders.map((order, idx) => (
-                          <div key={order.id} className="flex items-center gap-2 p-2 bg-white/5 rounded-lg border border-white/10">
-                            <div className="w-5 h-5 bg-primary text-white rounded-full flex items-center justify-center text-[10px] font-bold shrink-0">
-                              {idx + 1}
-                            </div>
-                            <div className="flex-1 min-w-0">
-                              <div id={`driver-seq-name-${order.id}`} className="text-[10px] sm:text-[11px] font-bold text-white truncate">#{order.id.slice(-6).toUpperCase()} - {order.customerName}</div>
-                              <div className="text-[9px] text-white/40 truncate">{order.location.postalCode}</div>
-                            </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                         {pickUpPoints.length === 0 && optimizedOrders.length === 0 && (
                           <p className="text-[10px] text-white/45 py-1">No active pickup or delivery stops yet.</p>
                         )}
                       </div>
-                      <p className="mt-2 text-[9px] text-white/35 font-bold uppercase tracking-widest text-center">
-                        Sorted by nearest neighbor
-                      </p>
                     </div>
                   )}
                 </div>
               )}
 
-              {/* Bottom Map Action Buttons */}
-              <div
-                onTouchStart={(e) => e.stopPropagation()}
-                onWheel={(e) => e.stopPropagation()}
-                className="absolute bottom-3 left-3 right-3 sm:left-auto sm:bottom-5 sm:right-5 z-[1000] flex flex-row sm:flex-col gap-2"
-              >
-                <button
-                  type="button"
-                  onClick={handleOpenGoogleMaps}
-                  disabled={optimizedOrders.length === 0 && pickUpPoints.length === 0}
-                  className="flex-1 sm:flex-none bg-[#141414]/95 border border-white/15 text-white flex items-center justify-center gap-2 px-3 sm:px-5 py-3 rounded-xl sm:rounded-2xl font-black text-[11px] sm:text-xs uppercase tracking-wider shadow-2xl hover:bg-white/10 disabled:opacity-40 transition-all"
+              {/* Compact Floating Add-On Offer Bar inside Full-Screen Map with Red Detour Metrics */}
+              {isFullScreenMap && activeOffer && (() => {
+                const totalSecs = activeOffer.assignmentOfferDurationSeconds || (activeOffer.assignmentCandidateHqId ? 120 : 60);
+                const countdown = offerRemainingSeconds ?? totalSecs;
+                const detourInfo = redDetourPreview && redDetourPreview.offerId === activeOffer.id
+                  ? `+${redDetourPreview.extraKm} km · +${redDetourPreview.extraMinutes} min red detour`
+                  : (driverActiveRunCount > 0 ? 'Calculating red OSRM detour...' : 'Ready for immediate route launch');
+                return (
+                  <div
+                    onTouchStart={(e) => e.stopPropagation()}
+                    onWheel={(e) => e.stopPropagation()}
+                    className="absolute bottom-3 left-3 right-3 sm:left-1/2 sm:-translate-x-1/2 sm:max-w-xl z-[1060] bg-stone-950/95 border border-red-500/50 backdrop-blur-md rounded-2xl p-3 text-white shadow-2xl"
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2 text-[10px] font-black uppercase tracking-wider text-red-400 tabular-nums">
+                          <span>{driverActiveRunCount > 0 ? 'Add-On Request · Red Line' : 'New Request'}</span>
+                          <span className="text-white/40">·</span>
+                          <span className="text-amber-300">{countdown}s</span>
+                          <span className="text-white/40">·</span>
+                          <span className="text-emerald-400">{formatCurrency(activeOffer.totalAmount)}</span>
+                        </div>
+                        <div className="text-sm font-black text-white truncate mt-0.5">
+                          {activeOffer.restaurantName} → {activeOffer.location?.address || 'Customer'}
+                        </div>
+                        <div className="text-[11px] font-bold text-red-300 truncate tabular-nums">
+                          {detourInfo}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleRejectOffer(activeOffer.id)}
+                          className="min-h-[44px] px-4 py-2 bg-white/10 hover:bg-white/15 border border-white/15 text-white text-xs font-bold uppercase tracking-wider rounded-xl cursor-pointer whitespace-nowrap"
+                        >
+                          Decline
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleAcceptOffer(activeOffer.id)}
+                          className="min-h-[44px] px-5 py-2 bg-amber-500 hover:bg-amber-400 text-stone-950 text-xs font-black uppercase tracking-wider rounded-xl shadow-lg cursor-pointer whitespace-nowrap"
+                        >
+                          {driverActiveRunCount > 0 ? 'Add to Run' : 'Accept'}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* Bottom Map Action Buttons (hidden when floating offer bar occupies full-screen bottom) */}
+              {!(isFullScreenMap && activeOffer) && (
+                <div
+                  onTouchStart={(e) => e.stopPropagation()}
+                  onWheel={(e) => e.stopPropagation()}
+                  className="absolute bottom-3 left-3 right-3 sm:left-auto sm:bottom-5 sm:right-5 z-[1000] flex flex-row sm:flex-col gap-2"
                 >
-                  <img src="https://www.google.com/s2/favicons?domain=maps.google.com&sz=32" className="w-4 h-4 sm:w-5 sm:h-5 shrink-0" alt="" />
-                  <span className="truncate">Google Maps</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleOpenDirections}
-                  disabled={(optimizedOrders.length === 0 && pickUpPoints.length === 0) || isLoadingOsrmRoute}
-                  className="flex-1 sm:flex-none bg-emerald-600 hover:bg-emerald-500 text-white flex items-center justify-center gap-2 px-3 sm:px-5 py-3 rounded-xl sm:rounded-2xl font-black text-[11px] sm:text-xs uppercase tracking-wider shadow-2xl shadow-emerald-950/50 disabled:opacity-40 transition-all"
-                >
-                  {isLoadingOsrmRoute ? <Loader2 size={16} className="animate-spin shrink-0" /> : <RouteIcon size={16} className="shrink-0" />}
-                  <span className="truncate">OSM Optimized Route</span>
-                </button>
-              </div>
+                  <button
+                    type="button"
+                    onClick={handleOpenGoogleMaps}
+                    disabled={optimizedOrders.length === 0 && pickUpPoints.length === 0}
+                    className="flex-1 sm:flex-none bg-[#141414]/95 border border-white/15 text-white flex items-center justify-center gap-2 px-3 sm:px-5 py-3 rounded-xl sm:rounded-2xl font-black text-[11px] sm:text-xs uppercase tracking-wider shadow-2xl hover:bg-white/10 disabled:opacity-40 transition-all"
+                  >
+                    <img src="https://www.google.com/s2/favicons?domain=maps.google.com&sz=32" className="w-4 h-4 sm:w-5 sm:h-5 shrink-0" alt="" />
+                    <span className="truncate">Google Maps</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleOpenDirections}
+                    disabled={(optimizedOrders.length === 0 && pickUpPoints.length === 0) || isLoadingOsrmRoute}
+                    className="flex-1 sm:flex-none bg-emerald-600 hover:bg-emerald-500 text-white flex items-center justify-center gap-2 px-3 sm:px-5 py-3 rounded-xl sm:rounded-2xl font-black text-[11px] sm:text-xs uppercase tracking-wider shadow-2xl shadow-emerald-950/50 disabled:opacity-40 transition-all"
+                  >
+                    {isLoadingOsrmRoute ? <Loader2 size={16} className="animate-spin shrink-0" /> : <RouteIcon size={16} className="shrink-0" />}
+                    <span className="truncate">OSM Optimized Route</span>
+                  </button>
+                </div>
+              )}
             </div>
 
             {/* Interactive In-App OSM Route Guide Panel (Turn-by-Turn Steps & Mode Switcher) */}
@@ -4191,6 +5689,235 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
               </div>
             )}
 
+            {stuckBreakdownOrders.length > 0 && (
+              <div className="mb-10 bg-amber-500/10 border border-amber-500/35 rounded-[2rem] p-6 text-white shadow-xl">
+                {(() => {
+                  const primary = stuckBreakdownOrders[0];
+                  const isEnRoute = primary.handoffStatus === 'rescue_en_route';
+                  const hasEta = typeof primary.rescueEtaMinutes === 'number' && !isNaN(primary.rescueEtaMinutes);
+                  return (
+                    <div className="space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-3">
+                          <div className="w-11 h-11 rounded-2xl bg-amber-500/20 border border-amber-500/35 flex items-center justify-center text-amber-300 shrink-0">
+                            <LifeBuoy size={22} />
+                          </div>
+                          <div>
+                            <span className="text-[10px] font-black uppercase tracking-widest text-amber-300 block">
+                              Mechanical Breakdown Rescue Handoff
+                            </span>
+                            <h2 className="text-lg sm:text-xl font-black uppercase italic tracking-tight text-white">
+                              {isEnRoute
+                                ? `Rescue Driver En Route (${primary.rescueDriverName || 'Driver'})`
+                                : 'Searching for Nearby Rescue Driver...'}
+                            </h2>
+                          </div>
+                        </div>
+
+                        {isEnRoute ? (
+                          <div className="px-4 py-2 rounded-2xl bg-emerald-500/20 border border-emerald-500/40 text-emerald-200 text-right tabular-nums">
+                            <span className="text-[10px] font-black uppercase tracking-wider block text-emerald-300">
+                              Estimated Arrival
+                            </span>
+                            <span className="text-lg font-black text-white">
+                              {hasEta ? `~${primary.rescueEtaMinutes} min` : 'Calculating ETA...'}
+                              {typeof primary.rescueDistanceKm === 'number' ? ` · ${primary.rescueDistanceKm.toFixed(1)} km` : ''}
+                            </span>
+                          </div>
+                        ) : (
+                          <span className="px-3 py-1.5 rounded-xl bg-amber-500/20 border border-amber-500/35 text-amber-200 text-xs font-bold flex items-center gap-2">
+                            <Loader2 size={14} className="animate-spin" />
+                            Auto-searching · Admins notified
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                        <div className="p-3.5 rounded-2xl bg-black/35 border border-white/10 space-y-1.5">
+                          <span className="text-[10px] font-black uppercase tracking-wider text-white/45 block">
+                            Orders Waiting for Transfer ({stuckBreakdownOrders.length})
+                          </span>
+                          <div className="flex flex-wrap gap-2">
+                            {stuckBreakdownOrders.map(so => (
+                              <span key={so.id} className="px-2.5 py-1 rounded-lg bg-white/10 border border-white/15 font-bold text-white tabular-nums">
+                                #{so.id.slice(-6).toUpperCase()} · {so.customerName}
+                              </span>
+                            ))}
+                          </div>
+                          <p className="text-[11px] text-white/60 pt-1">
+                            Pickup spot shared: {primary.handoffPickupLocation?.address || 'Your breakdown GPS location'}
+                          </p>
+                        </div>
+
+                        <div className="p-3.5 rounded-2xl bg-black/35 border border-white/10 flex flex-col justify-between gap-2">
+                          {isEnRoute ? (
+                            <>
+                              <div>
+                                <span className="text-[10px] font-black uppercase tracking-wider text-emerald-300 block">
+                                  Incoming Driver Details
+                                </span>
+                                <p className="text-sm font-bold text-white mt-0.5">
+                                  {primary.rescueDriverName || 'Rescue Driver'}
+                                  {primary.rescueDriverVehicleType ? ` · ${primary.rescueDriverVehicleType}` : ''}
+                                </p>
+                                <p className="text-[11px] text-white/60 mt-0.5">
+                                  Wait at your breakdown spot. Delivery fees transfer automatically once they press Confirm Rescue Pickup.
+                                </p>
+                              </div>
+                              {primary.rescueDriverPhone && (
+                                <button
+                                  type="button"
+                                  onClick={() => callCustomer(primary.rescueDriverPhone!)}
+                                  className="min-h-[44px] w-full sm:w-auto px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer"
+                                >
+                                  <Phone size={15} />
+                                  Call {primary.rescueDriverName || 'Rescue Driver'}
+                                </button>
+                              )}
+                            </>
+                          ) : (
+                            <p className="text-xs text-white/70 leading-relaxed">
+                              Stay parked safely with the order(s). Our system keeps searching every few seconds and admins have already been alerted to assist if no driver is close by.
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+              </div>
+            )}
+
+            {rescuePickupGroups.length > 0 && (
+              <div className="mb-10 animate-in fade-in slide-in-from-top-4 duration-500">
+                <div className="flex items-center gap-2 mb-4">
+                  <div className="p-2 bg-rose-600 text-white rounded-lg shadow-sm">
+                    <LifeBuoy size={18} />
+                  </div>
+                  <div>
+                    <h2 className="text-lg font-black text-white uppercase tracking-tight italic">Roadside Rescue Pickups</h2>
+                    <p className="text-[10px] text-white/45 font-bold uppercase tracking-widest">Collect orders from broken-down driver to earn their delivery fee</p>
+                  </div>
+                  <div className="h-px flex-1 bg-white/10 ml-2" />
+                  <span className="text-[10px] font-black text-white bg-rose-600 px-2.5 py-0.5 rounded-full">
+                    {rescuePickupGroups.length} HANDOFF{rescuePickupGroups.length > 1 ? 'S' : ''}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  {rescuePickupGroups.map((group) => {
+                    const totalFeeTransfer = group.orders.reduce((s, o) => s + Number(o.deliveryFee || 0), 0);
+                    const isConfirming = confirmingRescueGroupKey === group.groupKey;
+                    const pLoc = group.pickupLocation;
+                    return (
+                      <div key={group.groupKey} className="bg-rose-500/10 border border-rose-500/35 p-5 sm:p-6 rounded-[2rem] flex flex-col justify-between gap-4 text-white">
+                        <div className="space-y-3">
+                          <div className="flex items-start justify-between gap-3 flex-wrap">
+                            <div>
+                              <span className="text-[10px] font-black uppercase tracking-wider text-rose-300 block">
+                                Collect From Stranded Driver
+                              </span>
+                              <h3 className="text-xl font-black text-white uppercase italic">
+                                {group.fromDriverName}
+                              </h3>
+                            </div>
+                            <span className="px-3 py-1 rounded-xl bg-emerald-500/20 border border-emerald-500/35 text-emerald-300 text-xs font-black tabular-nums">
+                              +{formatCurrency(totalFeeTransfer)} Delivery Fee
+                            </span>
+                          </div>
+
+                          <div className="flex items-start gap-2 text-white/80 text-xs">
+                            <MapPin size={15} className="mt-0.5 shrink-0 text-rose-400" />
+                            <span>{pLoc?.address || 'Breakdown GPS Coordinates Attached'}</span>
+                          </div>
+
+                          <div className="space-y-2">
+                            {group.orders.map(order => (
+                              <div key={order.id} className="p-2.5 bg-black/35 border border-white/10 rounded-xl flex items-center justify-between gap-2 text-xs">
+                                <div className="min-w-0">
+                                  <p className="font-bold text-white truncate">
+                                    #{order.id.slice(-6).toUpperCase()} · {order.customerName}
+                                  </p>
+                                  <p className="text-[11px] text-white/55 truncate">
+                                    {order.restaurantName} → {order.location?.address}
+                                  </p>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setPackageVerifyFeedback(null);
+                                    setInspectingPackageOrderId(order.id);
+                                  }}
+                                  className="min-h-[40px] px-3 rounded-lg bg-white/10 hover:bg-white/20 border border-white/15 text-white font-bold text-[11px] flex items-center gap-1 shrink-0 cursor-pointer"
+                                >
+                                  <Info size={14} />
+                                  <span>Items</span>
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="space-y-2.5">
+                          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                            {pLoc && typeof pLoc.lat === 'number' && typeof pLoc.lng === 'number' && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => handleFetchAndShowOsrmRoute(pLoc.lat, pLoc.lng, `Rescue Pickup (${group.fromDriverName})`, group.groupKey)}
+                                  className="min-h-[44px] py-2.5 px-3 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer"
+                                >
+                                  <Navigation size={14} />
+                                  OSRM Route
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenSingleDestination(pLoc.lat, pLoc.lng)}
+                                  className="min-h-[44px] py-2.5 px-3 bg-white/10 hover:bg-white/20 border border-white/15 text-white rounded-xl text-[11px] font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer"
+                                >
+                                  <ExternalLink size={14} />
+                                  Google Maps
+                                </button>
+                              </>
+                            )}
+                            {group.fromDriverPhone && (
+                              <button
+                                type="button"
+                                onClick={() => callCustomer(group.fromDriverPhone)}
+                                className="col-span-2 sm:col-span-1 min-h-[44px] py-2.5 px-3 bg-white/10 hover:bg-white/20 border border-white/15 text-white rounded-xl text-[11px] font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer"
+                              >
+                                <Phone size={14} />
+                                Call Driver
+                              </button>
+                            )}
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={isConfirming}
+                            onClick={() => handleConfirmRescuePickup(group)}
+                            className="w-full min-h-[48px] py-3.5 px-4 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-stone-950 rounded-2xl text-xs font-black uppercase tracking-widest flex items-center justify-center gap-2 shadow-lg shadow-emerald-950/40 cursor-pointer"
+                          >
+                            {isConfirming ? (
+                              <>
+                                <Loader2 size={16} className="animate-spin" />
+                                <span>Transferring Orders &amp; Delivery Fee...</span>
+                              </>
+                            ) : (
+                              <>
+                                <CheckCircle2 size={17} />
+                                <span>Confirm Rescue Pickup ({group.orders.length} Order{group.orders.length > 1 ? 's' : ''})</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {pickUpPoints.length > 0 && (
               <div className="mb-10 animate-in fade-in slide-in-from-top-4 duration-500">
                 <div className="flex items-center gap-2 mb-4">
@@ -4285,32 +6012,49 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                           })}
                         </div>
                       </div>
-                      <div className="grid grid-cols-2 gap-2 mt-2">
+                      <div className="space-y-2 mt-2">
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            onClick={() => {
+                              if (point.lat && point.lng) {
+                                handleFetchAndShowOsrmRoute(point.lat, point.lng, point.name, point.id);
+                              } else {
+                                alert("Store GPS coordinates missing for OSRM route calculation.");
+                              }
+                            }}
+                            className="min-h-[44px] py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-[10px] font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 shadow-md shadow-emerald-600/20"
+                          >
+                            <Navigation size={12} />
+                            OSRM Route
+                          </button>
+                          <button
+                            onClick={() => {
+                              if (point.lat && point.lng) {
+                                 handleOpenSingleDestination(point.lat, point.lng);
+                              } else {
+                                 window.open(`https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(point.address)}&travelmode=driving`, '_blank');
+                              }
+                            }}
+                            className="min-h-[44px] py-2.5 bg-white/10 hover:bg-white/20 text-white rounded-xl text-[10px] font-bold uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 border border-white/10"
+                          >
+                            <ExternalLink size={12} />
+                            Google Maps
+                          </button>
+                        </div>
                         <button
-                          onClick={() => {
-                            if (point.lat && point.lng) {
-                              handleFetchAndShowOsrmRoute(point.lat, point.lng, point.name, point.id);
-                            } else {
-                              alert("Store GPS coordinates missing for OSRM route calculation.");
-                            }
-                          }}
-                          className="py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-[10px] font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 shadow-md shadow-emerald-600/20"
+                          type="button"
+                          onClick={() =>
+                            openMechanicalCancelPrompt({
+                              title: `Cancel Pickup at ${point.name}?`,
+                              subtitle: `We will re-assign ${point.orders.length} pre-pickup order${point.orders.length > 1 ? 's' : ''} to another driver immediately.`,
+                              orders: point.orders,
+                              isPostPickup: false
+                            })
+                          }
+                          className="w-full min-h-[44px] py-2.5 px-3 bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-200 rounded-xl text-[11px] font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 cursor-pointer"
                         >
-                          <Navigation size={12} />
-                          OSRM Route
-                        </button>
-                        <button
-                          onClick={() => {
-                            if (point.lat && point.lng) {
-                               handleOpenSingleDestination(point.lat, point.lng);
-                            } else {
-                               window.open(`https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(point.address)}&travelmode=driving`, '_blank');
-                            }
-                          }}
-                          className="py-2.5 bg-white/10 hover:bg-white/20 text-white rounded-xl text-[10px] font-bold uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 border border-white/10"
-                        >
-                          <ExternalLink size={12} />
-                          Google Maps
+                          <Wrench size={13} />
+                          <span>Cancel (Mechanical Issue)</span>
                         </button>
                       </div>
                     </div>
@@ -4600,6 +6344,22 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                           <CheckCircle size={18} className="text-primary" />
                           Confirm PIN & Deliver
                         </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openMechanicalCancelPrompt({
+                              title: 'Mechanical Breakdown Rescue Handoff',
+                              subtitle: `A rescue driver will be dispatched to your breakdown spot to collect ${optimizedOrders.length > 1 ? 'your order(s)' : `Order #${order.id.slice(-6).toUpperCase()}`} and complete delivery.`,
+                              orders: [order],
+                              allScopeOrders: optimizedOrders,
+                              isPostPickup: true
+                            })
+                          }
+                          className="min-h-[44px] md:w-56 py-2.5 px-3 bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-200 rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                        >
+                          <Wrench size={14} />
+                          <span>Cancel (Mechanical Issue)</span>
+                        </button>
                       </div>
                     </motion.div>
                   ))}
@@ -4884,6 +6644,239 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                   Log In to Restaurant Driver Portal
                 </button>
               </form>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* 20m Pickup Arrival Reminder Pop-Up Modal (mall-safe multi-store queue) */}
+      <AnimatePresence>
+        {pickupArrivalPrompt && (
+          <div className="fixed inset-0 z-[2050] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95, y: 16 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, y: 16 }}
+              className="max-w-md w-full bg-[#141414] border border-amber-500/40 rounded-3xl p-6 sm:p-7 shadow-2xl text-white"
+            >
+              <div className="flex items-start justify-between gap-3 mb-4">
+                <div className="flex items-center gap-3">
+                  <div className="w-12 h-12 rounded-2xl bg-amber-500/20 border border-amber-500/35 text-amber-400 flex items-center justify-center shrink-0">
+                    <BellRing size={24} />
+                  </div>
+                  <div>
+                    <span className="text-[10px] font-black uppercase tracking-widest text-amber-400 block tabular-nums">
+                      Arrived at Pickup ({pickupArrivalPrompt.distanceMeters} m)
+                      {(pickupArrivalPrompt.nearbyStopsCount ?? 1) > 1
+                        ? ` · Store 1 of ${pickupArrivalPrompt.nearbyStopsCount} Nearby`
+                        : ''}
+                    </span>
+                    <h3 className="text-lg font-black text-white leading-tight">
+                      {pickupArrivalPrompt.restaurantName}
+                    </h3>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    dismissedArrivalStopKeysRef.current.add(pickupArrivalPrompt.stopKey);
+                    setPickupArrivalPrompt(null);
+                  }}
+                  aria-label="Close pickup reminder"
+                  className="min-w-[44px] min-h-[44px] rounded-full text-white/50 hover:text-white hover:bg-white/10 flex items-center justify-center cursor-pointer"
+                >
+                  <X size={20} />
+                </button>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-amber-500/15 border border-amber-500/35 text-sm font-bold text-amber-100 leading-relaxed mb-4">
+                Don’t forget to press &quot;Pick up&quot;, check order number and check if all the items are packaged.
+              </div>
+
+              {(pickupArrivalPrompt.nearbyStopsCount ?? 1) > 1 && (
+                <p className="text-xs font-semibold text-amber-300/90 mb-3 tabular-nums">
+                  {pickupArrivalPrompt.nearbyStopsCount! - 1} other nearby store pickup{pickupArrivalPrompt.nearbyStopsCount! - 1 > 1 ? 's' : ''} within 20 m will prompt right after this store.
+                </p>
+              )}
+
+              <div className="space-y-2 max-h-52 overflow-y-auto pr-1 mb-5">
+                {pickupArrivalPrompt.orders.map(order => {
+                  const totalUnits = order.items.reduce((s, i) => s + (i.quantity || 1), 0);
+                  return (
+                    <div key={order.id} className="p-3 rounded-xl bg-white/5 border border-white/10 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-xs font-black text-white truncate tabular-nums">
+                          #{order.id.slice(-6).toUpperCase()} · {order.customerName}
+                        </p>
+                        <p className="text-[11px] text-white/60 tabular-nums">
+                          {pickupArrivalPrompt.restaurantName} · {totalUnits} item{totalUnits === 1 ? '' : 's'} · {order.status.replace(/_/g, ' ')}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPackageVerifyFeedback(null);
+                            setInspectingPackageOrderId(order.id);
+                          }}
+                          className="min-h-[44px] px-3 rounded-lg bg-white/10 hover:bg-white/20 border border-white/15 text-xs font-bold text-white cursor-pointer whitespace-nowrap"
+                        >
+                          Check Items
+                        </button>
+                        {order.status === 'ready_for_collection' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              dismissedArrivalStopKeysRef.current.add(pickupArrivalPrompt.stopKey);
+                              setPickupArrivalPrompt(null);
+                              void handleMarkAsPickedUp(order.id);
+                            }}
+                            className="min-h-[44px] px-3 rounded-lg bg-primary text-white text-xs font-black uppercase cursor-pointer whitespace-nowrap"
+                          >
+                            Pick Up
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  dismissedArrivalStopKeysRef.current.add(pickupArrivalPrompt.stopKey);
+                  setPickupArrivalPrompt(null);
+                }}
+                className="w-full min-h-[48px] py-3 bg-amber-500 hover:bg-amber-400 text-stone-950 font-black text-xs uppercase tracking-widest rounded-2xl transition-all cursor-pointer"
+              >
+                {(pickupArrivalPrompt.nearbyStopsCount ?? 1) > 1 ? 'Next Nearby Store' : 'Got It'}
+              </button>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Mechanical Breakdown Cancellation & Offline Confirmation Modal */}
+      <AnimatePresence>
+        {mechanicalCancelModal && (
+          <div className="fixed inset-0 z-[2060] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95, y: 16 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, y: 16 }}
+              className="max-w-md w-full bg-[#141414] border border-rose-500/40 rounded-3xl p-6 sm:p-7 shadow-2xl text-white"
+            >
+              <div className="flex items-start justify-between gap-3 mb-4">
+                <div className="flex items-center gap-3">
+                  <div className="w-12 h-12 rounded-2xl bg-rose-500/20 border border-rose-500/35 text-rose-300 flex items-center justify-center shrink-0">
+                    <Wrench size={22} />
+                  </div>
+                  <div>
+                    <span className="text-[10px] font-black uppercase tracking-widest text-rose-300 block">
+                      Mechanical Issue Confirmation
+                    </span>
+                    <h3 className="text-lg font-black text-white leading-tight">
+                      {mechanicalCancelModal.title}
+                    </h3>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={isSubmittingMechanicalCancel}
+                  onClick={() => setMechanicalCancelModal(null)}
+                  className="min-w-[44px] min-h-[44px] rounded-full text-white/50 hover:text-white hover:bg-white/10 flex items-center justify-center cursor-pointer"
+                >
+                  <X size={20} />
+                </button>
+              </div>
+
+              <p className="text-xs sm:text-sm text-white/75 leading-relaxed mb-4">
+                {mechanicalCancelModal.subtitle}
+              </p>
+
+              {mechanicalCancelModal.isPostPickup &&
+                mechanicalCancelModal.allScopeOrders &&
+                mechanicalCancelModal.allScopeOrders.length > 1 && (
+                  <div className="mb-4 p-3.5 rounded-2xl bg-white/5 border border-white/10 space-y-2">
+                    <span className="text-[10px] font-black uppercase tracking-wider text-white/50 block">
+                      You currently have {mechanicalCancelModal.allScopeOrders.length} active deliveries
+                    </span>
+                    <label className="flex items-center gap-2.5 text-xs font-semibold text-white cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={mechanicalIncludeAllVehicleOrders}
+                        onChange={(e) => setMechanicalIncludeAllVehicleOrders(e.target.checked)}
+                        className="w-4 h-4 accent-rose-500 rounded"
+                      />
+                      <span>Hand off all {mechanicalCancelModal.allScopeOrders.length} orders in my vehicle together</span>
+                    </label>
+                  </div>
+                )}
+
+              <div className="mb-5 p-4 rounded-2xl bg-white/5 border border-white/10 space-y-3">
+                <span className="text-xs font-bold text-white block">
+                  Do you want to temporarily go offline?
+                </span>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setMechanicalGoOffline(true)}
+                    className={cn(
+                      "min-h-[44px] py-2.5 px-3 rounded-xl text-xs font-black uppercase tracking-wider border transition-all cursor-pointer",
+                      mechanicalGoOffline
+                        ? "bg-amber-500 text-stone-950 border-amber-400"
+                        : "bg-white/5 text-white/70 border-white/10 hover:bg-white/10"
+                    )}
+                  >
+                    Yes, Go Offline
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMechanicalGoOffline(false)}
+                    className={cn(
+                      "min-h-[44px] py-2.5 px-3 rounded-xl text-xs font-black uppercase tracking-wider border transition-all cursor-pointer",
+                      !mechanicalGoOffline
+                        ? "bg-white/20 text-white border-white/30"
+                        : "bg-white/5 text-white/70 border-white/10 hover:bg-white/10"
+                    )}
+                  >
+                    Stay Online
+                  </button>
+                </div>
+              </div>
+
+              {mechanicalCancelModal.isPostPickup && (
+                <div className="mb-5 p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-200 font-semibold leading-relaxed">
+                  Your live GPS coordinates will be set as the pickup point for the incoming driver. Delivery fee(s) will transfer to the driver who picks up and delivers the parcel(s).
+                </div>
+              )}
+
+              <div className="flex gap-3">
+                <button
+                  type="button"
+                  disabled={isSubmittingMechanicalCancel}
+                  onClick={() => setMechanicalCancelModal(null)}
+                  className="flex-1 min-h-[48px] py-3 bg-white/10 hover:bg-white/15 rounded-2xl text-xs font-bold uppercase tracking-wider text-white cursor-pointer"
+                >
+                  Back
+                </button>
+                <button
+                  type="button"
+                  disabled={isSubmittingMechanicalCancel}
+                  onClick={handleConfirmMechanicalCancel}
+                  className="flex-1 min-h-[48px] py-3 bg-rose-600 hover:bg-rose-500 disabled:opacity-50 rounded-2xl text-xs font-black uppercase tracking-wider text-white flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  {isSubmittingMechanicalCancel ? (
+                    <>
+                      <Loader2 size={15} className="animate-spin" />
+                      <span>Processing...</span>
+                    </>
+                  ) : (
+                    <span>Confirm Cancel</span>
+                  )}
+                </button>
+              </div>
             </motion.div>
           </div>
         )}

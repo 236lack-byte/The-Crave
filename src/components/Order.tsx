@@ -4,14 +4,15 @@ import { db } from '../firebase';
 import { collection, addDoc, setDoc, serverTimestamp, query, orderBy, onSnapshot, doc, updateDoc, runTransaction, where, getDoc, getDocs, arrayUnion } from 'firebase/firestore';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { FOOD_PRODUCTS } from '../constants';
-import { formatCurrency, isRestaurantOpen, getRestaurantOperatingStatus, cn, getDistance, getSaleInfo, formatRestaurantRating, getMenuPageAvailability, getExtraPricingWithTenPercentFee, getEffectiveCommissionPercentage, getNormalizedProductPricing } from '../lib/utils';
-import { ShoppingCart, Check, CreditCard, Banknote, Loader2, AlertCircle, Landmark, LogIn, UserPlus, UserCheck, ChevronDown, ChevronUp, Package, Lock, ArrowRight, ShieldCheck, Utensils, ArrowLeft, Plus, Minus, Trash2, Store, ShoppingBag, StoreIcon, Search, Coins, Sparkles, Wallet, X, Info, Star, MapPin, Sliders, ArrowDown, ArrowUp, Navigation, Compass, RefreshCw, CheckCircle2, Tag, Flame, Calendar, Clock, Zap, Heart, Bell, Globe, CloudRain, Car } from 'lucide-react';
+import { formatCurrency, isRestaurantOpen, getRestaurantOperatingStatus, cn, getDistance, getSaleInfo, formatRestaurantRating, getMenuPageAvailability, isProductOutOfStock, getExtraPricingWithTenPercentFee, getEffectiveCommissionPercentage, getNormalizedProductPricing } from '../lib/utils';
+import { ShoppingCart, Check, CreditCard, Banknote, Loader2, AlertCircle, Landmark, LogIn, UserPlus, UserCheck, ChevronDown, ChevronUp, Package, Lock, ArrowRight, ShieldCheck, Utensils, ArrowLeft, Plus, Minus, Trash2, Store, ShoppingBag, StoreIcon, Search, Coins, Sparkles, Wallet, X, Info, Star, MapPin, Sliders, ArrowDown, ArrowUp, Navigation, Compass, RefreshCw, CheckCircle2, Tag, Flame, Calendar, Clock, Zap, Heart, Bell, Globe, CloudRain, Car, TriangleAlert, Ban, HelpCircle } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { FoodProduct, BusinessSettings, Restaurant, RestaurantMenu, CartItem, CuisineOption, type Order as IOrder, MenuAddOnGroup, MenuExtraGroup, MenuPopUpExtra } from '../types';
 import { sendOrderReceipt } from '../services/emailService';
 import { usePaystackPayment } from 'react-paystack';
 import { useCart } from '../context/CartContext';
 import { useParentalControl, isProductAdultOnly } from '../context/ParentalControlContext';
+import CustomerOnboardingTutorial from './CustomerOnboardingTutorial';
 import { 
   getMapTileConfig, 
   DEFAULT_OPERATIONAL_LOCATION, 
@@ -27,6 +28,7 @@ import {
 } from '../utils/mapConfig';
 import { determineWelcomeCredits } from '../utils/fingerprint';
 import { getEffectiveVisibilityCommission, getServiceFeeForRestaurant, isIndependentWithInHouseDrivers, hasOnlyInHouseBicycleDrivers } from '../utils/restaurantUtils';
+import { getEmergencyCopy } from '../utils/emergency';
 import {
   calculateRestaurantPaystackFeeShare,
   calculateDriverTipShare,
@@ -161,7 +163,7 @@ function ProductPriceBadge({ product, size = 'sm' }: { product: FoodProduct; siz
   if (!saleInfo.isOnSale) {
     return (
       <span className={cn(
-        "text-primary font-black font-mono shrink-0",
+        "text-primary font-black font-mono tabular-nums shrink-0",
         size === 'lg' ? "text-lg" : "text-sm"
       )}>
         {formatCurrency(product.price)}
@@ -173,19 +175,19 @@ function ProductPriceBadge({ product, size = 'sm' }: { product: FoodProduct; siz
     <div className="text-right shrink-0">
       <div className="flex items-center gap-1.5 justify-end">
         <span className={cn(
-          "line-through text-white/40 font-mono",
+          "line-through text-white/40 font-mono tabular-nums",
           size === 'lg' ? "text-sm" : "text-[11px]"
         )}>
           {formatCurrency(saleInfo.originalPrice)}
         </span>
         <span className={cn(
-          "text-amber-400 font-black font-mono",
+          "text-amber-400 font-black font-mono tabular-nums",
           size === 'lg' ? "text-xl" : "text-sm"
         )}>
           {formatCurrency(saleInfo.effectivePrice)}
         </span>
       </div>
-      <div className="text-[9px] font-extrabold text-emerald-400 uppercase tracking-tight">
+      <div className="text-[9px] font-extrabold text-emerald-400 uppercase tracking-tight tabular-nums">
         Save {formatCurrency(saleInfo.savings)}
       </div>
     </div>
@@ -454,6 +456,10 @@ export default function Order() {
   const [adImages, setAdImages] = useState<any[]>([]);
   const [selectedRestaurant, setSelectedRestaurant] = useState<Restaurant | null>(null);
   const [selectedMenuId, setSelectedMenuId] = useState<string | null>(menuIdParam || null);
+  const [menuSortOption, setMenuSortOption] = useState<'price_asc' | 'price_desc' | 'featured' | 'deals_first'>('price_asc');
+  const [menuVisitNonce, setMenuVisitNonce] = useState(1);
+  const [tutorialReplayNonce, setTutorialReplayNonce] = useState(0);
+  const [dismissedEntryDelayKeys, setDismissedEntryDelayKeys] = useState<Record<string, boolean>>({});
   const [, setScheduleTick] = useState(0);
 
   useEffect(() => {
@@ -466,6 +472,8 @@ export default function Order() {
   const openRestaurantMenu = (rest: Restaurant, targetMenuId: string | null = null) => {
     setSelectedRestaurant(rest);
     setSelectedMenuId(targetMenuId ?? null);
+    setMenuSortOption('price_asc');
+    setMenuVisitNonce((n) => n + 1);
     setView('menu');
   };
   const [settings, setSettings] = useState<BusinessSettings | null>(() => loadCachedBusinessSettings());
@@ -1939,6 +1947,9 @@ export default function Order() {
     if (!menuAvailability.isAvailable) {
       return;
     }
+    if (isProductOutOfStock(product, targetRestaurant)) {
+      return;
+    }
 
     // Verify authentication and delivery location eligibility before allowing item customization & cart addition
     const check = verifyDeliveryEligibility(targetRestaurant);
@@ -2241,6 +2252,59 @@ export default function Order() {
       (!p.menuId && targetMenuNameLower && p.menuName?.trim().toLowerCase() === targetMenuNameLower)
     );
   }, [liveSelectedRestaurant, restaurantMenus, selectedMenuId, restaurantActiveProducts, unassignedMenuProducts]);
+
+  const getEffectiveMenuSortPrice = (product: FoodProduct): number => {
+    const saleInfo = getSaleInfo(product);
+    if (saleInfo.isOnSale && typeof saleInfo.effectivePrice === 'number' && Number.isFinite(saleInfo.effectivePrice)) {
+      return saleInfo.effectivePrice;
+    }
+    return typeof product.price === 'number' && Number.isFinite(product.price) ? product.price : 0;
+  };
+
+  const activeMenuDealsCount = useMemo(() => {
+    return filteredProducts.reduce((acc, p) => acc + (getSaleInfo(p).isOnSale ? 1 : 0), 0);
+  }, [filteredProducts]);
+
+  const sortedMenuProducts = useMemo(() => {
+    if (filteredProducts.length <= 1) return filteredProducts;
+    const list = [...filteredProducts];
+
+    const compareFeatured = (a: FoodProduct, b: FoodProduct) => {
+      const orderDiff = (a.order ?? 0) - (b.order ?? 0);
+      if (orderDiff !== 0) return orderDiff;
+      return (a.name || '').localeCompare(b.name || '');
+    };
+
+    if (menuSortOption === 'featured') {
+      return list.sort(compareFeatured);
+    }
+
+    if (menuSortOption === 'price_desc') {
+      return list.sort((a, b) => {
+        const diff = getEffectiveMenuSortPrice(b) - getEffectiveMenuSortPrice(a);
+        if (Math.abs(diff) > 0.001) return diff;
+        return compareFeatured(a, b);
+      });
+    }
+
+    if (menuSortOption === 'deals_first') {
+      return list.sort((a, b) => {
+        const aOnSale = getSaleInfo(a).isOnSale ? 1 : 0;
+        const bOnSale = getSaleInfo(b).isOnSale ? 1 : 0;
+        if (bOnSale !== aOnSale) return bOnSale - aOnSale;
+        const diff = getEffectiveMenuSortPrice(a) - getEffectiveMenuSortPrice(b);
+        if (Math.abs(diff) > 0.001) return diff;
+        return compareFeatured(a, b);
+      });
+    }
+
+    // Default: 'price_asc' (cheapest to most expensive using effective checkout price)
+    return list.sort((a, b) => {
+      const diff = getEffectiveMenuSortPrice(a) - getEffectiveMenuSortPrice(b);
+      if (Math.abs(diff) > 0.001) return diff;
+      return compareFeatured(a, b);
+    });
+  }, [filteredProducts, menuSortOption]);
 
   const isSelectedRestaurantProductsLoaded = useMemo(() => {
     if (hasLiveProductsLoaded) return true;
@@ -2712,6 +2776,18 @@ export default function Order() {
   const isAuthorizedTestUser = userEmailLower === 'appreview@thecrave.co.za' || userEmailLower === '236lack@gmail.com';
 
   const activeCartRestaurant = selectedRestaurant || (cart[0]?.restaurantId ? restaurants.find(r => r.id === cart[0].restaurantId) : null);
+
+  const outOfStockCartItems = useMemo(() => {
+    if (cart.length === 0) return [];
+    return cart.filter((item) => {
+      const liveProduct = products.find((p) => p.id === item.productId);
+      const liveRest =
+        restaurants.find((r) => r.id === item.restaurantId) ||
+        (liveSelectedRestaurant?.id === item.restaurantId ? liveSelectedRestaurant : null) ||
+        activeCartRestaurant;
+      return isProductOutOfStock(liveProduct || { id: item.productId }, liveRest);
+    });
+  }, [cart, products, restaurants, liveSelectedRestaurant, activeCartRestaurant]);
   const isTargetTheCrave = Boolean(
     activeCartRestaurant && (
       activeCartRestaurant.name?.trim().toUpperCase() === 'THE CRAVE' ||
@@ -3070,6 +3146,11 @@ export default function Order() {
     }
     if (activeRest?.weatherEmergencyLockOrders) {
       setPickupDeliveryValidationError(`${activeRest.name} has temporarily paused new orders due to emergency weather.`);
+      return;
+    }
+    if (outOfStockCartItems.length > 0) {
+      const names = Array.from(new Set(outOfStockCartItems.map((i) => i.name))).join(', ');
+      setPickupDeliveryValidationError(`Cannot place order: ${names} ${outOfStockCartItems.length === 1 ? 'is' : 'are'} currently out of stock. Please remove unavailable items from your cart.`);
       return;
     }
 
@@ -4070,6 +4151,12 @@ export default function Order() {
   ): Promise<string | null> => {
     setPaymentErrorNotice(null);
 
+    if (outOfStockCartItems.length > 0) {
+      const names = Array.from(new Set(outOfStockCartItems.map((i) => i.name))).join(', ');
+      setPaymentErrorNotice(`Cannot proceed to payment: ${names} ${outOfStockCartItems.length === 1 ? 'is' : 'are'} currently out of stock. Please remove unavailable items first.`);
+      return null;
+    }
+
     // Automatic duplicate-charge protection before opening a new checkout window
     const existingDraft = loadPendingPaystackDraft();
     const candidateRefs: string[] = [];
@@ -4888,10 +4975,19 @@ export default function Order() {
               </p>
             )}
           </div>
+          <button
+            type="button"
+            onClick={() => setTutorialReplayNonce((n) => n + 1)}
+            className="self-start md:self-center min-h-[44px] px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/15 text-xs font-bold text-white/85 hover:text-white transition-colors whitespace-nowrap shrink-0 flex items-center gap-2 cursor-pointer"
+            title="Show interactive ordering guide"
+          >
+            <HelpCircle size={15} className="text-[#f58220] shrink-0" />
+            <span>How to Order</span>
+          </button>
         </div>
 
         {view === 'restaurants' && (
-          <section className="mb-7 rounded-2xl border border-emerald-400/25 bg-stone-950/80 p-4 md:p-5 text-white shadow-xl" aria-label="Delivery location">
+          <section data-tutorial="delivery-location" className="mb-7 rounded-2xl border border-emerald-400/25 bg-stone-950/80 p-4 md:p-5 text-white shadow-xl" aria-label="Delivery location">
             <div className="flex flex-col gap-4">
               {/* Header and 3 Choice Buttons */}
               <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 border-b border-white/10 pb-3">
@@ -5330,7 +5426,7 @@ export default function Order() {
                 })()}
 
                 {/* 1. Cuisine Quick Filters Track */}
-                <div className="overflow-x-auto pb-2 -mx-4 px-4 scrollbar-none touch-pan-x select-none [-webkit-overflow-scrolling:touch]">
+                <div data-tutorial="cuisine-strip" className="overflow-x-auto pb-2 -mx-4 px-4 scrollbar-none touch-pan-x select-none [-webkit-overflow-scrolling:touch]">
                   <div className="flex flex-row flex-nowrap gap-2 min-w-max pb-1">
                     {cuisinesList.map((cuisine) => {
                       const isActive = selectedCuisine === cuisine.id;
@@ -5468,12 +5564,12 @@ export default function Order() {
                                     </span>
                                     {restaurant.weatherEmergencyLockOrders && (
                                       <span className="px-1.5 py-0.5 rounded text-[9px] font-black uppercase bg-red-500/20 text-red-300 border border-red-400/30">
-                                        Weather Lock
+                                        {getEmergencyCopy(restaurant).cardLockBadge}
                                       </span>
                                     )}
                                     {restaurant.weatherEmergencyDelayWarning && (
                                       <span className="px-1.5 py-0.5 rounded text-[9px] font-black uppercase bg-amber-500/20 text-amber-300 border border-amber-400/30">
-                                        Weather Delay
+                                        {getEmergencyCopy(restaurant).cardDelayBadge}
                                       </span>
                                     )}
                                     <span className="flex items-center gap-0.5 text-amber-400">
@@ -5526,7 +5622,9 @@ export default function Order() {
                                   const isRestOpen = rOwner ? isRestaurantOpen(rOwner) : false;
                                   const isWeatherLocked = Boolean(rOwner?.weatherEmergencyLockOrders);
                                   const menuAvail = getProductMenuAvailability(product, rOwner);
-                                  const isOpen = isRestOpen && !isWeatherLocked && menuAvail.isAvailable;
+                                  const isOutOfStock = isProductOutOfStock(product, rOwner);
+                                  const isRestAvailable = isRestOpen && !isWeatherLocked && menuAvail.isAvailable;
+                                  const isOpen = isRestAvailable && !isOutOfStock;
                                   return (
                                     <motion.div 
                                       key={product.id}
@@ -5578,7 +5676,7 @@ export default function Order() {
                                               <span>{rOwner.name}</span>
                                               <span className={cn(
                                                 "inline-block w-1.5 h-1.5 rounded-full ml-1",
-                                                isOpen ? "bg-emerald-500 animate-pulse" : "bg-red-500"
+                                                isRestAvailable ? "bg-emerald-500 animate-pulse" : "bg-red-500"
                                               )} />
                                             </button>
                                           )}
@@ -5592,7 +5690,7 @@ export default function Order() {
                                         }}
                                         className="mt-4 w-full py-2 bg-white/10 hover:bg-primary disabled:hover:bg-white/5 disabled:opacity-30 disabled:cursor-not-allowed text-white font-black text-[9px] uppercase tracking-[0.2em] rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer"
                                       >
-                                        {!isRestOpen ? <><Lock size={10} /> Closed</> : isWeatherLocked ? <><CloudRain size={10} /> Weather Lock</> : !menuAvail.isAvailable ? <><Lock size={10} /> {menuAvail.buttonLabel}</> : <><Plus size={10} /> Add to Order</>}
+                                        {!isRestOpen ? <><Lock size={10} /> Closed</> : isWeatherLocked ? <><TriangleAlert size={10} /> {getEmergencyCopy(rOwner).shortLockButton}</> : !menuAvail.isAvailable ? <><Lock size={10} /> {menuAvail.buttonLabel}</> : isOutOfStock ? <><Ban size={10} /> Out of Stock</> : <><Plus size={10} /> Add to Order</>}
                                       </button>
                                     </motion.div>
                                   );
@@ -5615,7 +5713,9 @@ export default function Order() {
                                   const isRestOpen = rOwner ? isRestaurantOpen(rOwner) : false;
                                   const isWeatherLocked = Boolean(rOwner?.weatherEmergencyLockOrders);
                                   const menuAvail = getProductMenuAvailability(product, rOwner);
-                                  const isOpen = isRestOpen && !isWeatherLocked && menuAvail.isAvailable;
+                                  const isOutOfStock = isProductOutOfStock(product, rOwner);
+                                  const isRestAvailable = isRestOpen && !isWeatherLocked && menuAvail.isAvailable;
+                                  const isOpen = isRestAvailable && !isOutOfStock;
                                   return (
                                     <motion.div 
                                       key={product.id}
@@ -5667,7 +5767,7 @@ export default function Order() {
                                               <span>{rOwner.name}</span>
                                               <span className={cn(
                                                 "inline-block w-1.5 h-1.5 rounded-full ml-1",
-                                                isOpen ? "bg-emerald-500 animate-pulse" : "bg-red-500"
+                                                isRestAvailable ? "bg-emerald-500 animate-pulse" : "bg-red-500"
                                               )} />
                                             </button>
                                           )}
@@ -5681,7 +5781,7 @@ export default function Order() {
                                         }}
                                         className="mt-4 w-full py-2 bg-white/10 hover:bg-primary disabled:hover:bg-white/5 disabled:opacity-30 disabled:cursor-not-allowed text-white font-black text-[9px] uppercase tracking-[0.2em] rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer"
                                       >
-                                        {!isRestOpen ? <><Lock size={10} /> Closed</> : isWeatherLocked ? <><CloudRain size={10} /> Weather Lock</> : !menuAvail.isAvailable ? <><Lock size={10} /> {menuAvail.buttonLabel}</> : <><Plus size={10} /> Add to Order</>}
+                                        {!isRestOpen ? <><Lock size={10} /> Closed</> : isWeatherLocked ? <><TriangleAlert size={10} /> {getEmergencyCopy(rOwner).shortLockButton}</> : !menuAvail.isAvailable ? <><Lock size={10} /> {menuAvail.buttonLabel}</> : isOutOfStock ? <><Ban size={10} /> Out of Stock</> : <><Plus size={10} /> Add to Order</>}
                                       </button>
                                     </motion.div>
                                   );
@@ -5704,7 +5804,9 @@ export default function Order() {
                                   const isRestOpen = rOwner ? isRestaurantOpen(rOwner) : false;
                                   const isWeatherLocked = Boolean(rOwner?.weatherEmergencyLockOrders);
                                   const menuAvail = getProductMenuAvailability(product, rOwner);
-                                  const isOpen = isRestOpen && !isWeatherLocked && menuAvail.isAvailable;
+                                  const isOutOfStock = isProductOutOfStock(product, rOwner);
+                                  const isRestAvailable = isRestOpen && !isWeatherLocked && menuAvail.isAvailable;
+                                  const isOpen = isRestAvailable && !isOutOfStock;
                                   return (
                                     <motion.div 
                                       key={product.id}
@@ -5756,7 +5858,7 @@ export default function Order() {
                                               <span>{rOwner.name}</span>
                                               <span className={cn(
                                                 "inline-block w-1.5 h-1.5 rounded-full ml-1",
-                                                isOpen ? "bg-emerald-500 animate-pulse" : "bg-red-500"
+                                                isRestAvailable ? "bg-emerald-500 animate-pulse" : "bg-red-500"
                                               )} />
                                             </button>
                                           )}
@@ -5770,7 +5872,7 @@ export default function Order() {
                                         }}
                                         className="mt-4 w-full py-2 bg-white/10 hover:bg-primary disabled:hover:bg-white/5 disabled:opacity-30 disabled:cursor-not-allowed text-white font-black text-[9px] uppercase tracking-[0.2em] rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer"
                                       >
-                                        {!isRestOpen ? <><Lock size={10} /> Closed</> : isWeatherLocked ? <><CloudRain size={10} /> Weather Lock</> : !menuAvail.isAvailable ? <><Lock size={10} /> {menuAvail.buttonLabel}</> : <><Plus size={10} /> Add to Order</>}
+                                        {!isRestOpen ? <><Lock size={10} /> Closed</> : isWeatherLocked ? <><TriangleAlert size={10} /> {getEmergencyCopy(rOwner).shortLockButton}</> : !menuAvail.isAvailable ? <><Lock size={10} /> {menuAvail.buttonLabel}</> : isOutOfStock ? <><Ban size={10} /> Out of Stock</> : <><Plus size={10} /> Add to Order</>}
                                       </button>
                                     </motion.div>
                                   );
@@ -5793,7 +5895,9 @@ export default function Order() {
                                   const isRestOpen = rOwner ? isRestaurantOpen(rOwner) : false;
                                   const isWeatherLocked = Boolean(rOwner?.weatherEmergencyLockOrders);
                                   const menuAvail = getProductMenuAvailability(product, rOwner);
-                                  const isOpen = isRestOpen && !isWeatherLocked && menuAvail.isAvailable;
+                                  const isOutOfStock = isProductOutOfStock(product, rOwner);
+                                  const isRestAvailable = isRestOpen && !isWeatherLocked && menuAvail.isAvailable;
+                                  const isOpen = isRestAvailable && !isOutOfStock;
                                   return (
                                     <motion.div 
                                       key={product.id}
@@ -5845,7 +5949,7 @@ export default function Order() {
                                               <span>{rOwner.name}</span>
                                               <span className={cn(
                                                 "inline-block w-1.5 h-1.5 rounded-full ml-1",
-                                                isOpen ? "bg-emerald-500 animate-pulse" : "bg-red-500"
+                                                isRestAvailable ? "bg-emerald-500 animate-pulse" : "bg-red-500"
                                               )} />
                                             </button>
                                           )}
@@ -5859,7 +5963,7 @@ export default function Order() {
                                         }}
                                         className="mt-4 w-full py-2 bg-white/10 hover:bg-primary disabled:hover:bg-white/5 disabled:opacity-30 disabled:cursor-not-allowed text-white font-black text-[9px] uppercase tracking-[0.2em] rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer"
                                       >
-                                        {!isRestOpen ? <><Lock size={10} /> Closed</> : isWeatherLocked ? <><CloudRain size={10} /> Weather Lock</> : !menuAvail.isAvailable ? <><Lock size={10} /> {menuAvail.buttonLabel}</> : <><Plus size={10} /> Add to Order</>}
+                                        {!isRestOpen ? <><Lock size={10} /> Closed</> : isWeatherLocked ? <><TriangleAlert size={10} /> {getEmergencyCopy(rOwner).shortLockButton}</> : !menuAvail.isAvailable ? <><Lock size={10} /> {menuAvail.buttonLabel}</> : isOutOfStock ? <><Ban size={10} /> Out of Stock</> : <><Plus size={10} /> Add to Order</>}
                                       </button>
                                     </motion.div>
                                   );
@@ -5906,9 +6010,12 @@ export default function Order() {
                             </h4>
                           </div>
                         )}
-                        {filteredRestaurants.length > 0 ? (
+                        {filteredRestaurants.length > 0 ? (() => {
+                          const firstOpenIdx = filteredRestaurants.findIndex((r) => isRestaurantOpen(r));
+                          const tutorialCardIdx = firstOpenIdx >= 0 ? firstOpenIdx : 0;
+                          return (
                           <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
-                            {filteredRestaurants.map((restaurant) => {
+                            {filteredRestaurants.map((restaurant, rIdx) => {
                               const isOpen = isRestaurantOpen(restaurant);
                               const isKotaSpot = restaurant.isInformalSpot || restaurant.spotType === 'kota_spot';
                               const activeLoc = effectiveDeliveryLocation || profile?.location;
@@ -5919,6 +6026,7 @@ export default function Order() {
                               return (
                                 <motion.div
                                   key={restaurant.id}
+                                  data-tutorial={rIdx === tutorialCardIdx ? 'restaurant-card-first' : undefined}
                                   initial={{ opacity: 0, scale: 0.98 }}
                                   animate={{ opacity: 1, scale: 1 }}
                                   transition={{ duration: 0.15 }}
@@ -5974,17 +6082,24 @@ export default function Order() {
                                         </div>
                                       );
                                     })()}
-                                    {isOpen && (restaurant.weatherEmergencyLockOrders || restaurant.weatherEmergencyDelayWarning) && (
-                                      <div className={cn(
-                                        "absolute top-4 right-4 z-10 px-2.5 py-1 rounded-full font-black text-[9px] uppercase tracking-wider shadow-lg flex items-center gap-1 border",
-                                        restaurant.weatherEmergencyLockOrders
-                                          ? "bg-red-600/90 text-white border-red-400/60"
-                                          : "bg-amber-500/95 text-stone-950 border-amber-300"
-                                      )}>
-                                        <CloudRain size={10} className="shrink-0" />
-                                        {restaurant.weatherEmergencyLockOrders ? 'Weather Lock' : 'Weather Delay'}
-                                      </div>
-                                    )}
+                                    {isOpen && (restaurant.weatherEmergencyLockOrders || restaurant.weatherEmergencyDelayWarning) && (() => {
+                                      const emergencyCopy = getEmergencyCopy(restaurant);
+                                      return (
+                                        <div className={cn(
+                                          "absolute top-4 right-4 z-10 px-2.5 py-1 rounded-full font-black text-[9px] uppercase tracking-wider shadow-lg flex items-center gap-1 border",
+                                          restaurant.weatherEmergencyLockOrders
+                                            ? "bg-red-600/90 text-white border-red-400/60"
+                                            : "bg-amber-500/95 text-stone-950 border-amber-300"
+                                        )}>
+                                          {emergencyCopy.reason === 'weather' ? (
+                                            <CloudRain size={10} className="shrink-0" />
+                                          ) : (
+                                            <TriangleAlert size={10} className="shrink-0" />
+                                          )}
+                                          {restaurant.weatherEmergencyLockOrders ? emergencyCopy.cardLockBadge : emergencyCopy.cardDelayBadge}
+                                        </div>
+                                      );
+                                    })()}
                                     <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-transparent opacity-60 group-hover:opacity-40 transition-opacity" />
                                   </div>
                                   <div className="p-6 flex-1 flex flex-col justify-between">
@@ -6045,7 +6160,8 @@ export default function Order() {
                               );
                             })}
                           </div>
-                        ) : !hasLoadedRestaurants ? (
+                          );
+                        })() : !hasLoadedRestaurants ? (
                           <div className="text-center py-16 bg-white/5 border border-white/10 rounded-[2.5rem] p-8 flex flex-col items-center justify-center gap-3">
                             <Loader2 className="animate-spin text-primary" size={32} />
                             <p className="text-white/50 text-xs font-bold uppercase tracking-widest">
@@ -6163,7 +6279,7 @@ export default function Order() {
                     const menuRestStatus = getRestaurantOperatingStatus(activeMenuRest);
                     const hasWeatherLock = Boolean(activeMenuRest.weatherEmergencyLockOrders);
                     const hasWeatherCars = Boolean(activeMenuRest.weatherEmergencyCarsOnly);
-                    const hasWeatherDelay = Boolean(activeMenuRest.weatherEmergencyDelayWarning);
+                    const emergencyCopy = getEmergencyCopy(activeMenuRest);
 
                     return (
                       <>
@@ -6186,30 +6302,14 @@ export default function Order() {
                         {hasWeatherLock && (
                           <div className="bg-red-500/15 border border-red-400/40 rounded-3xl p-5 flex items-center gap-4 shadow-xl">
                             <div className="p-3 rounded-2xl bg-red-500/20 text-red-300 shrink-0 border border-red-400/30">
-                              <CloudRain size={22} />
+                              {emergencyCopy.reason === 'weather' ? <CloudRain size={22} /> : <TriangleAlert size={22} />}
                             </div>
                             <div>
                               <h4 className="text-sm font-black text-red-300 uppercase tracking-tight">
-                                Ordering Temporarily Paused — Emergency Weather
+                                {emergencyCopy.menuLockTitle}
                               </h4>
                               <p className="text-xs text-red-100/85 font-medium mt-0.5">
-                                You can browse all menus, while &quot;+ Add to Selection&quot; is temporarily locked by {activeMenuRest.name}.
-                              </p>
-                            </div>
-                          </div>
-                        )}
-
-                        {hasWeatherDelay && (
-                          <div className="bg-amber-500/15 border border-amber-400/45 rounded-3xl p-5 flex items-center gap-4 shadow-xl">
-                            <div className="p-3 rounded-2xl bg-amber-500/20 text-amber-300 shrink-0 border border-amber-400/35">
-                              <CloudRain size={22} className="animate-pulse" />
-                            </div>
-                            <div>
-                              <h4 className="text-sm font-black text-amber-300 uppercase tracking-tight">
-                                Bad Weather Delivery Delay Notice
-                              </h4>
-                              <p className="text-xs text-amber-100/90 font-medium mt-0.5">
-                                Order arrivals from {activeMenuRest.name} will be delayed due to bad weather. Thank you for your patience.
+                                {emergencyCopy.menuLockDescription}
                               </p>
                             </div>
                           </div>
@@ -6222,10 +6322,10 @@ export default function Order() {
                             </div>
                             <div>
                               <h4 className="text-sm font-black text-sky-300 uppercase tracking-tight">
-                                Weather Mode: Only Cars Delivering
+                                {emergencyCopy.carsModeTitle}
                               </h4>
                               <p className="text-xs text-sky-100/85 font-medium mt-0.5">
-                                For courier safety in bad weather, only car deliveries and vehicle rates apply regardless of distance.
+                                {emergencyCopy.carsModeDescription}
                               </p>
                             </div>
                           </div>
@@ -6355,7 +6455,7 @@ export default function Order() {
                     <div className="space-y-6">
                       {restaurantMenus.length > 0 && !selectedMenuId ? (
                         /* Dedicated Menu Category Selection Page */
-                        <div className="grid grid-cols-2 md:grid-cols-3 gap-4 sm:gap-6">
+                        <div data-tutorial="menu-categories" className="grid grid-cols-2 md:grid-cols-3 gap-4 sm:gap-6">
                           {restaurantMenus.map((menu) => {
                             const itemCount = menuProductCounts[menu.id] ?? 0;
                             const menuAvail = getMenuPageAvailability(menu);
@@ -6592,6 +6692,96 @@ export default function Order() {
                             </div>
                           )}
 
+                          {filteredProducts.length > 0 && (
+                            <div
+                              className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white/5 border border-white/10 rounded-2xl p-3 sm:px-4 sm:py-2.5"
+                              aria-label="Menu price sort and filter options"
+                            >
+                              <div className="flex items-center gap-2 text-xs text-white/60 font-medium whitespace-nowrap">
+                                <Sliders size={14} className="text-primary shrink-0" />
+                                <span className="font-mono tabular-nums text-white/85 font-semibold">
+                                  {sortedMenuProducts.length} {sortedMenuProducts.length === 1 ? 'Item' : 'Items'}
+                                </span>
+                                <span aria-hidden="true" className="text-white/25">·</span>
+                                <span className="truncate">
+                                  {menuSortOption === 'price_asc'
+                                    ? 'Cheapest to most expensive'
+                                    : menuSortOption === 'price_desc'
+                                    ? 'Most expensive to cheapest'
+                                    : menuSortOption === 'deals_first'
+                                    ? activeMenuDealsCount > 0
+                                      ? `${activeMenuDealsCount} on sale first`
+                                      : '0 on sale · sorted low to high'
+                                    : 'Featured kitchen order'}
+                                </span>
+                              </div>
+
+                              <div
+                                role="group"
+                                aria-label="Sort menu dishes"
+                                className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5 sm:pb-0"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => setMenuSortOption('price_asc')}
+                                  className={cn(
+                                    "min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-bold transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
+                                    menuSortOption === 'price_asc'
+                                      ? "bg-primary text-white shadow-sm"
+                                      : "text-white/70 hover:text-white hover:bg-white/10"
+                                  )}
+                                >
+                                  <ArrowUp size={13} className="shrink-0" />
+                                  <span>Price: Low to High</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setMenuSortOption('price_desc')}
+                                  className={cn(
+                                    "min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-bold transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
+                                    menuSortOption === 'price_desc'
+                                      ? "bg-primary text-white shadow-sm"
+                                      : "text-white/70 hover:text-white hover:bg-white/10"
+                                  )}
+                                >
+                                  <ArrowDown size={13} className="shrink-0" />
+                                  <span>Price: High to Low</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setMenuSortOption('featured')}
+                                  className={cn(
+                                    "min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-bold transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
+                                    menuSortOption === 'featured'
+                                      ? "bg-primary text-white shadow-sm"
+                                      : "text-white/70 hover:text-white hover:bg-white/10"
+                                  )}
+                                >
+                                  <Star size={13} className="shrink-0" />
+                                  <span>Featured</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setMenuSortOption('deals_first')}
+                                  className={cn(
+                                    "min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-bold transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
+                                    menuSortOption === 'deals_first'
+                                      ? "bg-primary text-white shadow-sm"
+                                      : "text-white/70 hover:text-white hover:bg-white/10"
+                                  )}
+                                >
+                                  <Tag size={13} className="shrink-0" />
+                                  <span>
+                                    On Sale First
+                                    {activeMenuDealsCount > 0 ? (
+                                      <span className="ml-1 font-mono tabular-nums opacity-85">({activeMenuDealsCount})</span>
+                                    ) : null}
+                                  </span>
+                                </button>
+                              </div>
+                            </div>
+                          )}
+
                           {filteredProducts.length === 0 ? (
                             !isSelectedRestaurantProductsLoaded ? (
                               <div className="space-y-4">
@@ -6637,9 +6827,18 @@ export default function Order() {
                                 )}
                               </div>
                             )
-                          ) : (
+                          ) : (() => {
+                            const targetRestForTut = liveSelectedRestaurant || selectedRestaurant;
+                            const firstAvailIdx = sortedMenuProducts.findIndex((p) => {
+                              const rOpen = isRestaurantOpen(targetRestForTut);
+                              const wLock = Boolean(targetRestForTut?.weatherEmergencyLockOrders);
+                              const mAvail = getProductMenuAvailability(p, targetRestForTut);
+                              return rOpen && !wLock && mAvail.isAvailable && !isProductOutOfStock(p, targetRestForTut);
+                            });
+                            const tutorialProdIdx = firstAvailIdx >= 0 ? firstAvailIdx : 0;
+                            return (
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                              {filteredProducts.map((product) => (
+                              {sortedMenuProducts.map((product, pIdx) => (
                                 <div 
                                   key={product.id}
                                   className="bg-white/5 border border-white/10 rounded-3xl p-6 hover:bg-white/[0.08] transition-all flex flex-col justify-between"
@@ -6681,9 +6880,11 @@ export default function Order() {
                                     const restOpen = isRestaurantOpen(targetRest);
                                     const isWeatherLocked = Boolean(targetRest?.weatherEmergencyLockOrders);
                                     const prodMenuAvail = getProductMenuAvailability(product, targetRest);
-                                    const canSelectItem = restOpen && !isWeatherLocked && prodMenuAvail.isAvailable;
+                                    const itemOutOfStock = isProductOutOfStock(product, targetRest);
+                                    const canSelectItem = restOpen && !isWeatherLocked && prodMenuAvail.isAvailable && !itemOutOfStock;
                                     return (
                                       <button
+                                        data-tutorial={pIdx === tutorialProdIdx ? 'product-add-btn' : undefined}
                                         disabled={!canSelectItem}
                                         onClick={() => handleOpenCustomizeModal(product, targetRest)}
                                         className="mt-6 w-full py-3 bg-white/10 hover:bg-primary disabled:hover:bg-white/5 disabled:opacity-30 disabled:cursor-not-allowed text-white font-black text-[10px] uppercase tracking-[0.2em] rounded-2xl transition-all flex items-center justify-center gap-2 cursor-pointer"
@@ -6695,13 +6896,18 @@ export default function Order() {
                                           </>
                                         ) : isWeatherLocked ? (
                                           <>
-                                            <CloudRain size={14} />
-                                            Paused • Weather Lock
+                                            {getEmergencyCopy(targetRest).reason === 'weather' ? <CloudRain size={14} /> : <TriangleAlert size={14} />}
+                                            {getEmergencyCopy(targetRest).pausedButtonText}
                                           </>
                                         ) : !prodMenuAvail.isAvailable ? (
                                           <>
                                             <Lock size={14} />
                                             {prodMenuAvail.buttonLabel}
+                                          </>
+                                        ) : itemOutOfStock ? (
+                                          <>
+                                            <Ban size={14} />
+                                            Out of Stock
                                           </>
                                         ) : (
                                           <>
@@ -6715,7 +6921,8 @@ export default function Order() {
                                 </div>
                               ))}
                             </div>
-                          )}
+                            );
+                          })()}
                         </>
                       )}
                     </div>
@@ -6972,6 +7179,12 @@ export default function Order() {
                     <div className="bg-white/5 border border-white/10 rounded-[2.5rem] overflow-hidden">
                       {cart.map((item, idx) => {
                         const itemKey = item.cartItemId || item.productId;
+                        const liveCartProd = products.find((p) => p.id === item.productId);
+                        const liveCartRest =
+                          restaurants.find((r) => r.id === item.restaurantId) ||
+                          (liveSelectedRestaurant?.id === item.restaurantId ? liveSelectedRestaurant : null) ||
+                          activeCartRestaurant;
+                        const isCartItemOutOfStock = isProductOutOfStock(liveCartProd || { id: item.productId }, liveCartRest);
                         return (
                         <div key={itemKey} className={`p-8 flex items-center justify-between ${idx !== cart.length - 1 ? 'border-b border-white/10' : ''}`}>
                           <div className="flex items-center gap-6">
@@ -6982,6 +7195,12 @@ export default function Order() {
                             )}
                             <div>
                               <h4 className="text-white font-bold text-lg mb-1">{item.name}</h4>
+                              {isCartItemOutOfStock && (
+                                <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-red-500/20 border border-red-500/40 text-red-300 text-[10px] font-black uppercase tracking-wider mb-1.5">
+                                  <Ban size={11} />
+                                  <span>Out of Stock — Remove to Continue</span>
+                                </div>
+                              )}
                               {item.selectedAddOns && item.selectedAddOns.length > 0 && (
                                 <p className="text-xs text-primary font-medium mb-0.5">
                                   Add-ons: {item.selectedAddOns.join(', ')}
@@ -7018,7 +7237,7 @@ export default function Order() {
                     </div>
                   </section>
 
-                  <section className="bg-white/5 border border-white/10 rounded-[2.5rem] p-8 space-y-5">
+                  <section data-tutorial="fulfillment-choice" className="bg-white/5 border border-white/10 rounded-[2.5rem] p-8 space-y-5">
                     <div className="flex items-center justify-between gap-4 flex-wrap">
                       <div>
                         <h2 className="text-white/30 font-black uppercase tracking-[0.3em] text-[10px] mb-1">2. Choose Pick Up or Delivery</h2>
@@ -7186,15 +7405,24 @@ export default function Order() {
                   <div className="sticky bottom-8 bg-white/[0.03] border border-white/10 backdrop-blur-xl rounded-[3rem] p-10">
                     <h3 className="text-2xl font-black text-white italic uppercase tracking-tight leading-tight mb-8">Final Summary</h3>
 
-                    {activeCartRestaurant?.weatherEmergencyDelayWarning && (
-                      <div className="mb-6 p-4 bg-amber-500/15 border border-amber-400/45 rounded-2xl flex items-start gap-3 text-amber-200 text-left">
-                        <CloudRain size={20} className="shrink-0 text-amber-300 mt-0.5" />
-                        <div className="text-xs font-bold leading-relaxed">
-                          <span className="uppercase tracking-wider text-amber-300 block font-black mb-0.5">Bad Weather Delay Notice</span>
-                          Order arrivals will be delayed due to bad weather.
+                    {activeCartRestaurant?.weatherEmergencyDelayWarning && (() => {
+                      const emergencyCopy = getEmergencyCopy(activeCartRestaurant);
+                      return (
+                        <div className="mb-6 p-4 bg-amber-500/15 border border-amber-400/45 rounded-2xl flex items-start gap-3 text-amber-200 text-left">
+                          {emergencyCopy.reason === 'weather' ? (
+                            <CloudRain size={20} className="shrink-0 text-amber-300 mt-0.5" />
+                          ) : (
+                            <TriangleAlert size={20} className="shrink-0 text-amber-300 mt-0.5" />
+                          )}
+                          <div className="text-xs font-bold leading-relaxed">
+                            <span className="uppercase tracking-wider text-amber-300 block font-black mb-0.5">
+                              {emergencyCopy.delayTitle}
+                            </span>
+                            {emergencyCopy.delaySummaryMessage}
+                          </div>
                         </div>
-                      </div>
-                    )}
+                      );
+                    })()}
 
                     {cartTotal < MINIMUM_ORDER_SUBTOTAL && (
                       <div className="mb-6 p-4 bg-amber-500/15 border border-amber-500/30 rounded-2xl flex items-center gap-3 text-amber-300 text-left">
@@ -7334,7 +7562,7 @@ export default function Order() {
                                       </span>
                                     ) : targetRestaurantForOrder?.weatherEmergencyCarsOnly ? (
                                       <span className="px-1.5 py-0.5 rounded text-[8px] font-black border bg-sky-500/15 border-sky-400/35 text-sky-300">
-                                        🚗 Weather Mode • Cars &amp; Scooters Rate
+                                        {getEmergencyCopy(targetRestaurantForOrder).carsCheckoutChip}
                                       </span>
                                     ) : targetRestaurantForOrder?.inHouseDeliveryFeeMode === 'bicycle_vehicle' && (
                                       <span className={cn(
@@ -7499,6 +7727,7 @@ export default function Order() {
                         );
                       })()}
 
+                      <div data-tutorial="checkout-button">
                       {activeCartRestaurant && !isRestaurantOpen(activeCartRestaurant) ? (
                         <div className="p-6 bg-red-950/50 border-2 border-red-500/40 rounded-3xl text-center space-y-3 shadow-2xl">
                           <div className="w-12 h-12 rounded-2xl bg-red-500/20 border border-red-500/40 text-red-400 flex items-center justify-center mx-auto">
@@ -7518,23 +7747,50 @@ export default function Order() {
                             Browse Open Restaurants
                           </button>
                         </div>
-                      ) : activeCartRestaurant?.weatherEmergencyLockOrders ? (
-                        <div className="p-6 bg-red-950/50 border-2 border-red-500/40 rounded-3xl text-center space-y-3 shadow-2xl">
+                      ) : activeCartRestaurant?.weatherEmergencyLockOrders ? (() => {
+                        const emergencyCopy = getEmergencyCopy(activeCartRestaurant);
+                        return (
+                          <div className="p-6 bg-red-950/50 border-2 border-red-500/40 rounded-3xl text-center space-y-3 shadow-2xl">
+                            <div className="w-12 h-12 rounded-2xl bg-red-500/20 border border-red-500/40 text-red-300 flex items-center justify-center mx-auto">
+                              {emergencyCopy.reason === 'weather' ? <CloudRain size={24} /> : <TriangleAlert size={24} />}
+                            </div>
+                            <div>
+                              <h3 className="text-lg font-black text-white italic uppercase tracking-tight">Ordering Temporarily Paused</h3>
+                              <p className="text-xs text-red-200/90 font-medium mt-1 leading-relaxed">
+                                {emergencyCopy.checkoutLockDescription}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setView('restaurants')}
+                              className="w-full py-3 bg-white/10 hover:bg-white/20 text-white rounded-2xl font-black text-xs uppercase tracking-wider transition-all cursor-pointer"
+                            >
+                              Browse Other Restaurants
+                            </button>
+                          </div>
+                        );
+                      })() : outOfStockCartItems.length > 0 ? (
+                        <div className="p-6 bg-red-950/50 border-2 border-red-500/40 rounded-3xl text-center space-y-4 shadow-2xl">
                           <div className="w-12 h-12 rounded-2xl bg-red-500/20 border border-red-500/40 text-red-300 flex items-center justify-center mx-auto">
-                            <CloudRain size={24} />
+                            <Ban size={24} />
                           </div>
                           <div>
-                            <h3 className="text-lg font-black text-white italic uppercase tracking-tight">Ordering Temporarily Paused</h3>
+                            <h3 className="text-lg font-black text-white italic uppercase tracking-tight">Item Out of Stock</h3>
                             <p className="text-xs text-red-200/90 font-medium mt-1 leading-relaxed">
-                              {activeCartRestaurant.name} has temporarily locked new orders due to emergency weather. Please try again shortly or browse other kitchens.
+                              {Array.from(new Set(outOfStockCartItems.map((i) => i.name))).join(', ')}{' '}
+                              {outOfStockCartItems.length === 1 ? 'is' : 'are'} currently out of stock due to missing ingredients. Remove{' '}
+                              {outOfStockCartItems.length === 1 ? 'it' : 'them'} to proceed with checkout.
                             </p>
                           </div>
                           <button
                             type="button"
-                            onClick={() => setView('restaurants')}
-                            className="w-full py-3 bg-white/10 hover:bg-white/20 text-white rounded-2xl font-black text-xs uppercase tracking-wider transition-all cursor-pointer"
+                            onClick={() => {
+                              outOfStockCartItems.forEach((item) => removeFromCart(item.cartItemId || item.productId));
+                            }}
+                            className="w-full py-3 bg-red-500 hover:bg-red-400 text-stone-950 rounded-2xl font-black text-xs uppercase tracking-wider transition-all cursor-pointer flex items-center justify-center gap-2"
                           >
-                            Browse Other Restaurants
+                            <Trash2 size={14} />
+                            <span>Remove Unavailable {outOfStockCartItems.length === 1 ? 'Item' : 'Items'}</span>
                           </button>
                         </div>
                       ) : !isGlobalCollectionOrder && fulfillmentChoice === null ? (
@@ -7652,6 +7908,7 @@ export default function Order() {
                             : 'Authorize Order'}
                         </button>
                       )}
+                      </div>
                       
                       <div className="p-6 bg-white/5 rounded-2xl flex items-center justify-center gap-3">
                         <ShieldCheck className="text-emerald-500" size={18} />
@@ -7936,14 +8193,14 @@ export default function Order() {
                 )}
 
                 {/* Add-On Groups for active item index */}
-                {productAddOnGroups.map(group => {
+                {productAddOnGroups.map((group, gIdx) => {
                   const currentItemMap = itemAddOnsMap[activeItemIndex] || {};
                   const selectedOptions = currentItemMap[group.id] || [];
                   const allowNone = group.includeNoneOption !== false;
                   const optionsWithNone = allowNone ? [...group.options, "None of the above"] : group.options;
 
                   return (
-                    <div key={group.id} className="space-y-3">
+                    <div key={group.id} data-tutorial={gIdx === 0 ? 'addon-section' : undefined} className="space-y-3">
                       <div className="flex items-center justify-between border-b border-white/10 pb-2">
                         <div className="flex items-center gap-2">
                           <h4 className="text-xs font-black text-white uppercase tracking-wider">{group.title}</h4>
@@ -8009,7 +8266,7 @@ export default function Order() {
 
                 {/* Extra Groups (Individual Quantities) */}
                 {productExtraGroups.length > 0 && (
-                  <div id="extras-section-root" className="space-y-4 pt-4 border-t border-white/10">
+                  <div id="extras-section-root" data-tutorial="extras-section" className="space-y-4 pt-4 border-t border-white/10">
                     {/* Extra Groups List */}
                     {productExtraGroups.map(group => (
                       <div key={group.id} id={`extra-group-${group.id}`} className="space-y-3 pt-2">
@@ -8252,7 +8509,7 @@ export default function Order() {
               <div className="p-6 border-t border-white/10 bg-stone-900/90 space-y-4">
                 {/* Quick Jump Buttons for Available Extras right on top of Dish Subtotal */}
                 {productExtraGroups.length > 0 && (
-                  <div className="pb-2.5 border-b border-white/10 flex items-center gap-2 overflow-x-auto custom-scrollbar text-[10px]">
+                  <div data-tutorial="extras-quick-jump" className="pb-2.5 border-b border-white/10 flex items-center gap-2 overflow-x-auto custom-scrollbar text-[10px]">
                     <span className="font-black uppercase tracking-wider text-primary flex items-center gap-1 shrink-0">
                       <Sparkles size={11} /> Extras:
                     </span>
@@ -8609,6 +8866,91 @@ export default function Order() {
         )}
       </AnimatePresence>
 
+      {/* Immediate Pre-Order Entry Delay Warning Modal */}
+      <AnimatePresence>
+        {(() => {
+          const entryRest = view === 'menu' ? (liveSelectedRestaurant || selectedRestaurant) : null;
+          if (!entryRest?.weatherEmergencyDelayWarning) return null;
+          const entryModalKey = `${menuVisitNonce}:${entryRest.id}:${entryRest.weatherEmergencyUpdatedAt || 'on'}`;
+          if (dismissedEntryDelayKeys[entryModalKey]) return null;
+          const emergencyCopy = getEmergencyCopy(entryRest);
+          const acknowledgeEntryModal = () => {
+            setDismissedEntryDelayKeys((prev) => ({ ...prev, [entryModalKey]: true }));
+          };
+
+          return (
+            <motion.div
+              key={entryModalKey}
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={acknowledgeEntryModal}
+              className="fixed inset-0 z-[115] bg-black/80 backdrop-blur-md flex items-center justify-center p-4"
+            >
+              <motion.div
+                initial={{ scale: 0.94, y: 16 }}
+                animate={{ scale: 1, y: 0 }}
+                exit={{ scale: 0.94, y: 16 }}
+                onClick={(e) => e.stopPropagation()}
+                className="bg-[#121215] border border-amber-500/45 rounded-[2rem] max-w-md w-full p-6 sm:p-7 space-y-5 shadow-2xl relative overflow-hidden text-left"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-3.5 min-w-0">
+                    <div className="w-12 h-12 rounded-2xl bg-amber-500/20 border border-amber-400/40 text-amber-300 flex items-center justify-center shrink-0">
+                      {emergencyCopy.reason === 'weather' ? (
+                        <CloudRain size={24} />
+                      ) : (
+                        <TriangleAlert size={24} />
+                      )}
+                    </div>
+                    <div className="min-w-0">
+                      <span className="text-[10px] font-black uppercase tracking-widest text-amber-300 block">
+                        Delivery Delay Alert • {emergencyCopy.reasonLabel}
+                      </span>
+                      <h3 className="text-lg font-black text-white tracking-tight leading-snug mt-0.5">
+                        {emergencyCopy.delayEntryHeadline}
+                      </h3>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={acknowledgeEntryModal}
+                    className="p-1.5 rounded-xl text-white/50 hover:text-white hover:bg-white/10 transition-colors cursor-pointer shrink-0"
+                    aria-label="Close delay warning"
+                  >
+                    <X size={18} />
+                  </button>
+                </div>
+
+                <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/25 text-xs sm:text-sm text-amber-100/95 leading-relaxed font-medium">
+                  {emergencyCopy.delayEntryBody}
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-2.5">
+                  <button
+                    type="button"
+                    onClick={acknowledgeEntryModal}
+                    className="flex-1 py-3.5 px-4 bg-amber-400 hover:bg-amber-300 text-stone-950 font-black text-xs uppercase tracking-wider rounded-2xl transition-all cursor-pointer"
+                  >
+                    I Understand, View Menu
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      acknowledgeEntryModal();
+                      setView('restaurants');
+                    }}
+                    className="py-3.5 px-4 bg-white/5 hover:bg-white/10 border border-white/10 text-white/80 hover:text-white font-bold text-xs uppercase tracking-wider rounded-2xl transition-all cursor-pointer whitespace-nowrap"
+                  >
+                    Other Kitchens
+                  </button>
+                </div>
+              </motion.div>
+            </motion.div>
+          );
+        })()}
+      </AnimatePresence>
+
       {/* Customer Lock Screen Phone Notification Popup for Active Ad Banners */}
       {/* Customer Lock Screen Phone Notification Popup for Active Ad Banners */}
       <AnimatePresence>
@@ -8749,6 +9091,27 @@ export default function Order() {
           </span>
         </button>
       )}
+
+      <CustomerOnboardingTutorial
+        activeStage={
+          customizingProduct
+            ? 'customizer'
+            : view === 'menu'
+            ? (restaurantMenus.length > 0 && !selectedMenuId ? 'menu_categories' : 'menu_dishes')
+            : view
+        }
+        enabledForUser={!profile?.role || profile.role === 'customer'}
+        replayNonce={tutorialReplayNonce}
+        isReady={
+          customizingProduct
+            ? true
+            : view === 'restaurants'
+            ? hasLoadedRestaurants
+            : view === 'menu'
+            ? isSelectedRestaurantProductsLoaded
+            : true
+        }
+      />
     </div>
   );
 }

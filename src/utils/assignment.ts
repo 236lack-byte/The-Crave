@@ -19,8 +19,9 @@ import {
 } from './restaurantUtils';
 import { auth } from '../firebase';
 import { isOwnerAccount236, isTheCraveRestaurant } from './ownerScoping';
+import { getEmergencyCopy } from './emergency';
 
-export { normalizeVehicleType, type NormalizedVehicleType };
+export { normalizeVehicleType, type NormalizedVehicleType, isValidCoordinates };
 
 async function notifyOfferedDriver(orderId: string, driverId: string) {
   try {
@@ -86,6 +87,368 @@ export function getBearing(
 export function getBearingDifference(b1: number, b2: number): number {
   const diff = Math.abs(b1 - b2);
   return diff > 180 ? 360 - diff : diff;
+}
+
+export const MAX_RUN_ORDERS_CAR = 4;
+export const MAX_RUN_ORDERS_TWO_WHEELER = 3; // scooters and motorcycles
+export const MAX_RUN_ORDERS_BICYCLE = 2;
+export const STACK_MAX_CONE_DEG = 45;
+export const STACK_MAX_BYPASS_CONE_DEG = 85;
+export const STACK_MAX_OSRM_DETOUR_KM = 2.5;
+export const STACK_MAX_OSRM_DETOUR_MINUTES = 7;
+export const STACK_FAST_BYPASS_DETOUR_MINUTES = 5;
+export const STACK_MAX_STORE_GAP_KM = 1.0;
+export const STACK_MAX_READY_GAP_MS = 5 * 60 * 1000;
+
+export function getMaxOrdersForVehicle(vehicleType: NormalizedVehicleType | string | undefined): number {
+  const normalized = normalizeVehicleType(vehicleType);
+  if (normalized === 'car') return MAX_RUN_ORDERS_CAR;
+  if (normalized === 'bicycle') return MAX_RUN_ORDERS_BICYCLE;
+  return MAX_RUN_ORDERS_TWO_WHEELER;
+}
+
+export async function fetchOsrmMultiLegKm(
+  waypoints: Array<{ lat: number; lng: number }>
+): Promise<{ distanceKm: number; durationSeconds: number; usedOsrm: boolean }> {
+  const cleanPoints = waypoints.filter((p) => isValidCoordinates(p.lat, p.lng));
+  if (cleanPoints.length < 2) {
+    return { distanceKm: 0, durationSeconds: 0, usedOsrm: false };
+  }
+
+  let haversineTotal = 0;
+  for (let i = 0; i < cleanPoints.length - 1; i++) {
+    haversineTotal += getHaversineDistance(cleanPoints[i], cleanPoints[i + 1]);
+  }
+  const fallbackKm = Math.round(haversineTotal * 1.3 * 100) / 100;
+  const fallbackDuration = Math.round((fallbackKm / 30) * 3600);
+
+  try {
+    const coordsStr = cleanPoints.map((p) => `${p.lng},${p.lat}`).join(';');
+    const resp = await fetch(
+      `https://router.project-osrm.org/route/v1/driving/${coordsStr}?overview=false`,
+      { signal: AbortSignal.timeout(2500) }
+    );
+    if (resp.ok) {
+      const data = await resp.json();
+      const route = data?.routes?.[0];
+      if (data?.code === 'Ok' && route && typeof route.distance === 'number' && Number.isFinite(route.distance)) {
+        return {
+          distanceKm: Math.round((route.distance / 1000) * 100) / 100,
+          durationSeconds: typeof route.duration === 'number' && Number.isFinite(route.duration) ? Math.round(route.duration) : fallbackDuration,
+          usedOsrm: true,
+        };
+      }
+    }
+  } catch {
+    // Fall back to 1.3x Haversine estimate when OSRM is unreachable
+  }
+
+  return { distanceKm: fallbackKm, durationSeconds: fallbackDuration, usedOsrm: false };
+}
+
+export async function fetchOsrmDurationMatrix(
+  points: Array<{ lat: number; lng: number }>
+): Promise<number[][]> {
+  const n = points.length;
+  const buildFallbackMatrix = () =>
+    points.map((a, i) =>
+      points.map((b, j) => {
+        if (i === j) return 0;
+        const distKm = getHaversineDistance(a, b) * 1.3;
+        return Math.round((distKm / 30) * 3600);
+      })
+    );
+
+  if (n < 2) return [[0]];
+
+  try {
+    const coordsStr = points.map((p) => `${p.lng},${p.lat}`).join(';');
+    const resp = await fetch(
+      `https://router.project-osrm.org/table/v1/driving/${coordsStr}?annotations=duration`,
+      { signal: AbortSignal.timeout(2500) }
+    );
+    if (resp.ok) {
+      const data = await resp.json();
+      if (
+        data?.code === 'Ok' &&
+        Array.isArray(data.durations) &&
+        data.durations.length === n
+      ) {
+        const fallback = buildFallbackMatrix();
+        return data.durations.map((row: any[], i: number) =>
+          Array.isArray(row) && row.length === n
+            ? row.map((val, j) => (typeof val === 'number' && Number.isFinite(val) ? val : fallback[i][j]))
+            : fallback[i]
+        );
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+
+  return buildFallbackMatrix();
+}
+
+export interface StopSequenceCandidate {
+  id: string;
+  kind: 'pickup' | 'dropoff';
+  lat: number;
+  lng: number;
+  pickupKey?: string;
+  batchId?: string | null;
+  batchStopOrder?: number | null;
+}
+
+export async function optimizeStopsByOsrmDuration(
+  startPos: { lat: number; lng: number },
+  pickupStops: StopSequenceCandidate[],
+  dropoffStops: StopSequenceCandidate[]
+): Promise<{
+  orderedStops: StopSequenceCandidate[];
+  orderedPoints: Array<{ lat: number; lng: number }>;
+  estimatedDurationSec: number;
+}> {
+  const allStops = [...pickupStops, ...dropoffStops];
+  if (allStops.length === 0) {
+    return { orderedStops: [], orderedPoints: [startPos], estimatedDurationSec: 0 };
+  }
+
+  const matrixPoints = [startPos, ...allStops.map((s) => ({ lat: s.lat, lng: s.lng }))];
+  const durations = await fetchOsrmDurationMatrix(matrixPoints);
+  const pickupKeySet = new Set(pickupStops.map((p) => p.pickupKey || p.id));
+
+  const isStopUnlocked = (cand: StopSequenceCandidate, visitedIndices: Set<number>): boolean => {
+    // Drop-off cannot happen before its restaurant's uncollected pickup stop
+    if (cand.kind === 'dropoff' && cand.pickupKey && pickupKeySet.has(cand.pickupKey)) {
+      const pickupIdx = allStops.findIndex(
+        (s) => s.kind === 'pickup' && (s.pickupKey || s.id) === cand.pickupKey
+      );
+      if (pickupIdx >= 0 && !visitedIndices.has(pickupIdx)) return false;
+    }
+    // Preserve explicit batchStopOrder within the same same-store batch
+    if (cand.kind === 'dropoff' && cand.batchId && typeof cand.batchStopOrder === 'number') {
+      const earlierBlocked = allStops.some(
+        (other, otherIdx) =>
+          other.kind === 'dropoff' &&
+          other.batchId === cand.batchId &&
+          typeof other.batchStopOrder === 'number' &&
+          other.batchStopOrder < cand.batchStopOrder! &&
+          !visitedIndices.has(otherIdx)
+      );
+      if (earlierBlocked) return false;
+    }
+    return true;
+  };
+
+  // Exact constrained permutation search for <= 8 stops (up to 4 pickups + 4 drop-offs typical <= 6)
+  if (allStops.length <= 7) {
+    let bestCost = Infinity;
+    let bestOrderIdx: number[] = [];
+    const visited = new Set<number>();
+    const path: number[] = [];
+
+    const search = (prevMatrixIdx: number, accCost: number) => {
+      if (accCost >= bestCost) return;
+      if (path.length === allStops.length) {
+        bestCost = accCost;
+        bestOrderIdx = [...path];
+        return;
+      }
+      for (let i = 0; i < allStops.length; i++) {
+        if (visited.has(i)) continue;
+        if (!isStopUnlocked(allStops[i], visited)) continue;
+        visited.add(i);
+        path.push(i);
+        const legDur = durations[prevMatrixIdx]?.[i + 1] ?? 0;
+        search(i + 1, accCost + legDur);
+        path.pop();
+        visited.delete(i);
+      }
+    };
+
+    search(0, 0);
+
+    if (bestOrderIdx.length === allStops.length) {
+      const orderedStops = bestOrderIdx.map((i) => allStops[i]);
+      return {
+        orderedStops,
+        orderedPoints: [startPos, ...orderedStops.map((s) => ({ lat: s.lat, lng: s.lng }))],
+        estimatedDurationSec: Math.round(bestCost),
+      };
+    }
+  }
+
+  // Greedy OSRM-duration fallback if ever > 7 stops
+  const visited = new Set<number>();
+  const orderedStops: StopSequenceCandidate[] = [];
+  let prevMatrixIdx = 0;
+  let totalCost = 0;
+  while (visited.size < allStops.length) {
+    let bestIdx = -1;
+    let bestLeg = Infinity;
+    for (let i = 0; i < allStops.length; i++) {
+      if (visited.has(i)) continue;
+      if (!isStopUnlocked(allStops[i], visited)) continue;
+      const d = durations[prevMatrixIdx]?.[i + 1] ?? Infinity;
+      if (d < bestLeg) {
+        bestLeg = d;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx === -1) break;
+    visited.add(bestIdx);
+    orderedStops.push(allStops[bestIdx]);
+    totalCost += Number.isFinite(bestLeg) ? bestLeg : 0;
+    prevMatrixIdx = bestIdx + 1;
+  }
+
+  return {
+    orderedStops,
+    orderedPoints: [startPos, ...orderedStops.map((s) => ({ lat: s.lat, lng: s.lng }))],
+    estimatedDurationSec: Math.round(totalCost),
+  };
+}
+
+function getOrderOriginLoc(order: Pick<Order, 'pickupLocation' | 'location'>, fallback?: { lat: number; lng: number }): { lat: number; lng: number } | null {
+  if (order.pickupLocation && isValidCoordinates(order.pickupLocation.lat, order.pickupLocation.lng)) {
+    return { lat: order.pickupLocation.lat, lng: order.pickupLocation.lng };
+  }
+  if (fallback && isValidCoordinates(fallback.lat, fallback.lng)) {
+    return fallback;
+  }
+  return null;
+}
+
+export async function evaluateMultiRestaurantStackOsrmFit(
+  startPos: { lat: number; lng: number },
+  existingOrders: Order[],
+  incomingOrders: Order[],
+  incomingRestaurantLoc: { lat: number; lng: number }
+): Promise<{
+  valid: boolean;
+  detourKm: number;
+  detourMinutes: number;
+  maxBearingSpreadDeg: number;
+  orderedOrderIds?: string[];
+  reason?: string;
+}> {
+  const allOrders = [...existingOrders, ...incomingOrders];
+  if (allOrders.length < 2) {
+    return { valid: true, detourKm: 0, detourMinutes: 0, maxBearingSpreadDeg: 0 };
+  }
+
+  // 1. Measure heading spread; hard-block only true backtracking (> 85°).
+  //    <= 45° uses 7 min / 2.5 km cap; 45°–85° uses fast-road exception (<= 5 min AND <= 2.5 km).
+  const bearings: number[] = [];
+  for (const o of allOrders) {
+    if (!o.location || !isValidCoordinates(o.location.lat, o.location.lng)) {
+      return { valid: false, detourKm: 99, detourMinutes: 99, maxBearingSpreadDeg: 180, reason: 'Missing drop-off coordinates' };
+    }
+    const origin = getOrderOriginLoc(o, incomingRestaurantLoc) || startPos;
+    bearings.push(getBearing(origin, o.location));
+  }
+  let maxBearingSpreadDeg = 0;
+  for (let i = 0; i < bearings.length; i++) {
+    for (let j = i + 1; j < bearings.length; j++) {
+      const diff = getBearingDifference(bearings[i], bearings[j]);
+      if (diff > maxBearingSpreadDeg) maxBearingSpreadDeg = diff;
+    }
+  }
+  if (maxBearingSpreadDeg > STACK_MAX_BYPASS_CONE_DEG) {
+    return {
+      valid: false,
+      detourKm: 0,
+      detourMinutes: 0,
+      maxBearingSpreadDeg: Math.round(maxBearingSpreadDeg),
+      reason: `Heading spread ${Math.round(maxBearingSpreadDeg)}° exceeds ${STACK_MAX_BYPASS_CONE_DEG}° backtracking limit`,
+    };
+  }
+
+  // 2. Build constrained stops and optimize sequence by real OSRM road duration (pickups before drops)
+  const pickupCandidates: StopSequenceCandidate[] = [];
+  const seenPickupKeys = new Set<string>();
+  const orderPickupKeys = new Map<string, string>();
+  for (const o of allOrders) {
+    const pLoc = o.status === 'out_for_delivery' ? null : getOrderOriginLoc(o, incomingRestaurantLoc);
+    if (!pLoc) continue;
+    const key = `${pLoc.lat.toFixed(4)},${pLoc.lng.toFixed(4)}`;
+    orderPickupKeys.set(o.id, key);
+    if (!seenPickupKeys.has(key)) {
+      seenPickupKeys.add(key);
+      pickupCandidates.push({
+        id: `pickup-${key}`,
+        kind: 'pickup',
+        lat: pLoc.lat,
+        lng: pLoc.lng,
+        pickupKey: key,
+      });
+    }
+  }
+
+  const dropoffCandidates: StopSequenceCandidate[] = allOrders.map((o) => ({
+    id: o.id,
+    kind: 'dropoff',
+    lat: o.location.lat,
+    lng: o.location.lng,
+    pickupKey: orderPickupKeys.get(o.id),
+    batchId: o.batchId || null,
+    batchStopOrder: typeof o.batchStopOrder === 'number' ? o.batchStopOrder : null,
+  }));
+
+  const optimizedSequence = await optimizeStopsByOsrmDuration(startPos, pickupCandidates, dropoffCandidates);
+  const orderedOrderIds = optimizedSequence.orderedStops
+    .filter((s) => s.kind === 'dropoff')
+    .map((s) => s.id);
+
+  // 3. Measure real combined OSRM route distance & time vs longest single-order OSRM baseline
+  const [combinedRoute, ...singleBaselines] = await Promise.all([
+    fetchOsrmMultiLegKm(optimizedSequence.orderedPoints),
+    ...allOrders.map((o) => {
+      const pLoc = o.status === 'out_for_delivery' ? null : getOrderOriginLoc(o, incomingRestaurantLoc);
+      const pts = pLoc ? [startPos, pLoc, o.location] : [startPos, o.location];
+      return fetchOsrmMultiLegKm(pts);
+    }),
+  ]);
+
+  const longestDirectKm = Math.max(0, ...singleBaselines.map((b) => b.distanceKm));
+  const longestDirectDurationSec = Math.max(0, ...singleBaselines.map((b) => b.durationSeconds));
+  const detourKm = Math.max(0, Number((combinedRoute.distanceKm - longestDirectKm).toFixed(2)));
+  const detourMinutes = Math.max(0, Number(((combinedRoute.durationSeconds - longestDirectDurationSec) / 60).toFixed(1)));
+
+  if (detourKm > STACK_MAX_OSRM_DETOUR_KM) {
+    return {
+      valid: false,
+      detourKm,
+      detourMinutes,
+      maxBearingSpreadDeg: Math.round(maxBearingSpreadDeg),
+      orderedOrderIds,
+      reason: `OSRM zig-zag detour ${detourKm.toFixed(2)} km exceeds ${STACK_MAX_OSRM_DETOUR_KM} km limit`,
+    };
+  }
+
+  const maxAllowedMinutes =
+    maxBearingSpreadDeg <= STACK_MAX_CONE_DEG
+      ? STACK_MAX_OSRM_DETOUR_MINUTES
+      : STACK_FAST_BYPASS_DETOUR_MINUTES;
+
+  if (detourMinutes > maxAllowedMinutes) {
+    return {
+      valid: false,
+      detourKm,
+      detourMinutes,
+      maxBearingSpreadDeg: Math.round(maxBearingSpreadDeg),
+      orderedOrderIds,
+      reason: `OSRM time detour ${detourMinutes.toFixed(1)} min exceeds ${maxAllowedMinutes} min freshness cap`,
+    };
+  }
+
+  return {
+    valid: true,
+    detourKm,
+    detourMinutes,
+    maxBearingSpreadDeg: Math.round(maxBearingSpreadDeg),
+    orderedOrderIds,
+  };
 }
 
 export function getEffectiveDeliveryDistanceKm(
@@ -351,31 +714,44 @@ async function resolveEligibleDriverQueue(
   }
 
   const activeOrdersSnapshot = await getDocs(
-    query(collection(db, 'orders'), where('status', '==', 'out_for_delivery'))
+    query(collection(db, 'orders'), where('status', 'in', ['preparing', 'ready_for_collection', 'out_for_delivery']))
   );
-  const activeOrders = activeOrdersSnapshot.docs.map(docSnap => ({
-    id: docSnap.id,
-    ...docSnap.data()
-  })) as Order[];
+  const activeOrders = activeOrdersSnapshot.docs
+    .map(docSnap => ({
+      id: docSnap.id,
+      ...docSnap.data()
+    } as Order))
+    .filter(o =>
+      !o.isCollection &&
+      o.orderType !== 'collection' &&
+      !(o.handoffType === 'mechanical_breakdown' && o.handoffStatus === 'searching')
+    );
 
-  let isThreeOrderBatch = false;
-  if (order.batchId) {
+  let incomingRunOrderCount = 1;
+  let isFourOrderBatch = false;
+  if (order.batchId || order.stackRunId) {
     try {
+      const groupField = order.batchId ? 'batchId' : 'stackRunId';
+      const groupValue = order.batchId || order.stackRunId;
       const batchSnapshot = await getDocs(
-        query(collection(db, 'orders'), where('batchId', '==', order.batchId))
+        query(collection(db, 'orders'), where(groupField, '==', groupValue))
       );
       const batchOrdersCount = batchSnapshot.docs.filter(docSnap => {
         const data = docSnap.data();
         return data.status !== 'cancelled' && data.status !== 'delivered';
       }).length;
-      if (batchOrdersCount === 3) {
-        isThreeOrderBatch = true;
+      if (batchOrdersCount > 1) {
+        incomingRunOrderCount = batchOrdersCount;
+      }
+      if (batchOrdersCount >= 4) {
+        isFourOrderBatch = true;
       }
     } catch (err) {
-      console.error('Error checking batch size:', err);
+      console.error('Error checking batch/stack size:', err);
     }
   }
 
+  const isOrderAlreadyBatched = Boolean(order.batchId || order.stackRunId || (order as any).is_batched === true || incomingRunOrderCount > 1);
   const newOrderBearing = getBearing(restaurantLoc, order.location);
   const driverProfiles: Record<string, any> = {};
 
@@ -465,8 +841,9 @@ async function resolveEligibleDriverQueue(
     }
   };
 
-  const filterEligibleFromPool = (pool: DriverCandidate[]): DriverCandidate[] => {
+  const filterEligibleFromPool = async (pool: DriverCandidate[]): Promise<DriverCandidate[]> => {
     const results: DriverCandidate[] = [];
+    const nowMs = Date.now();
 
     for (const d of pool) {
       if (declinedSet.has(d.driverId)) continue;
@@ -483,39 +860,56 @@ async function resolveEligibleDriverQueue(
       }
 
       const activeDeliveries = activeOrders.filter(o =>
-        o.driverId === d.driverId ||
-        (d.driverEmail && o.driverEmail?.toLowerCase() === d.driverEmail)
+        o.id !== order.id &&
+        (o.driverId === d.driverId || (d.driverEmail && o.driverEmail?.toLowerCase() === d.driverEmail))
       );
       const activeDeliveriesCount = activeDeliveries.length;
       d.isBusyDelivering = activeDeliveriesCount > 0;
       const isCar = d.vehicleType === 'car';
+      const maxForVehicle = getMaxOrdersForVehicle(d.vehicleType);
 
       if (activeDeliveriesCount > 0) {
+        if (activeDeliveriesCount + incomingRunOrderCount > maxForVehicle) continue;
         if (d.distance > 1) continue;
 
-        let dropOffsAtMost25Apart = true;
-        for (const actOrder of activeDeliveries) {
-          const distBetweenDropoffs = getHaversineDistance(order.location, actOrder.location);
-          if (distBetweenDropoffs > 2.5) {
-            dropOffsAtMost25Apart = false;
-            break;
+        // Cold-food protection: if driver already picked up food (out_for_delivery), only stack if new order is ready or <= 5m away
+        const driverHasPickedUpFood = activeDeliveries.some(o => o.status === 'out_for_delivery');
+        if (driverHasPickedUpFood && order.status === 'preparing' && order.estimatedReadyAt) {
+          const readyMs = Date.parse(order.estimatedReadyAt);
+          if (Number.isFinite(readyMs) && readyMs - nowMs > STACK_MAX_READY_GAP_MS) {
+            continue;
           }
         }
-        if (!dropOffsAtMost25Apart) continue;
 
+        // Fast 85° backtracking pre-filter before calling OSRM (45°-85° checked by OSRM fast-road bypass)
         let headingSameDirection = true;
         for (const actOrder of activeDeliveries) {
-          const activeOrderBearing = getBearing(restaurantLoc, actOrder.location);
+          if (!actOrder.location || !isValidCoordinates(actOrder.location.lat, actOrder.location.lng)) {
+            headingSameDirection = false;
+            break;
+          }
+          const actOrigin = getOrderOriginLoc(actOrder, restaurantLoc) || restaurantLoc;
+          const activeOrderBearing = getBearing(actOrigin, actOrder.location);
           const diff = getBearingDifference(newOrderBearing, activeOrderBearing);
-          if (diff > 60) {
+          if (diff > STACK_MAX_BYPASS_CONE_DEG) {
             headingSameDirection = false;
             break;
           }
         }
         if (!headingSameDirection) continue;
 
+        // Real OSRM road zig-zag detour (<= 2.5 km & <= 7 min, or <= 5 min for 45°-85° bypass) + OSRM stop ordering
+        const osrmFit = await evaluateMultiRestaurantStackOsrmFit(
+          { lat: d.lat, lng: d.lng },
+          activeDeliveries,
+          [order],
+          restaurantLoc
+        );
+        if (!osrmFit.valid) continue;
+
         results.push(d);
       } else if (isCar) {
+        if (incomingRunOrderCount > maxForVehicle) continue;
         const op1 = !!dProfile.prefOption1;
         const op2 = !!dProfile.prefOption2;
         const op3 = !!dProfile.prefOption3;
@@ -524,11 +918,14 @@ async function resolveEligibleDriverQueue(
         if (op1) {
           results.push(d);
         } else if (op2) {
-          if (restaurantPrice >= 150) {
+          if (restaurantPrice >= 150 || isOrderAlreadyBatched) {
             results.push(d);
           }
         } else if (op3) {
-          // Option 3 only receives batch deliveries
+          // Option 3 car drivers receive batch / pre-paired multi-restaurant runs
+          if (isOrderAlreadyBatched) {
+            results.push(d);
+          }
         } else {
           results.push(d);
         }
@@ -541,7 +938,7 @@ async function resolveEligibleDriverQueue(
   };
 
   await hydrateCandidateProfilesAndDistances(candidatesWithinRange, true);
-  let eligibleCandidates = filterEligibleFromPool(candidatesWithinRange);
+  let eligibleCandidates = await filterEligibleFromPool(candidatesWithinRange);
 
   // If the only eligible nearby driver(s) are already delivering an order, look up to ~8 km (~10 min drive)
   // for an available idle driver who can reach the pickup spot within 10 minutes and skip the busy driver.
@@ -588,7 +985,7 @@ async function resolveEligibleDriverQueue(
     }
     if (midRangeIdlePool.length > 0) {
       await hydrateCandidateProfilesAndDistances(midRangeIdlePool, true);
-      const midEligible = filterEligibleFromPool(midRangeIdlePool).filter(
+      const midEligible = (await filterEligibleFromPool(midRangeIdlePool)).filter(
         c => !c.isBusyDelivering && (c.durationSeconds ?? ((c.distance / 30) * 3600)) <= 600
       );
       if (midEligible.length > 0) {
@@ -655,7 +1052,7 @@ async function resolveEligibleDriverQueue(
 
     if (extendedPlatformPool.length > 0) {
       await hydrateCandidateProfilesAndDistances(extendedPlatformPool, false);
-      eligibleCandidates = filterEligibleFromPool(extendedPlatformPool);
+      eligibleCandidates = await filterEligibleFromPool(extendedPlatformPool);
     }
   }
 
@@ -675,7 +1072,7 @@ async function resolveEligibleDriverQueue(
       if (a.isBusyDelivering && !b.isBusyDelivering) return 1;
     }
 
-    if (isThreeOrderBatch) {
+    if (isFourOrderBatch) {
       const aIsCar = a.vehicleType === 'car';
       const bIsCar = b.vehicleType === 'car';
       if (aIsCar && !bIsCar) return -1;
@@ -698,6 +1095,151 @@ async function resolveEligibleDriverQueue(
   };
 }
 
+async function updateOrderAndStackSiblings(
+  db: any,
+  targetOrder: Pick<Order, 'id' | 'stackRunId'>,
+  payload: Record<string, any>
+): Promise<void> {
+  await updateDoc(doc(db, 'orders', targetOrder.id), payload);
+  if (!targetOrder.stackRunId) return;
+  try {
+    const siblingSnap = await getDocs(
+      query(collection(db, 'orders'), where('stackRunId', '==', targetOrder.stackRunId))
+    );
+    for (const sDoc of siblingSnap.docs) {
+      if (sDoc.id === targetOrder.id) continue;
+      const sd = sDoc.data() || {};
+      if (!sd.driverId && sd.status !== 'cancelled' && sd.status !== 'delivered') {
+        await updateDoc(doc(db, 'orders', sDoc.id), payload);
+      }
+    }
+  } catch (err) {
+    console.warn('[Stack Sync] Failed to sync sibling stack order fields:', err);
+  }
+}
+
+async function tryPrePairCrossRestaurantOrders(
+  db: any,
+  anchorOrder: Order,
+  anchorRestaurant: Restaurant | null
+): Promise<Order> {
+  try {
+    if (
+      !anchorOrder?.id ||
+      anchorOrder.driverId ||
+      anchorOrder.batchId ||
+      anchorOrder.stackRunId ||
+      anchorOrder.isCollection ||
+      anchorOrder.orderType === 'collection' ||
+      (anchorOrder.status !== 'preparing' && anchorOrder.status !== 'ready_for_collection') ||
+      anchorRestaurant?.isBatchingDisabled
+    ) {
+      return anchorOrder;
+    }
+
+    const anchorRestLoc = getOrderOriginLoc(anchorOrder, anchorRestaurant && isValidCoordinates(anchorRestaurant.lat, anchorRestaurant.lng)
+      ? { lat: Number(anchorRestaurant.lat), lng: Number(anchorRestaurant.lng) }
+      : undefined);
+    if (!anchorRestLoc || !anchorOrder.location || !isValidCoordinates(anchorOrder.location.lat, anchorOrder.location.lng)) {
+      return anchorOrder;
+    }
+
+    const nowMs = Date.now();
+    const anchorReadyMs = getEffectiveReadyTimestampMs(anchorOrder, nowMs);
+    if (anchorReadyMs === null) return anchorOrder;
+
+    const anchorDistKm = getEffectiveDeliveryDistanceKm(anchorOrder, anchorRestLoc);
+    const activeSnap = await getDocs(
+      query(collection(db, 'orders'), where('status', 'in', ['preparing', 'ready_for_collection']))
+    );
+    const candidates = activeSnap.docs
+      .map((d) => ({ id: d.id, ...d.data() } as Order))
+      .filter((o) => {
+        if (!o?.id || o.id === anchorOrder.id) return false;
+        if (o.restaurantId === anchorOrder.restaurantId) return false;
+        if (o.isCollection || o.orderType === 'collection') return false;
+        if (o.driverId || o.batchId || o.stackRunId) return false;
+        if (['offered', 'accepted', 'awaiting_prep_time'].includes(o.assignmentStatus || '')) return false;
+        if (!o.location || !isValidCoordinates(o.location.lat, o.location.lng)) return false;
+
+        const cRestLoc = getOrderOriginLoc(o);
+        if (!cRestLoc) return false;
+        if (getHaversineDistance(anchorRestLoc, cRestLoc) > STACK_MAX_STORE_GAP_KM) return false;
+
+        const candReadyMs = getEffectiveReadyTimestampMs(o, nowMs);
+        if (candReadyMs === null || Math.abs(candReadyMs - anchorReadyMs) > STACK_MAX_READY_GAP_MS) {
+          return false;
+        }
+
+        const anchorBearing = getBearing(anchorRestLoc, anchorOrder.location);
+        const candBearing = getBearing(cRestLoc, o.location);
+        if (getBearingDifference(anchorBearing, candBearing) > STACK_MAX_BYPASS_CONE_DEG) {
+          return false;
+        }
+        return true;
+      });
+
+    if (candidates.length === 0) return anchorOrder;
+
+    const matchedPartners: Array<{ order: Order; detourKm: number; detourMinutes: number; spreadDeg: number }> = [];
+    for (const cand of candidates) {
+      if (matchedPartners.length >= 2) break; // Up to 3 orders total per pre-paired cross-store stack
+      const cRestDoc = await getDoc(doc(db, 'restaurants', cand.restaurantId)).catch(() => null);
+      const cRest = cRestDoc?.exists() ? ({ id: cRestDoc.id, ...cRestDoc.data() } as Restaurant) : null;
+      if (cRest?.isBatchingDisabled) continue;
+      if (hasInHouseDriverProgram(cRest) && !shouldDispatchToPlatformDrivers(cRest, Math.max(anchorDistKm, getEffectiveDeliveryDistanceKm(cand, anchorRestLoc)), [])) {
+        continue;
+      }
+
+      const fit = await evaluateMultiRestaurantStackOsrmFit(
+        anchorRestLoc,
+        [anchorOrder, ...matchedPartners.map((m) => m.order)],
+        [cand],
+        getOrderOriginLoc(cand, anchorRestLoc) || anchorRestLoc
+      );
+      if (fit.valid) {
+        matchedPartners.push({ order: cand, detourKm: fit.detourKm, detourMinutes: fit.detourMinutes, spreadDeg: fit.maxBearingSpreadDeg });
+      }
+    }
+
+    if (matchedPartners.length === 0) return anchorOrder;
+
+    const stackRunId = `stack_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const lastFit = matchedPartners[matchedPartners.length - 1];
+    const sharedStackFields = {
+      stackRunId,
+      is_batched: true,
+      stackedFromMultiRestaurant: true,
+      stackDetourKm: lastFit.detourKm,
+      stackDetourMinutes: lastFit.detourMinutes,
+      stackBearingSpreadDeg: lastFit.spreadDeg,
+    };
+
+    await updateDoc(doc(db, 'orders', anchorOrder.id), {
+      ...sharedStackFields,
+      isFirstInBatch: true,
+      batchAddedOrder: false,
+    });
+    for (const p of matchedPartners) {
+      await updateDoc(doc(db, 'orders', p.order.id), {
+        ...sharedStackFields,
+        isFirstInBatch: false,
+        batchAddedOrder: true,
+      });
+    }
+
+    return {
+      ...anchorOrder,
+      ...sharedStackFields,
+      isFirstInBatch: true,
+      batchAddedOrder: false,
+    };
+  } catch (err) {
+    console.warn('[Cross-Store Pre-Pairing] Non-fatal error:', err);
+    return anchorOrder;
+  }
+}
+
 /**
  * Scans for nearby online drivers and starts the queue request state machine.
  */
@@ -707,7 +1249,8 @@ export async function findAndQueueDrivers(
   restaurant: Restaurant | null
 ): Promise<{ success: boolean; queue: string[]; message: string }> {
   try {
-    const scan = await resolveEligibleDriverQueue(db, order, restaurant, []);
+    const effectiveOrder = await tryPrePairCrossRestaurantOrders(db, order, restaurant);
+    const scan = await resolveEligibleDriverQueue(db, effectiveOrder, restaurant, []);
     if ('invalidMessage' in scan) {
       return { success: false, queue: [], message: scan.invalidMessage };
     }
@@ -716,6 +1259,7 @@ export async function findAndQueueDrivers(
       eligibleCandidates,
       targetOrderStatus,
       routeToPlatformDrivers,
+      effectiveRestaurant,
       hasInHouse,
       onlyInHouseBicycles,
       isShortDelivery,
@@ -724,7 +1268,7 @@ export async function findAndQueueDrivers(
     } = scan;
 
     if (onlineDriversCount === 0) {
-      await updateDoc(doc(db, 'orders', order.id), {
+      await updateOrderAndStackSiblings(db, effectiveOrder, {
         status: targetOrderStatus,
         assignmentCandidateId: null,
         assignmentCandidateEmail: null,
@@ -761,7 +1305,7 @@ export async function findAndQueueDrivers(
     }
 
     if (eligibleCandidates.length === 0) {
-      await updateDoc(doc(db, 'orders', order.id), {
+      await updateOrderAndStackSiblings(db, effectiveOrder, {
         status: targetOrderStatus,
         assignmentCandidateId: null,
         assignmentCandidateEmail: null,
@@ -790,7 +1334,7 @@ export async function findAndQueueDrivers(
         success: true,
         queue: [],
         message: isEmergencyCarsOnly
-          ? 'Emergency Weather Mode: Only car deliveries are enabled, and no car drivers are currently within 5km'
+          ? getEmergencyCopy(effectiveRestaurant).carsNoDriverMessage
           : !hasInHouse
             ? (!isShortDelivery
                 ? 'No motorized platform drivers (scooters, motorcycles, or cars) available for >3km delivery'
@@ -808,7 +1352,7 @@ export async function findAndQueueDrivers(
     const primaryCandidate = eligibleCandidates[0];
     const offerDurationSeconds = primaryCandidate.hqId ? 120 : 60;
 
-    await updateDoc(doc(db, 'orders', order.id), {
+    await updateOrderAndStackSiblings(db, effectiveOrder, {
       status: targetOrderStatus,
       assignmentCandidateId: primaryCandidate.driverId,
       assignmentCandidateEmail: primaryCandidate.driverEmail || null,
@@ -836,7 +1380,7 @@ export async function findAndQueueDrivers(
     });
 
     // Send high-priority Expo push notification to the candidate driver's lock screen (and HQ if applicable)
-    await notifyOfferedDriver(order.id, primaryCandidate.driverId);
+    await notifyOfferedDriver(effectiveOrder.id, primaryCandidate.driverId);
 
     return { 
       success: true, 
@@ -918,7 +1462,7 @@ export async function moveToNextDriver(
         : prioritizedOthers;
 
       const nextCandidate = reorderedCandidates[0];
-      await updateDoc(doc(db, 'orders', freshOrder.id), {
+      await updateOrderAndStackSiblings(db, freshOrder, {
         assignmentCandidateId: nextCandidate.driverId,
         assignmentCandidateEmail: nextCandidate.driverEmail || null,
         assignmentCandidateName: nextCandidate.driverName || null,
@@ -955,7 +1499,7 @@ export async function moveToNextDriver(
 
     if (soleCandidate) {
       // Retry the sole available driver until they accept, decline, or another driver becomes available
-      await updateDoc(doc(db, 'orders', freshOrder.id), {
+      await updateOrderAndStackSiblings(db, freshOrder, {
         assignmentCandidateId: soleCandidate.driverId,
         assignmentCandidateEmail: soleCandidate.driverEmail || null,
         assignmentCandidateName: soleCandidate.driverName || null,
@@ -986,7 +1530,7 @@ export async function moveToNextDriver(
     }
 
     // Driver explicitly declined and no other eligible driver exists, or all drivers went offline
-    await updateDoc(doc(db, 'orders', freshOrder.id), {
+    await updateOrderAndStackSiblings(db, freshOrder, {
       assignmentCandidateId: null,
       assignmentCandidateEmail: null,
       assignmentCandidateName: null,
@@ -1014,4 +1558,345 @@ export async function moveToNextDriver(
   } finally {
     escalatingOrderIds.delete(order.id);
   }
+}
+
+export const DRIVER_DISPATCH_BUFFER_SECONDS = 300; // 5 minutes before food is ready
+export const SMART_BATCH_MAX_CONE_DEG = 45;
+export const SMART_BATCH_MAX_DETOUR_KM = 2.5;
+export const SMART_BATCH_MAX_FORWARD_TURN_DEG = 45;
+export const SMART_BATCH_MAX_READY_DIFF_MS = 5 * 60 * 1000; // 5 minutes max ready-time spread
+export const SMART_BATCH_MAX_ORDERS = 4;
+
+export interface SmartBatchEvaluationResult {
+  valid: boolean;
+  reason?: string;
+  orderedOrders: Order[];
+  detourKm: number;
+  maxBearingSpreadDeg: number;
+  maxForwardTurnDeg: number;
+  combinedReadyAtIso: string;
+  readyGapMinutes: number;
+}
+
+export function getEffectiveReadyTimestampMs(order: Order, nowMs = Date.now()): number | null {
+  if (order.status === 'ready_for_collection') {
+    return nowMs;
+  }
+  if (order.estimatedReadyAt) {
+    const parsed = Date.parse(order.estimatedReadyAt);
+    if (Number.isFinite(parsed)) {
+      return parsed;
+    }
+  }
+  return null;
+}
+
+export function evaluateSmartBatchGroup(
+  ordersGroup: Order[],
+  restaurantLoc: { lat: number; lng: number },
+  nowMs = Date.now()
+): SmartBatchEvaluationResult {
+  const emptyResult = (reason: string): SmartBatchEvaluationResult => ({
+    valid: false,
+    reason,
+    orderedOrders: ordersGroup,
+    detourKm: 0,
+    maxBearingSpreadDeg: 0,
+    maxForwardTurnDeg: 0,
+    combinedReadyAtIso: new Date(nowMs).toISOString(),
+    readyGapMinutes: 0,
+  });
+
+  if (ordersGroup.length < 2) {
+    return emptyResult('At least 2 orders are required to form a batch.');
+  }
+  if (ordersGroup.length > SMART_BATCH_MAX_ORDERS) {
+    return emptyResult(`A batch cannot exceed ${SMART_BATCH_MAX_ORDERS} orders.`);
+  }
+  if (!isValidCoordinates(restaurantLoc.lat, restaurantLoc.lng)) {
+    return emptyResult('Restaurant coordinates are missing.');
+  }
+
+  for (const o of ordersGroup) {
+    if (o.isCollection || o.orderType === 'collection') {
+      return emptyResult('Collection orders cannot be batched for delivery.');
+    }
+    if (!o.location || !isValidCoordinates(o.location.lat, o.location.lng)) {
+      return emptyResult(`Order #${o.id.slice(-6).toUpperCase()} has missing drop-off coordinates.`);
+    }
+  }
+
+  // Verify ready-time synchronization (within 5 minutes)
+  const readyTimesMs: number[] = [];
+  for (const o of ordersGroup) {
+    const readyMs = getEffectiveReadyTimestampMs(o, nowMs);
+    if (readyMs === null) {
+      return emptyResult(`Order #${o.id.slice(-6).toUpperCase()} does not have an estimated ready time yet.`);
+    }
+    readyTimesMs.push(readyMs);
+  }
+  const minReadyMs = Math.min(...readyTimesMs);
+  const maxReadyMs = Math.max(...readyTimesMs);
+  const readyGapMs = maxReadyMs - minReadyMs;
+  const readyGapMinutes = Math.round((readyGapMs / 60000) * 10) / 10;
+  if (readyGapMs > SMART_BATCH_MAX_READY_DIFF_MS) {
+    return {
+      ...emptyResult(`Ready times differ by ${readyGapMinutes} min (max 5 min allowed).`),
+      readyGapMinutes,
+      combinedReadyAtIso: new Date(Math.max(nowMs, maxReadyMs)).toISOString(),
+    };
+  }
+
+  // Sort stops outbound (closest to restaurant first -> farthest last)
+  const withMetrics = ordersGroup.map((o) => {
+    const distFromRest = getHaversineDistance(restaurantLoc, o.location);
+    const bearingFromRest = getBearing(restaurantLoc, o.location);
+    return { order: o, distFromRest, bearingFromRest };
+  });
+  withMetrics.sort((a, b) => a.distFromRest - b.distFromRest);
+  const orderedOrders = withMetrics.map((m) => m.order);
+
+  // 1. Check total direction cone spread (<= 45 degrees across ALL pairs)
+  let maxBearingSpreadDeg = 0;
+  for (let i = 0; i < withMetrics.length; i++) {
+    for (let j = i + 1; j < withMetrics.length; j++) {
+      const diff = getBearingDifference(withMetrics[i].bearingFromRest, withMetrics[j].bearingFromRest);
+      if (diff > maxBearingSpreadDeg) maxBearingSpreadDeg = diff;
+    }
+  }
+  if (maxBearingSpreadDeg > SMART_BATCH_MAX_CONE_DEG) {
+    return {
+      ...emptyResult(`Route cone spread is ${Math.round(maxBearingSpreadDeg)}° (max ${SMART_BATCH_MAX_CONE_DEG}°).`),
+      orderedOrders,
+      maxBearingSpreadDeg,
+      readyGapMinutes,
+      combinedReadyAtIso: new Date(Math.max(nowMs, maxReadyMs)).toISOString(),
+    };
+  }
+
+  // 2. Check outbound sequential detour (<= 2.5 km) & forward leg turn (<= 60 degrees)
+  let sequentialRouteKm = withMetrics[0].distFromRest;
+  let maxForwardTurnDeg = 0;
+
+  for (let k = 0; k < withMetrics.length - 1; k++) {
+    const curr = withMetrics[k];
+    const next = withMetrics[k + 1];
+    const legKm = getHaversineDistance(curr.order.location, next.order.location);
+    sequentialRouteKm += legKm;
+
+    // Skip noisy GPS bearings when consecutive drops are virtually at the same complex (<80m)
+    if (legKm > 0.08 && curr.distFromRest > 0.08) {
+      const legBearing = getBearing(curr.order.location, next.order.location);
+      const turnDeg = getBearingDifference(curr.bearingFromRest, legBearing);
+      if (turnDeg > maxForwardTurnDeg) maxForwardTurnDeg = turnDeg;
+    }
+  }
+
+  const farthestDirectKm = withMetrics[withMetrics.length - 1].distFromRest;
+  const detourKm = Math.max(0, Number((sequentialRouteKm - farthestDirectKm).toFixed(2)));
+  const combinedReadyAtIso = new Date(Math.max(nowMs, maxReadyMs)).toISOString();
+
+  if (detourKm > SMART_BATCH_MAX_DETOUR_KM) {
+    return {
+      valid: false,
+      reason: `Extra detour is ${detourKm.toFixed(2)} km (max ${SMART_BATCH_MAX_DETOUR_KM} km).`,
+      orderedOrders,
+      detourKm,
+      maxBearingSpreadDeg,
+      maxForwardTurnDeg,
+      combinedReadyAtIso,
+      readyGapMinutes,
+    };
+  }
+
+  if (maxForwardTurnDeg > SMART_BATCH_MAX_FORWARD_TURN_DEG) {
+    return {
+      valid: false,
+      reason: `Stop-to-stop turn angle is ${Math.round(maxForwardTurnDeg)}° (max ${SMART_BATCH_MAX_FORWARD_TURN_DEG}° forward).`,
+      orderedOrders,
+      detourKm,
+      maxBearingSpreadDeg,
+      maxForwardTurnDeg,
+      combinedReadyAtIso,
+      readyGapMinutes,
+    };
+  }
+
+  return {
+    valid: true,
+    orderedOrders,
+    detourKm,
+    maxBearingSpreadDeg: Math.round(maxBearingSpreadDeg),
+    maxForwardTurnDeg: Math.round(maxForwardTurnDeg),
+    combinedReadyAtIso,
+    readyGapMinutes,
+  };
+}
+
+export interface SmartBatchProposal {
+  anchorOrder: Order;
+  candidateOrders: Order[];
+  evaluation: SmartBatchEvaluationResult;
+}
+
+export function findSmartBatchCandidatesForOrder(
+  anchorOrder: Order,
+  allOrders: Order[],
+  restaurant: Restaurant | null,
+  nowMs = Date.now()
+): SmartBatchProposal | null {
+  if (
+    !anchorOrder?.id ||
+    anchorOrder.isCollection ||
+    anchorOrder.orderType === 'collection' ||
+    anchorOrder.driverId ||
+    anchorOrder.batchId
+  ) {
+    return null;
+  }
+
+  const restaurantLoc = anchorOrder.pickupLocation && isValidCoordinates(anchorOrder.pickupLocation.lat, anchorOrder.pickupLocation.lng)
+    ? anchorOrder.pickupLocation
+    : {
+        lat: Number(restaurant?.lat || anchorOrder.location?.lat || 0),
+        lng: Number(restaurant?.lng || anchorOrder.location?.lng || 0),
+      };
+
+  const dismissedForAnchor = new Set(anchorOrder.smartBatchDismissedIds || []);
+
+  // Candidate un-dispatched delivery orders from same restaurant
+  const pool = allOrders.filter((o) => {
+    if (!o?.id || o.id === anchorOrder.id) return false;
+    if (o.restaurantId !== anchorOrder.restaurantId) return false;
+    if (o.isCollection || o.orderType === 'collection') return false;
+    if (o.status !== 'preparing' && o.status !== 'ready_for_collection') return false;
+    if (o.driverId) return false;
+    if (['offered', 'accepted', 'awaiting_prep_time'].includes(o.assignmentStatus || '')) return false;
+    if (dismissedForAnchor.has(o.id) || (o.smartBatchDismissedIds || []).includes(anchorOrder.id)) return false;
+    if (o.batchId) {
+      // Only allow joining an existing 2-order batch that has NOT been dispatched yet
+      const batchMembers = allOrders.filter((m) => m.batchId === o.batchId && m.status !== 'cancelled' && m.status !== 'delivered');
+      if (batchMembers.length >= SMART_BATCH_MAX_ORDERS) return false;
+      if (batchMembers.some((m) => m.driverId || m.assignmentStatus === 'offered' || m.assignmentStatus === 'accepted')) return false;
+    }
+    return true;
+  });
+
+  if (pool.length === 0) return null;
+
+  // Score single-pair matches first so we greedily pick cleanest aligned orders
+  const scoredSingles = pool
+    .map((cand) => {
+      const check = evaluateSmartBatchGroup([anchorOrder, cand], restaurantLoc, nowMs);
+      return { cand, check };
+    })
+    .filter((item) => item.check.valid)
+    .sort((a, b) => {
+      if (a.check.detourKm !== b.check.detourKm) return a.check.detourKm - b.check.detourKm;
+      if (a.check.maxBearingSpreadDeg !== b.check.maxBearingSpreadDeg) {
+        return a.check.maxBearingSpreadDeg - b.check.maxBearingSpreadDeg;
+      }
+      return a.check.readyGapMinutes - b.check.readyGapMinutes;
+    });
+
+  if (scoredSingles.length === 0) return null;
+
+  let chosenGroup: Order[] = [anchorOrder];
+  const firstWinner = scoredSingles[0].cand;
+  if (firstWinner.batchId) {
+    const mates = allOrders.filter(
+      (m) => m.batchId === firstWinner.batchId && m.status !== 'cancelled' && m.status !== 'delivered'
+    );
+    chosenGroup = [anchorOrder, ...mates];
+  } else {
+    chosenGroup = [anchorOrder, firstWinner];
+    // Try adding a 3rd compatible unbatched order
+    for (const item of scoredSingles.slice(1)) {
+      if (chosenGroup.length >= SMART_BATCH_MAX_ORDERS) break;
+      if (item.cand.batchId) continue;
+      const threeCheck = evaluateSmartBatchGroup([...chosenGroup, item.cand], restaurantLoc, nowMs);
+      if (threeCheck.valid) {
+        chosenGroup.push(item.cand);
+      }
+    }
+  }
+
+  const finalEval = evaluateSmartBatchGroup(chosenGroup, restaurantLoc, nowMs);
+  if (!finalEval.valid) return null;
+
+  return {
+    anchorOrder,
+    candidateOrders: chosenGroup.filter((o) => o.id !== anchorOrder.id),
+    evaluation: finalEval,
+  };
+}
+
+export async function evaluateEtaScheduledDispatch(
+  db: any,
+  order: Order,
+  restaurant: Restaurant | null,
+  options?: { forceImmediate?: boolean }
+): Promise<{ dispatchedImmediately: boolean; scheduledDispatchAt?: string; bestDriverEtaSeconds?: number | null }> {
+  if (!order?.id || order.isCollection || order.orderType === 'collection') {
+    return { dispatchedImmediately: false, bestDriverEtaSeconds: null };
+  }
+  if (order.driverId || order.assignmentStatus === 'offered' || order.assignmentStatus === 'accepted') {
+    return { dispatchedImmediately: false, bestDriverEtaSeconds: order.lastEstimatedDriverEtaSeconds ?? null };
+  }
+
+  const forceNow = Boolean(options?.forceImmediate) || order.status === 'ready_for_collection' || !order.estimatedReadyAt;
+  if (forceNow) {
+    await findAndQueueDrivers(db, order, restaurant);
+    return { dispatchedImmediately: true, bestDriverEtaSeconds: null };
+  }
+
+  const readyMs = Date.parse(order.estimatedReadyAt!);
+  if (!Number.isFinite(readyMs)) {
+    await findAndQueueDrivers(db, order, restaurant);
+    return { dispatchedImmediately: true, bestDriverEtaSeconds: null };
+  }
+
+  const scan = await resolveEligibleDriverQueue(db, order, restaurant, order.declinedDriverIds || []);
+  if ('invalidMessage' in scan) {
+    return { dispatchedImmediately: false, bestDriverEtaSeconds: null };
+  }
+
+  const bestCandidate = scan.eligibleCandidates[0];
+  const bestDriverEtaSeconds = bestCandidate
+    ? Math.max(60, Math.round(bestCandidate.durationSeconds ?? ((bestCandidate.distance / 30) * 3600)))
+    : null;
+
+  const remainingSeconds = Math.max(0, (readyMs - Date.now()) / 1000);
+  const dispatchLeadWindow = bestDriverEtaSeconds !== null ? bestDriverEtaSeconds + DRIVER_DISPATCH_BUFFER_SECONDS : null;
+
+  // Dispatch now if no drivers are available (so search alerts immediately) or if within ETA + 5m buffer
+  if (dispatchLeadWindow === null || remainingSeconds <= dispatchLeadWindow) {
+    await findAndQueueDrivers(db, order, restaurant);
+    return { dispatchedImmediately: true, bestDriverEtaSeconds };
+  }
+
+  const scheduledDispatchAt = new Date(readyMs - dispatchLeadWindow * 1000).toISOString();
+  const schedulePayload = {
+    assignmentStatus: 'scheduled_prep' as const,
+    scheduledDispatchAt,
+    lastEstimatedDriverEtaSeconds: bestDriverEtaSeconds,
+  };
+
+  if (order.batchId) {
+    const batchSnap = await getDocs(query(collection(db, 'orders'), where('batchId', '==', order.batchId)));
+    for (const bDoc of batchSnap.docs) {
+      const bd = bDoc.data() || {};
+      if (bd.status !== 'cancelled' && bd.status !== 'delivered' && !bd.driverId) {
+        await updateDoc(doc(db, 'orders', bDoc.id), schedulePayload);
+      }
+    }
+  } else {
+    await updateDoc(doc(db, 'orders', order.id), schedulePayload);
+  }
+
+  return {
+    dispatchedImmediately: false,
+    scheduledDispatchAt,
+    bestDriverEtaSeconds,
+  };
 }

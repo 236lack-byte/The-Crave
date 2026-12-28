@@ -27,12 +27,14 @@ import {
   Store,
   Send,
   CloudRain,
+  TriangleAlert,
   CreditCard,
   RotateCcw,
   Check,
   Navigation
 } from 'lucide-react';
 import { cn, getDistance, formatCurrency } from '../lib/utils';
+import { getEmergencyCopy } from '../utils/emergency';
 import { Order, OrderMessage, OrderStatus, Restaurant, DuplicatePaymentAlert } from '../types';
 import { motion, AnimatePresence } from 'motion/react';
 import { MapContainer, TileLayer, Marker, Popup, Polyline, useMap } from 'react-leaflet';
@@ -1095,21 +1097,31 @@ export default function TrackOrder() {
 
                   {Boolean(trackedRestaurant?.weatherEmergencyDelayWarning) &&
                     activeOrder.status !== 'delivered' &&
-                    activeOrder.status !== 'cancelled' && (
-                      <div className="mb-6 p-4 sm:p-5 rounded-2xl bg-amber-500/15 border-2 border-amber-400/50 flex items-start gap-3.5 shadow-xl shadow-amber-950/30">
-                        <div className="w-10 h-10 rounded-xl bg-amber-500/25 border border-amber-400/40 flex items-center justify-center text-amber-300 shrink-0 mt-0.5">
-                          <CloudRain size={20} className="animate-pulse" />
-                        </div>
-                        <div className="min-w-0">
-                          <div className="text-xs font-black uppercase tracking-wider text-amber-300">
-                            Bad Weather Delivery Delay Notice
+                    activeOrder.status !== 'cancelled' && (() => {
+                      const emergencyCopy = getEmergencyCopy({
+                        name: trackedRestaurant?.name || activeOrder.restaurantName,
+                        weatherEmergencyReason: trackedRestaurant?.weatherEmergencyReason,
+                      });
+                      return (
+                        <div className="mb-6 p-4 sm:p-5 rounded-2xl bg-amber-500/15 border-2 border-amber-400/50 flex items-start gap-3.5 shadow-xl shadow-amber-950/30">
+                          <div className="w-10 h-10 rounded-xl bg-amber-500/25 border border-amber-400/40 flex items-center justify-center text-amber-300 shrink-0 mt-0.5">
+                            {emergencyCopy.reason === 'weather' ? (
+                              <CloudRain size={20} />
+                            ) : (
+                              <TriangleAlert size={20} />
+                            )}
                           </div>
-                          <p className="text-xs sm:text-sm text-white/90 font-semibold mt-0.5 leading-relaxed">
-                            {trackedRestaurant?.name || activeOrder.restaurantName} reports that order arrivals will be delayed due to bad weather. Thank you for your patience.
-                          </p>
+                          <div className="min-w-0">
+                            <div className="text-xs font-black uppercase tracking-wider text-amber-300">
+                              {emergencyCopy.delayTitle}
+                            </div>
+                            <p className="text-xs sm:text-sm text-white/90 font-semibold mt-0.5 leading-relaxed">
+                              {emergencyCopy.delayTrackingDescription}
+                            </p>
+                          </div>
                         </div>
-                      </div>
-                    )}
+                      );
+                    })()}
 
                   {isCompressed ? (
                     /* Compressed View: Only showing Order ID/Number, Time, Status, and Name of Meal */
@@ -1179,13 +1191,32 @@ export default function TrackOrder() {
                         <div className="w-8 h-8 rounded-full bg-primary/20 text-primary border border-primary/30 flex items-center justify-center shrink-0">
                           <Clock size={16} />
                         </div>
-                        <div>
+                        <div className="min-w-0">
                           <h5 className="font-extrabold text-xs text-white capitalize">
                             {activeOrder.status === 'pending' || activeOrder.status === 'paid' ? 'Awaiting kitchen sign-off' : activeOrder.status.replace(/_/g, ' ')}
                           </h5>
                           <p className="text-[10px] text-white/40 font-medium">
                             {(activeOrder.status === 'pending' || activeOrder.status === 'paid') && 'We are notifying the restaurant partner to accept the preparation request.'}
-                            {activeOrder.status === 'preparing' && 'The chef is busy preparing and packing your delicacies.'}
+                            {activeOrder.status === 'preparing' && (() => {
+                              void freshnessTick;
+                              if (activeOrder.estimatedReadyAt) {
+                                const readyMs = Date.parse(activeOrder.estimatedReadyAt);
+                                if (Number.isFinite(readyMs)) {
+                                  const remMins = Math.max(1, Math.ceil((readyMs - Date.now()) / 60000));
+                                  const readyClock = new Date(readyMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+                                  return (
+                                    <span>
+                                      The chef is preparing your order —{' '}
+                                      <span className="text-amber-300 font-mono tabular-nums font-bold">
+                                        estimated ready in ~{remMins} min (at {readyClock})
+                                      </span>
+                                      .
+                                    </span>
+                                  );
+                                }
+                              }
+                              return 'The chef is busy preparing and packing your delicacies.';
+                            })()}
                             {activeOrder.status === 'ready_for_pickup' && 'Your order is ready! Please head to the restaurant counter to pick up your food.'}
                             {activeOrder.status === 'ready_for_collection' && (isPickupActiveOrder ? 'Your order is ready! Please head to the restaurant counter to pick up your food.' : 'Ready for courier. A driver is on the way to pick it up.')}
                             {activeOrder.status === 'out_for_delivery' && 'A driver has secured your package and is on route to you.'}

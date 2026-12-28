@@ -1,6 +1,11 @@
 import { createContext, useContext, useEffect, useState, useRef, ReactNode } from 'react';
 import { determineWelcomeCredits, registerClaimedUser } from './utils/fingerprint';
-import { resetPushTokenSyncState } from './services/pushNotificationService';
+import {
+  resetPushTokenSyncState,
+  clearNativePushTokens,
+  PENDING_AUTO_LOGOUT_KEY,
+  AUTO_LOGOUT_REASON_KEY,
+} from './services/pushNotificationService';
 import { 
   getAuth, 
   onAuthStateChanged,
@@ -147,11 +152,12 @@ interface AuthContextType {
   profile: UserProfile | null;
   loading: boolean;
   authChecking: boolean;
+  nativeAuthBusy: boolean;
   signInWithGoogle: () => Promise<void>;
   signInWithApple: () => Promise<void>;
   signInWithEmail: (email: string, pass: string) => Promise<void>;
   signUpWithEmail: (email: string, pass: string, fullName?: string) => Promise<void>;
-  logout: () => Promise<void>;
+  logout: (options?: { clearCachedPushToken?: boolean; preserveAutoLogoutReason?: boolean }) => Promise<void>;
   deleteAccount: () => Promise<void>;
   verifyAccessCode: (code: string) => Promise<boolean>;
   isAdmin: boolean;
@@ -615,7 +621,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     Promise.all([
       auth.authStateReady().catch(() => {}),
       initialNativeCheckPromise.catch(() => {})
-    ]).then(() => {
+    ]).then(async () => {
+      if (!active) return;
+
+      // Complete an interrupted auto-logout before unlocking routes if the OS froze or killed the WebView mid-sign-out
+      try {
+        if (typeof window !== 'undefined' && localStorage.getItem(PENDING_AUTO_LOGOUT_KEY) === 'true') {
+          if (auth.currentUser) {
+            await logout({ clearCachedPushToken: true, preserveAutoLogoutReason: true });
+          } else {
+            localStorage.removeItem(PENDING_AUTO_LOGOUT_KEY);
+          }
+        }
+      } catch {}
+
       if (!active) return;
       clearTimeout(emergencyTimer);
       authReadyRef.current = true;
@@ -1453,7 +1472,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   };
 
-  const logout = async () => {
+  const logout = async (options?: { clearCachedPushToken?: boolean; preserveAutoLogoutReason?: boolean }) => {
     try {
       if (typeof window !== 'undefined') {
         const win = window as any;
@@ -1464,7 +1483,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // Gracefully disassociate push token on logout so subsequent logins or other users don't receive alerts
         const currentUid = auth.currentUser?.uid;
         const pushTok = localStorage.getItem('crave_native_push_token') || localStorage.getItem('native_expo_push_token') || win.NATIVE_PUSH_TOKEN || win.expoPushToken;
-        resetPushTokenSyncState();
+        if (options?.clearCachedPushToken) {
+          clearNativePushTokens();
+        } else {
+          resetPushTokenSyncState();
+        }
         if (currentUid && pushTok) {
           fetch('/api/save-push-token', {
             method: 'POST',
@@ -1482,6 +1505,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         localStorage.removeItem('native_google_id_token');
         localStorage.removeItem('native_oauth_token');
         localStorage.removeItem('native_expo_push_token');
+        if (options?.clearCachedPushToken) {
+          localStorage.removeItem('crave_native_push_token');
+        }
+        if (!options?.preserveAutoLogoutReason) {
+          localStorage.removeItem(AUTO_LOGOUT_REASON_KEY);
+        }
         localStorage.removeItem('crave_has_session');
         localStorage.removeItem('crave_last_uid');
         localStorage.removeItem('crave_last_email');
@@ -1501,7 +1530,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } catch (e) {
       console.warn('Notice during GIS disableAutoSelect:', e);
     }
-    await signOut(auth);
+    try {
+      await signOut(auth);
+    } finally {
+      try {
+        if (typeof window !== 'undefined') {
+          localStorage.removeItem(PENDING_AUTO_LOGOUT_KEY);
+        }
+      } catch {}
+    }
   };
 
   const deleteAccount = async () => {
@@ -1640,6 +1677,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       profile, 
       loading: contextLoading, 
       authChecking: contextAuthChecking,
+      nativeAuthBusy,
       signInWithGoogle, 
       signInWithApple,
       signInWithEmail,

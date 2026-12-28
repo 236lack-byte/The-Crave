@@ -298,6 +298,9 @@ export default function GlobalDriverListener() {
           payload.speed = deleteField();
           payload.locationUpdatedAt = deleteField();
           payload.locationUpdatedIso = deleteField();
+          payload.lastMoveLat = deleteField();
+          payload.lastMoveLng = deleteField();
+          payload.lastMovedAtIso = deleteField();
           lastBroadcastCoordRef.current = null;
         }
         await setDoc(doc(db, 'driver_locations', activeLocationDocId), payload, { merge: true });
@@ -577,13 +580,24 @@ export default function GlobalDriverListener() {
           .map((d) => ({ id: d.id, ...d.data() } as Order))
           .filter(
             (o) =>
-              (o.status === 'preparing' || o.status === 'ready_for_collection') &&
+              (
+                o.status === 'preparing' ||
+                o.status === 'ready_for_collection' ||
+                (o.status === 'out_for_delivery' && o.handoffType === 'mechanical_breakdown' && o.handoffStatus === 'searching')
+              ) &&
               !o.isCollection &&
               o.orderType !== 'collection' &&
               (!restrictToCrave || isTheCraveRestaurant(o))
           );
         if (activeOffers.length > 0) {
-          playOrderAlarm('NEW DELIVERY OFFER AVAILABLE!', '/driver', 'global-driver');
+          const hasRescue = activeOffers.some(
+            (o) => o.handoffType === 'mechanical_breakdown' && o.handoffStatus === 'searching'
+          );
+          playOrderAlarm(
+            hasRescue ? 'ROADSIDE RESCUE PICKUP OFFER AVAILABLE!' : 'NEW DELIVERY OFFER AVAILABLE!',
+            '/driver',
+            'global-driver'
+          );
         } else {
           stopOrderAlarm('global-driver');
         }

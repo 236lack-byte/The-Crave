@@ -4,11 +4,57 @@
  * and manages real-time admin alert triggers.
  */
 
+import { auth } from '../firebase';
+
 export interface PendingBannerNotificationPayload {
   bannerId: string;
   restaurantName: string;
   imageUrl?: string;
   pricePaid?: number;
+}
+
+export interface AdminSupportActivityPayload {
+  ticketId: string;
+  activityType: 'created' | 'reply' | 'updated';
+  summary?: string;
+  actorRole?: 'customer' | 'admin';
+}
+
+/**
+ * Notifies all admin accounts (junior, senior, admin, owner) via Expo Push
+ * whenever there is activity on a support ticket. Non-blocking so UI flows stay fast.
+ */
+export async function dispatchAdminSupportActivityPush(
+  payload: AdminSupportActivityPayload
+): Promise<{ success: boolean; sentCount?: number; error?: string }> {
+  try {
+    const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : '';
+    if (!idToken) {
+      return { success: false, error: 'Missing Firebase auth token' };
+    }
+
+    const response = await fetch('/api/notify-admin-support-activity', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Firebase-Auth': idToken,
+      },
+      body: JSON.stringify({
+        ...payload,
+        firebaseIdToken: idToken,
+      }),
+    });
+
+    const data = await response.json().catch(() => ({}));
+    return {
+      success: Boolean(response.ok && data?.success),
+      sentCount: typeof data?.sentCount === 'number' ? data.sentCount : 0,
+      error: data?.error,
+    };
+  } catch (err: any) {
+    console.warn('[Admin Support Push] Dispatch notice:', err?.message || err);
+    return { success: false, error: err?.message || 'Network error' };
+  }
 }
 
 /**

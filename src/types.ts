@@ -264,7 +264,9 @@ export interface Restaurant {
   weatherEmergencyLockOrders?: boolean;
   weatherEmergencyCarsOnly?: boolean;
   weatherEmergencyDelayWarning?: boolean;
+  weatherEmergencyReason?: 'weather' | 'high_volume' | 'both';
   weatherEmergencyUpdatedAt?: string;
+  outOfStockProductIds?: string[];
 }
 
 export interface RestaurantMenu {
@@ -345,6 +347,8 @@ export interface FoodProduct {
   restaurantId: string;
   order?: number;
   isActive?: boolean;
+  isOutOfStock?: boolean;
+  outOfStockUpdatedAt?: any;
   isAdultOnly?: boolean;
   createdAt?: any; // Using any for compatibility with Firestore serverTimestamp or ISO string
   updatedAt?: any;
@@ -441,9 +445,14 @@ export interface Order {
   assignmentHqReminderTargetDriverName?: string | null;
   assignmentHqReminderCheckedNoPeer?: boolean;
   assignmentAcceptedByHq?: boolean;
-  assignmentStatus?: 'pending' | 'offered' | 'accepted' | 'rejected' | 'timeout' | 'no_drivers_available';
+  assignmentStatus?: 'pending' | 'awaiting_prep_time' | 'scheduled_prep' | 'offered' | 'accepted' | 'rejected' | 'timeout' | 'no_drivers_available';
   assignmentOfferTime?: string;
   assignmentAcceptedAt?: string;
+  estimatedPrepMinutes?: number;
+  prepAcceptedAt?: string;
+  estimatedReadyAt?: string;
+  scheduledDispatchAt?: string;
+  lastEstimatedDriverEtaSeconds?: number | null;
   candidateDriversQueue?: string[];
   candidateDriversIndex?: number;
   declinedDriverIds?: string[];
@@ -469,8 +478,16 @@ export interface Order {
   driverPrefOption2?: boolean;
   driverPrefOption3?: boolean;
   batchId?: string;
+  is_batched?: boolean;
+  stackRunId?: string | null;
+  stackedFromMultiRestaurant?: boolean;
+  stackDetourKm?: number | null;
+  stackDetourMinutes?: number | null;
+  stackBearingSpreadDeg?: number | null;
   batchStatus?: 'pending' | 'ready';
   batchCreatedAt?: string;
+  batchStopOrder?: number;
+  smartBatchDismissedIds?: string[];
   appliedCommissionPercentage?: number;
   platformCommissionFee?: number;
   isPotentialBatchOrder?: boolean;
@@ -528,6 +545,43 @@ export interface Order {
   packageVerifiedAt?: string;
   packageVerifiedByDriverId?: string;
   packageVerifiedByDriverName?: string;
+
+  // Admin Unresponsive Restaurant Escalation Tracking
+  lastAdminUnresponsiveNotifiedAt?: string;
+  adminUnresponsiveAlertCount?: number;
+
+  // Mechanical Breakdown Cancel & Roadside Rescue Handoff
+  handoffStatus?: 'none' | 'searching' | 'rescue_en_route' | 'handed_over';
+  handoffType?: 'mechanical_breakdown';
+  handoffGroupId?: string;
+  handoffReason?: string;
+  handoffRequestedAt?: string;
+  handoffFromDriverId?: string;
+  handoffFromDriverName?: string;
+  handoffFromDriverPhone?: string;
+  handoffFromDriverEmail?: string;
+  handoffPickupLocation?: {
+    lat: number;
+    lng: number;
+    address: string;
+    postalCode?: string;
+    capturedAt?: string;
+  };
+  handoffDriverGoOffline?: boolean;
+  handoffNoDriverAlertSentAt?: string;
+  rescueDriverId?: string | null;
+  rescueDriverName?: string | null;
+  rescueDriverPhone?: string | null;
+  rescueDriverEmail?: string | null;
+  rescueDriverVehicleType?: VehicleType | null;
+  rescueDriverLat?: number | null;
+  rescueDriverLng?: number | null;
+  rescueEtaMinutes?: number | null;
+  rescueDistanceKm?: number | null;
+  rescueAssignedAt?: string | null;
+  handedOverAt?: string | null;
+  breakdownOriginalDriverId?: string;
+  breakdownFeeTransferredToDriverId?: string;
 }
 
 export interface OrderMessage {
@@ -660,6 +714,15 @@ export interface RestaurantRefundLedgerEntry {
 export type SupportTicketType = 'enquiry' | 'refund';
 export type SupportTicketStatus = 'open' | 'in-progress' | 'resolved' | 'rejected';
 
+export interface SupportTicketReply {
+  id: string;
+  senderRole: 'customer' | 'admin';
+  senderName: string;
+  senderEmail?: string;
+  text: string;
+  createdAt: string;
+}
+
 export interface SupportTicket {
   id: string;
   customerId: string;
@@ -681,6 +744,9 @@ export interface SupportTicket {
   };
   
   adminNotes?: string;
+  replies?: SupportTicketReply[];
+  lastActivityAt?: string;
+  lastAdminPushSignature?: string;
   createdAt: string;
   updatedAt: string;
 }

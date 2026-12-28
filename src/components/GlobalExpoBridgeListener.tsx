@@ -1,12 +1,24 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useNativeAppResume } from '../hooks/useNativeAppResume';
-import { initExpoPushTokenListeners, relinkPushTokenToUser, savePushTokenToUserAccount } from '../services/pushNotificationService';
-import { useAuth } from '../firebase';
+import {
+  initExpoPushTokenListeners,
+  relinkPushTokenToUser,
+  savePushTokenToUserAccount,
+  setActivePushRestaurantId,
+  hasConfirmedPushTokenForUser,
+  clearNativePushTokens,
+  AUTO_LOGOUT_REASON_KEY,
+  PENDING_AUTO_LOGOUT_KEY,
+  AUTO_LOGOUT_REASON_MISSING_PUSH_TOKEN,
+} from '../services/pushNotificationService';
+import { useAuth, isMobileAppWebView } from '../firebase';
 import { X } from 'lucide-react';
 
+const EXPO_TOKEN_GRACE_PERIOD_MS = 15000;
+
 export const GlobalExpoBridgeListener: React.FC = () => {
-  const { user } = useAuth();
+  const { user, profile, isOwner, logout, nativeAuthBusy } = useAuth();
   const navigate = useNavigate();
   const [showReturnBanner, setShowReturnBanner] = useState(false);
   const [isDismissed, setIsDismissed] = useState<boolean>(() => {
@@ -15,6 +27,10 @@ export const GlobalExpoBridgeListener: React.FC = () => {
     }
     return false;
   });
+
+  const armedDeadlineRef = useRef<number>(0);
+  const lastArmedKeyRef = useRef<string | null>(null);
+  const autoLogoutFiredRef = useRef<boolean>(false);
 
   const handleDismiss = () => {
     setIsDismissed(true);
@@ -32,9 +48,10 @@ export const GlobalExpoBridgeListener: React.FC = () => {
   }, []);
 
   // A native token can arrive before Firebase finishes restoring the signed-in
-  // account. Re-associate it once the user's UID/email is known so restaurant orders
+  // account. Re-associate it once the user's UID/email/restaurantId is known so restaurant orders
   // can resolve the correct account token instead of leaving it anonymous.
   useEffect(() => {
+    setActivePushRestaurantId(profile?.restaurantId || null);
     if (!user?.uid || typeof window === 'undefined') return;
     const win = window as any;
     const token = win.NATIVE_PUSH_TOKEN ||
@@ -42,15 +59,108 @@ export const GlobalExpoBridgeListener: React.FC = () => {
                   localStorage.getItem('crave_native_push_token') ||
                   localStorage.getItem('native_expo_push_token');
     if (typeof token === 'string' && token.trim()) {
-      void savePushTokenToUserAccount(token, user.uid);
+      void savePushTokenToUserAccount(token, user.uid, profile?.restaurantId || undefined);
     }
-    relinkPushTokenToUser(user);
+    relinkPushTokenToUser(user, profile?.restaurantId || undefined);
     if (win.ReactNativeWebView?.postMessage) {
       try {
         win.ReactNativeWebView.postMessage(JSON.stringify({ type: 'GET_PUSH_TOKEN' }));
+        win.ReactNativeWebView.postMessage(JSON.stringify({ type: 'REQUEST_PUSH_TOKEN' }));
       } catch {}
     }
-  }, [user?.uid, user?.email]);
+  }, [user?.uid, user?.email, profile?.restaurantId]);
+
+  const role = profile?.role;
+  const targetRoleKey = (() => {
+    if (!user?.uid) return null;
+    const isOperationalRole = Boolean(
+      isOwner ||
+      role === 'restaurant' ||
+      role === 'driver' ||
+      role === 'admin' ||
+      role === 'admin_junior' ||
+      role === 'admin_senior' ||
+      role === 'owner'
+    );
+    return isOperationalRole ? `${user.uid}:${role || (isOwner ? 'owner' : '')}` : null;
+  })();
+
+  // Start the 15-second post-sign-in grace period whenever a target operational account becomes active
+  useEffect(() => {
+    if (!targetRoleKey) {
+      lastArmedKeyRef.current = null;
+      armedDeadlineRef.current = 0;
+      autoLogoutFiredRef.current = false;
+      return;
+    }
+    if (lastArmedKeyRef.current !== targetRoleKey) {
+      lastArmedKeyRef.current = targetRoleKey;
+      armedDeadlineRef.current = Date.now() + EXPO_TOKEN_GRACE_PERIOD_MS;
+      autoLogoutFiredRef.current = false;
+    }
+  }, [targetRoleKey]);
+
+  // Inside the Expo wrapper, if a restaurant, driver, or admin account still lacks a confirmed
+  // Expo push token registration after the 15s grace period, automatically sign out on minimize/close
+  // so they can sign back in and trigger a fresh native token handshake.
+  useEffect(() => {
+    if (typeof window === 'undefined' || !user?.uid || !targetRoleKey) return;
+
+    const evaluateAndSignOutIfMissingTokens = () => {
+      if (autoLogoutFiredRef.current) return;
+      if (!isMobileAppWebView()) return;
+      if (nativeAuthBusy) return;
+      if (armedDeadlineRef.current <= 0 || Date.now() < armedDeadlineRef.current) return;
+      if (hasConfirmedPushTokenForUser(user.uid, profile?.restaurantId)) return;
+
+      autoLogoutFiredRef.current = true;
+      console.warn(
+        '[Expo Push Guard] Required Expo push token missing or failed to save; auto-signing out on minimize/close:',
+        user.email || user.uid
+      );
+
+      try {
+        localStorage.setItem(PENDING_AUTO_LOGOUT_KEY, 'true');
+        localStorage.setItem(AUTO_LOGOUT_REASON_KEY, AUTO_LOGOUT_REASON_MISSING_PUSH_TOKEN);
+        localStorage.removeItem('crave_has_session');
+        localStorage.removeItem('crave_last_uid');
+        localStorage.removeItem('crave_last_email');
+        localStorage.removeItem('crave_last_role');
+        localStorage.removeItem('crave_last_active_route');
+        localStorage.removeItem('driver_is_online');
+        localStorage.removeItem('driver_tracking_active');
+      } catch {}
+
+      clearNativePushTokens();
+      window.dispatchEvent(new CustomEvent('crave_auto_logout_triggered'));
+
+      void logout({ clearCachedPushToken: true, preserveAutoLogoutReason: true });
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        evaluateAndSignOutIfMissingTokens();
+      }
+    };
+
+    const handlePageExit = () => {
+      evaluateAndSignOutIfMissingTokens();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageExit);
+    window.addEventListener('beforeunload', handlePageExit);
+    window.addEventListener('nativeAppBackground', handlePageExit);
+    window.addEventListener('nativeAppPause', handlePageExit);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageExit);
+      window.removeEventListener('beforeunload', handlePageExit);
+      window.removeEventListener('nativeAppBackground', handlePageExit);
+      window.removeEventListener('nativeAppPause', handlePageExit);
+    };
+  }, [user?.uid, user?.email, profile?.restaurantId, targetRoleKey, nativeAuthBusy, logout]);
 
   // Detect if user logged in on external mobile browser (outside app wrapper) and trigger return to app
   useEffect(() => {
@@ -133,6 +243,16 @@ export const GlobalExpoBridgeListener: React.FC = () => {
         }
         case 'BANNER_APPROVAL':
           return '/admin?tab=banners';
+        case 'DRIVER_STUCK_ALERT':
+        case 'DRIVER_BREAKDOWN_NO_DRIVER': {
+          const targetDriverId = payload.driverId || payload.data?.driverId;
+          return targetDriverId
+            ? `/admin?tab=drivers&driverId=${encodeURIComponent(String(targetDriverId))}`
+            : '/admin?tab=drivers';
+        }
+        case 'RESCUE_DRIVER_ASSIGNED':
+        case 'RESCUE_HANDOVER_COMPLETED':
+          return '/driver';
         case 'TEAM_CHAT': {
           const chatId = payload.chatId || payload.data?.chatId;
           return chatId ? `/admin?tab=team_chat&chatId=${encodeURIComponent(chatId)}` : '/admin?tab=team_chat';
@@ -206,7 +326,11 @@ export const GlobalExpoBridgeListener: React.FC = () => {
             type === 'PROMO_BANNER' ||
             type === 'AD_BANNER' ||
             type === 'BANNER_APPROVAL' ||
-            type === 'TEAM_CHAT'
+            type === 'TEAM_CHAT' ||
+            type === 'DRIVER_STUCK_ALERT' ||
+            type === 'DRIVER_BREAKDOWN_NO_DRIVER' ||
+            type === 'RESCUE_DRIVER_ASSIGNED' ||
+            type === 'RESCUE_HANDOVER_COMPLETED'
           ) {
             handlePushNavigation(parsed);
           }

@@ -126,12 +126,19 @@
         "assignmentAcceptedByHq": { "type": "boolean" },
         "assignmentStatus": { "type": "string" },
         "assignmentOfferTime": { "type": "string" },
+        "estimatedPrepMinutes": { "type": "number" },
+        "prepAcceptedAt": { "type": "string", "format": "date-time" },
+        "estimatedReadyAt": { "type": "string", "format": "date-time" },
+        "scheduledDispatchAt": { "type": "string", "format": "date-time" },
+        "lastEstimatedDriverEtaSeconds": { "type": "number" },
         "candidateDriversQueue": { "type": "array", "items": { "type": "string" } },
         "candidateDriversIndex": { "type": "number" },
         "declinedDriverIds": { "type": "array", "items": { "type": "string" } },
         "assignmentRetryCount": { "type": "number" },
         "batchId": { "type": "string" },
         "batchStatus": { "type": "string" },
+        "batchStopOrder": { "type": "number" },
+        "smartBatchDismissedIds": { "type": "array", "items": { "type": "string" } },
         "appliedCommissionPercentage": { "type": "number" },
         "isPotentialBatchOrder": { "type": "boolean" },
         "potentialCommissionPercentage": { "type": "number" },
@@ -150,7 +157,9 @@
         "packageVerifiedByDriver": { "type": "boolean" },
         "packageVerifiedAt": { "type": "string", "format": "date-time" },
         "packageVerifiedByDriverId": { "type": "string" },
-        "packageVerifiedByDriverName": { "type": "string" }
+        "packageVerifiedByDriverName": { "type": "string" },
+        "lastAdminUnresponsiveNotifiedAt": { "type": "string", "format": "date-time" },
+        "adminUnresponsiveAlertCount": { "type": "number" }
       },
       "required": ["customerId", "items", "totalAmount", "paymentMethod", "status", "location", "createdAt", "restaurantId"]
     },
@@ -172,6 +181,8 @@
         "restaurantId": { "type": "string" },
         "order": { "type": "number" },
         "isActive": { "type": "boolean" },
+        "isOutOfStock": { "type": "boolean" },
+        "outOfStockUpdatedAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -208,7 +219,9 @@
         "weatherEmergencyLockOrders": { "type": "boolean" },
         "weatherEmergencyCarsOnly": { "type": "boolean" },
         "weatherEmergencyDelayWarning": { "type": "boolean" },
+        "weatherEmergencyReason": { "type": "string", "enum": ["weather", "high_volume", "both"] },
         "weatherEmergencyUpdatedAt": { "type": "string", "format": "date-time" },
+        "outOfStockProductIds": { "type": "array", "items": { "type": "string" } },
         "menus": {
           "type": "array",
           "items": {
@@ -312,6 +325,22 @@
           }
         },
         "adminNotes": { "type": "string" },
+        "replies": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string" },
+              "senderRole": { "type": "string", "enum": ["customer", "admin"] },
+              "senderName": { "type": "string" },
+              "senderEmail": { "type": "string" },
+              "text": { "type": "string" },
+              "createdAt": { "type": "string", "format": "date-time" }
+            }
+          }
+        },
+        "lastActivityAt": { "type": "string", "format": "date-time" },
+        "lastAdminPushSignature": { "type": "string" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -331,6 +360,7 @@
         "paystackReference": { "type": "string" },
         "reason": { "type": "string" },
         "status": { "type": "string", "enum": ["pending", "resolved"] },
+        "adminPushNotifiedAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["orderId", "restaurantId", "status", "createdAt"]

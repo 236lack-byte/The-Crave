@@ -25,9 +25,12 @@ import {
   orderBy, 
   onSnapshot,
   doc,
-  getDoc
+  getDoc,
+  updateDoc,
+  arrayUnion
 } from 'firebase/firestore';
-import { SupportTicket, SupportTicketStatus } from '../types';
+import { SupportTicket, SupportTicketStatus, SupportTicketReply } from '../types';
+import { dispatchAdminSupportActivityPush } from '../services/adminNotificationService';
 
 interface SupportPortalProps {
   onBack: () => void;
@@ -38,6 +41,9 @@ const SupportPortal: React.FC<SupportPortalProps> = ({ onBack }) => {
   const [loading, setLoading] = useState(false);
   const [success, setSuccess] = useState(false);
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
+  const [replyTexts, setReplyTexts] = useState<Record<string, string>>({});
+  const [replySendingId, setReplySendingId] = useState<string | null>(null);
+  const [replyFeedback, setReplyFeedback] = useState<{ ticketId: string; type: 'success' | 'error'; text: string } | null>(null);
   
   // Form states
   const [subject, setSubject] = useState('');
@@ -79,6 +85,7 @@ const SupportPortal: React.FC<SupportPortalProps> = ({ onBack }) => {
       const userProfileDoc = await getDoc(doc(db, 'users', auth.currentUser.uid));
       const profile = userProfileDoc.data();
 
+      const nowIso = new Date().toISOString();
       const ticketData: Omit<SupportTicket, 'id'> = {
         customerId: auth.currentUser.uid,
         customerName: profile ? `${profile.firstName} ${profile.lastName}` : auth.currentUser.displayName || 'Anonymous',
@@ -88,8 +95,9 @@ const SupportPortal: React.FC<SupportPortalProps> = ({ onBack }) => {
         subject,
         message,
         status: 'open',
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString()
+        lastActivityAt: nowIso,
+        createdAt: nowIso,
+        updatedAt: nowIso
       };
 
       if (activeTab === 'refund') {
@@ -97,7 +105,13 @@ const SupportPortal: React.FC<SupportPortalProps> = ({ onBack }) => {
         ticketData.bankDetails = bankDetails;
       }
 
-      await addDoc(collection(db, 'support_tickets'), ticketData);
+      const createdRef = await addDoc(collection(db, 'support_tickets'), ticketData);
+      void dispatchAdminSupportActivityPush({
+        ticketId: createdRef.id,
+        activityType: 'created',
+        summary: message.trim().slice(0, 100),
+        actorRole: 'customer',
+      });
       setSuccess(true);
       
       // Reset form
@@ -117,9 +131,49 @@ const SupportPortal: React.FC<SupportPortalProps> = ({ onBack }) => {
       }, 3000);
     } catch (error) {
       console.error('Error submitting ticket:', error);
-      alert('Failed to submit request. Please try again.');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleReplySubmit = async (ticket: SupportTicket) => {
+    if (!auth.currentUser || replySendingId) return;
+    const text = (replyTexts[ticket.id] || '').trim();
+    if (!text) return;
+
+    setReplySendingId(ticket.id);
+    setReplyFeedback(null);
+    try {
+      const nowIso = new Date().toISOString();
+      const newReply: SupportTicketReply = {
+        id: `rep_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        senderRole: 'customer',
+        senderName: ticket.customerName || auth.currentUser.displayName || 'Customer',
+        senderEmail: auth.currentUser.email || ticket.customerEmail || '',
+        text,
+        createdAt: nowIso,
+      };
+
+      await updateDoc(doc(db, 'support_tickets', ticket.id), {
+        replies: arrayUnion(newReply),
+        lastActivityAt: nowIso,
+        updatedAt: nowIso,
+      });
+
+      setReplyTexts((prev) => ({ ...prev, [ticket.id]: '' }));
+      setReplyFeedback({ ticketId: ticket.id, type: 'success', text: 'Reply sent to support team.' });
+
+      void dispatchAdminSupportActivityPush({
+        ticketId: ticket.id,
+        activityType: 'reply',
+        summary: text.slice(0, 100),
+        actorRole: 'customer',
+      });
+    } catch (err) {
+      console.error('Error sending support reply:', err);
+      setReplyFeedback({ ticketId: ticket.id, type: 'error', text: 'Could not send reply. Please try again.' });
+    } finally {
+      setReplySendingId(null);
     }
   };
 
@@ -218,9 +272,69 @@ const SupportPortal: React.FC<SupportPortalProps> = ({ onBack }) => {
                         <p className="text-xs text-white/60 mt-2 leading-relaxed">{ticket.message}</p>
                         
                         {ticket.adminNotes && (
-                          <div className="mt-4 p-4 bg-white/5 rounded-xl border border-white/10">
-                            <p className="text-[10px] font-bold text-primary uppercase mb-1 tracking-wider">Admin Response:</p>
-                            <p className="text-xs text-white/80 italic">"{ticket.adminNotes}"</p>
+                          <div className="mt-4 pt-3 border-t border-white/10">
+                            <p className="text-[10px] font-bold text-primary uppercase mb-1 tracking-wider">Admin Response</p>
+                            <p className="text-xs text-white/85">{ticket.adminNotes}</p>
+                          </div>
+                        )}
+
+                        {Array.isArray(ticket.replies) && ticket.replies.length > 0 && (
+                          <div className="mt-4 pt-3 border-t border-white/10 space-y-2.5">
+                            <p className="text-[10px] font-bold text-white/40 uppercase tracking-wider">Conversation</p>
+                            {ticket.replies.map((rep) => (
+                              <div
+                                key={rep.id}
+                                className={`px-3 py-2 rounded-xl border text-xs ${
+                                  rep.senderRole === 'admin'
+                                    ? 'bg-primary/10 border-primary/25 text-white'
+                                    : 'bg-white/[0.04] border-white/10 text-white/85'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2 mb-1">
+                                  <span className={`text-[10px] font-bold uppercase tracking-wider ${rep.senderRole === 'admin' ? 'text-primary' : 'text-white/60'}`}>
+                                    {rep.senderRole === 'admin' ? 'Support Team' : 'You'}
+                                  </span>
+                                  <span className="text-[10px] font-mono tabular-nums text-white/35">
+                                    {new Date(rep.createdAt).toLocaleString()}
+                                  </span>
+                                </div>
+                                <p className="leading-relaxed">{rep.text}</p>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {(ticket.status === 'open' || ticket.status === 'in-progress') && (
+                          <div className="mt-4 pt-3 border-t border-white/10">
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="text"
+                                value={replyTexts[ticket.id] || ''}
+                                onChange={(e) => setReplyTexts((prev) => ({ ...prev, [ticket.id]: e.target.value }))}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    void handleReplySubmit(ticket);
+                                  }
+                                }}
+                                placeholder="Write a follow-up message..."
+                                className="flex-1 min-w-0 bg-white/5 border border-white/10 rounded-xl px-3.5 py-2.5 min-h-[44px] text-xs text-white placeholder-white/30 focus:border-primary outline-none transition-colors"
+                              />
+                              <button
+                                type="button"
+                                disabled={replySendingId === ticket.id || !(replyTexts[ticket.id] || '').trim()}
+                                onClick={() => void handleReplySubmit(ticket)}
+                                className="px-4 min-h-[44px] bg-primary text-white rounded-xl font-bold text-xs whitespace-nowrap shrink-0 hover:opacity-90 active:scale-95 transition-all disabled:opacity-40 flex items-center gap-1.5"
+                              >
+                                <Send size={14} />
+                                <span>{replySendingId === ticket.id ? 'Sending' : 'Send'}</span>
+                              </button>
+                            </div>
+                            {replyFeedback && replyFeedback.ticketId === ticket.id && (
+                              <p className={`text-[11px] mt-1.5 font-medium ${replyFeedback.type === 'success' ? 'text-emerald-400' : 'text-red-400'}`}>
+                                {replyFeedback.text}
+                              </p>
+                            )}
                           </div>
                         )}
                       </motion.div>

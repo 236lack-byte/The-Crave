@@ -3,9 +3,10 @@ import { db, useAuth } from '../firebase';
 import { collection, query, where, onSnapshot, doc, updateDoc } from 'firebase/firestore';
 import { sendCustomerArrivalNotification, requestNotificationPermission } from '../lib/sound';
 import { Order, Restaurant } from '../types';
-import { Key, Phone, MessageSquare, ExternalLink, X, MapPin, CheckCircle2, CloudRain } from 'lucide-react';
+import { Key, Phone, MessageSquare, ExternalLink, X, MapPin, CheckCircle2, CloudRain, TriangleAlert } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useNavigate } from 'react-router-dom';
+import { getEmergencyCopy } from '../utils/emergency';
 
 const readPermanentDismissFlag = (key: string): boolean => {
   try {
@@ -201,6 +202,10 @@ export default function GlobalCustomerArrivalListener() {
 
   if (!activeArrivalModal && !activeOrderMessageBanner && isWeatherBannerVisible && weatherDelayOrder && weatherDelayRestaurant && weatherBannerKey) {
     const shortWeatherId = weatherDelayOrder.id.slice(-6).toUpperCase();
+    const emergencyCopy = getEmergencyCopy({
+      name: weatherDelayRestaurant.name || weatherDelayOrder.restaurantName,
+      weatherEmergencyReason: weatherDelayRestaurant.weatherEmergencyReason,
+    });
     const dismissWeatherBanner = (goTrack = false) => {
       writePermanentDismissFlag(weatherBannerKey);
       setDismissedWeatherAlertKey(weatherBannerKey);
@@ -217,24 +222,24 @@ export default function GlobalCustomerArrivalListener() {
           className="fixed top-4 left-1/2 -translate-x-1/2 z-[9998] w-[calc(100%-2rem)] max-w-md bg-[#121212]/95 backdrop-blur-md border-2 border-amber-500/60 rounded-2xl p-4 shadow-2xl text-white flex items-start gap-3"
         >
           <div className="w-10 h-10 rounded-xl bg-amber-500/25 border border-amber-400/40 flex items-center justify-center text-amber-300 shrink-0">
-            <CloudRain size={18} />
+            {emergencyCopy.reason === 'weather' ? <CloudRain size={18} /> : <TriangleAlert size={18} />}
           </div>
           <div className="flex-1 min-w-0">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[10px] font-black uppercase tracking-wider text-amber-300">
-                Weather Delay Alert • #{shortWeatherId}
+                {emergencyCopy.delayAlertHeader(shortWeatherId)}
               </span>
               <button
                 type="button"
                 onClick={() => dismissWeatherBanner(false)}
                 className="text-white/50 hover:text-white cursor-pointer"
-                aria-label="Close weather delay alert"
+                aria-label="Close delay alert"
               >
                 <X size={15} />
               </button>
             </div>
             <p className="text-xs text-white/90 font-medium mt-1 leading-snug">
-              {weatherDelayRestaurant.name || weatherDelayOrder.restaurantName}: Order arrivals will be delayed due to bad weather.
+              {emergencyCopy.delayCustomerShortBody}
             </p>
             <div className="mt-2.5 flex items-center gap-2">
               <button

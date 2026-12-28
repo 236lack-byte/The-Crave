@@ -1,10 +1,22 @@
 import { doc, setDoc, arrayUnion } from 'firebase/firestore';
 import { db, auth } from '../firebase';
 
+export const AUTO_LOGOUT_REASON_KEY = 'crave_auto_logout_reason';
+export const PENDING_AUTO_LOGOUT_KEY = 'crave_pending_auto_logout';
+export const AUTO_LOGOUT_REASON_MISSING_PUSH_TOKEN = 'missing_push_token';
+
 let lastSavedToken: string | null = null;
 let lastSavedUserId: string | null = null;
 let lastSavedEmail: string | null = null;
 let lastSavedRestaurantId: string | null = null;
+let currentActiveRestaurantId: string | null = null;
+
+// Tracks confirmed backend persistence during the active session
+let lastConfirmedToken: string | null = null;
+let lastConfirmedUserId: string | null = null;
+let lastConfirmedRestaurantId: string | null = null;
+let inFlightSaveKey: string | null = null;
+let lastFailedSaveAtMs = 0;
 
 const EXPO_TOKEN_REGEX = /^(ExponentPushToken|ExpoPushToken)\[[^\]]+\]$/;
 
@@ -12,28 +24,99 @@ export function isValidExpoPushToken(token: unknown): token is string {
   return typeof token === 'string' && EXPO_TOKEN_REGEX.test(token.trim());
 }
 
+export function getActiveExpoPushToken(): string | null {
+  if (typeof window === 'undefined') return null;
+  const win = window as any;
+  const candidates = [
+    win.NATIVE_PUSH_TOKEN,
+    win.expoPushToken,
+    (() => {
+      try {
+        return localStorage.getItem('crave_native_push_token');
+      } catch {
+        return null;
+      }
+    })(),
+    (() => {
+      try {
+        return localStorage.getItem('native_expo_push_token');
+      } catch {
+        return null;
+      }
+    })(),
+  ];
+
+  for (const candidate of candidates) {
+    if (isValidExpoPushToken(candidate)) {
+      return candidate.trim();
+    }
+  }
+  return null;
+}
+
+export function hasConfirmedPushTokenForUser(userId?: string | null, restaurantId?: string | null): boolean {
+  if (!userId) return false;
+  const activeToken = getActiveExpoPushToken();
+  if (!activeToken) return false;
+  if (lastConfirmedToken !== activeToken) return false;
+  if (lastConfirmedUserId !== userId) return false;
+  const cleanRestId = typeof restaurantId === 'string' && restaurantId.trim() ? restaurantId.trim() : null;
+  if (cleanRestId && lastConfirmedRestaurantId !== cleanRestId) return false;
+  return true;
+}
+
+export function setActivePushRestaurantId(restaurantId?: string | null) {
+  currentActiveRestaurantId = typeof restaurantId === 'string' && restaurantId.trim()
+    ? restaurantId.trim()
+    : null;
+}
+
 export function resetPushTokenSyncState() {
   lastSavedToken = null;
   lastSavedUserId = null;
   lastSavedEmail = null;
   lastSavedRestaurantId = null;
+  currentActiveRestaurantId = null;
+  lastConfirmedToken = null;
+  lastConfirmedUserId = null;
+  lastConfirmedRestaurantId = null;
+  inFlightSaveKey = null;
+  lastFailedSaveAtMs = 0;
+}
+
+export function clearNativePushTokens() {
+  resetPushTokenSyncState();
+  if (typeof window !== 'undefined') {
+    const win = window as any;
+    try {
+      delete win.NATIVE_PUSH_TOKEN;
+      delete win.expoPushToken;
+    } catch {
+      win.NATIVE_PUSH_TOKEN = undefined;
+      win.expoPushToken = undefined;
+    }
+    try {
+      localStorage.removeItem('crave_native_push_token');
+      localStorage.removeItem('native_expo_push_token');
+    } catch {}
+  }
 }
 
 /**
  * Registers an Expo Push Token with the backend database and updates the user's Firestore document.
  */
-export async function savePushTokenToUserAccount(token: string, userId?: string, restaurantId?: string) {
-  if (!token || typeof token !== 'string' || !token.trim()) return;
+export async function savePushTokenToUserAccount(token: string, userId?: string, restaurantId?: string): Promise<boolean> {
+  if (!token || typeof token !== 'string' || !token.trim()) return false;
 
   const trimmedToken = token.trim();
   if (!EXPO_TOKEN_REGEX.test(trimmedToken)) {
     console.warn('[Expo Push] Ignoring non-Expo push token string:', trimmedToken.slice(0, 30));
-    return;
+    return false;
   }
 
   const activeUserId = userId || auth.currentUser?.uid || null;
   const activeEmail = auth.currentUser?.email ? auth.currentUser.email.trim().toLowerCase() : null;
-  const activeRestaurantId = restaurantId?.trim() || null;
+  const activeRestaurantId = restaurantId?.trim() || currentActiveRestaurantId || null;
 
   // Persist locally so we never lose it if user logs in later
   try {
@@ -50,8 +133,19 @@ export async function savePushTokenToUserAccount(token: string, userId?: string,
     lastSavedEmail === activeEmail &&
     (!activeRestaurantId || lastSavedRestaurantId === activeRestaurantId)
   ) {
-    return;
+    return Boolean(
+      activeUserId &&
+      lastConfirmedToken === trimmedToken &&
+      lastConfirmedUserId === activeUserId &&
+      (!activeRestaurantId || lastConfirmedRestaurantId === activeRestaurantId)
+    );
   }
+
+  const saveKey = `${trimmedToken}|${activeUserId || 'anon'}|${activeRestaurantId || ''}`;
+  if (inFlightSaveKey === saveKey) {
+    return false;
+  }
+  inFlightSaveKey = saveKey;
 
   console.log('[Expo Push] Registering push token:', trimmedToken, 'userId:', activeUserId || 'anonymous');
 
@@ -100,9 +194,22 @@ export async function savePushTokenToUserAccount(token: string, userId?: string,
       lastSavedUserId = activeUserId;
       lastSavedEmail = activeEmail;
       if (activeRestaurantId) lastSavedRestaurantId = activeRestaurantId;
+      if (activeUserId) {
+        lastConfirmedToken = trimmedToken;
+        lastConfirmedUserId = activeUserId;
+        lastConfirmedRestaurantId = activeRestaurantId;
+      }
+      lastFailedSaveAtMs = 0;
+    } else {
+      lastFailedSaveAtMs = Date.now();
     }
   } catch (error) {
+    lastFailedSaveAtMs = Date.now();
     console.error('[Expo Push] Error saving push token to backend API:', error);
+  } finally {
+    if (inFlightSaveKey === saveKey) {
+      inFlightSaveKey = null;
+    }
   }
 
   // 2. Direct Firestore account update if user is signed in
@@ -119,6 +226,8 @@ export async function savePushTokenToUserAccount(token: string, userId?: string,
       console.warn('[Expo Push] Non-fatal user document push token sync notice:', fsErr);
     }
   }
+
+  return backendSaved;
 }
 
 /**
@@ -350,11 +459,35 @@ export function initExpoPushTokenListeners() {
   document.addEventListener('message' as any, handleMessage as any);
 
   // Periodically re-check for late window.NATIVE_PUSH_TOKEN / expoPushToken injection or post-boot login
+  let lastBridgeRequestMs = 0;
   const interval = setInterval(() => {
     const activeToken = (win.NATIVE_PUSH_TOKEN || win.expoPushToken || '').trim();
+    const validToken = isValidExpoPushToken(activeToken) ? activeToken : '';
     const currentUid = auth.currentUser?.uid || null;
-    if (activeToken && (activeToken !== lastSavedToken || currentUid !== lastSavedUserId)) {
-      void savePushTokenToUserAccount(activeToken, currentUid || undefined);
+    if (!validToken && currentUid && win.ReactNativeWebView?.postMessage) {
+      const now = Date.now();
+      if (now - lastBridgeRequestMs >= 5000) {
+        lastBridgeRequestMs = now;
+        try {
+          win.ReactNativeWebView.postMessage(JSON.stringify({ type: 'GET_PUSH_TOKEN' }));
+          win.ReactNativeWebView.postMessage(JSON.stringify({ type: 'REQUEST_PUSH_TOKEN' }));
+        } catch {}
+      }
+      return;
+    }
+    if (
+      validToken &&
+      (
+        validToken !== lastSavedToken ||
+        currentUid !== lastSavedUserId ||
+        (currentActiveRestaurantId && currentActiveRestaurantId !== lastSavedRestaurantId) ||
+        (currentUid && !hasConfirmedPushTokenForUser(currentUid, currentActiveRestaurantId))
+      )
+    ) {
+      if (lastFailedSaveAtMs && Date.now() - lastFailedSaveAtMs < 4000) {
+        return;
+      }
+      void savePushTokenToUserAccount(validToken, currentUid || undefined, currentActiveRestaurantId || undefined);
     }
   }, 2000);
 

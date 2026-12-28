@@ -22,7 +22,7 @@ export function toISODate(val: any): string | null {
   return d ? d.toISOString().split('T')[0] : null;
 }
 
-import type { OperatingHours, OperatingSchedule, Restaurant, RestaurantMenu } from '../types';
+import type { FoodProduct, OperatingHours, OperatingSchedule, Restaurant, RestaurantMenu } from '../types';
 
 export const DEFAULT_OPERATING_SCHEDULE: OperatingSchedule = {
   monday: { open: '08:00', close: '22:00', isClosed: false },
@@ -635,4 +635,17 @@ export function isMenuPageAvailable(
 ): boolean {
   return getMenuPageAvailability(menu, nowDate).isAvailable;
 }
+
+export function isProductOutOfStock(
+  product?: Pick<FoodProduct, 'id' | 'isOutOfStock'> | null,
+  restaurant?: Pick<Restaurant, 'id' | 'outOfStockProductIds'> | null
+): boolean {
+  if (!product) return false;
+  if (product.isOutOfStock) return true;
+  if (restaurant?.id && Array.isArray(restaurant.outOfStockProductIds) && product.id) {
+    return restaurant.outOfStockProductIds.includes(product.id);
+  }
+  return false;
+}
+
 

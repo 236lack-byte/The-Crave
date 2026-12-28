@@ -47,10 +47,10 @@ export const IN_HOUSE_DELIVERY_FEE_THRESHOLD = 10; // R10 threshold above which 
 export const BATCHED_DRIVER_BASE_FEE = 20; // Drivers earn R20 base fee per order on batched runs; remaining base fee (e.g. R5) goes to Platform
 
 export function isOrderBatched(
-  order: Partial<Order> & { is_batched?: boolean },
+  order: Partial<Order> & { is_batched?: boolean; stackRunId?: string | null },
   runOrdersCount: number = 1
 ): boolean {
-  return Boolean(order?.is_batched === true || order?.batchId || runOrdersCount > 1);
+  return Boolean(order?.is_batched === true || order?.batchId || order?.stackRunId || runOrdersCount > 1);
 }
 
 /**
@@ -310,6 +310,7 @@ export function calculateProgressiveDistanceExtraFee(distanceKm: number, basePer
 export function calculateOrderDeliveryEarningsFromPricing(
   order: Pick<Order, 'osmDistance' | 'deliveryFee' | 'pickupLocation' | 'location'> & {
     batchId?: string | null;
+    stackRunId?: string | null;
     is_batched?: boolean;
   },
   pricingOrPerKm?: number | DeliveryPricingConfig,
@@ -561,12 +562,13 @@ export function groupDriverOrders(
   const singleOrders: Order[] = [];
 
   for (const order of driverOrders) {
-    const isBatched = !!order.batchId || (order as any).is_batched === true;
-    if (isBatched && order.batchId) {
-      if (!batchedGroups[order.batchId]) {
-        batchedGroups[order.batchId] = [];
+    const groupKey = order.batchId || order.stackRunId || '';
+    const isBatched = Boolean(groupKey || (order as any).is_batched === true);
+    if (isBatched && groupKey) {
+      if (!batchedGroups[groupKey]) {
+        batchedGroups[groupKey] = [];
       }
-      batchedGroups[order.batchId].push(order);
+      batchedGroups[groupKey].push(order);
     } else {
       singleOrders.push(order);
     }

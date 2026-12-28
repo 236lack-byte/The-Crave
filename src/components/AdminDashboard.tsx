@@ -1,13 +1,13 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useAuth, db, handleFirestoreError, OperationType, isSystemOwnerEmail } from '../firebase';
-import { collection, query, onSnapshot, doc, updateDoc, deleteDoc, orderBy, addDoc, setDoc, getDoc, getDocs, where } from 'firebase/firestore';
-import { Order, UserProfile, UserRole, DriverPayoutMode, FoodProduct, AuthorizedUser, BusinessSettings, BankDetails, SupportTicket, SupportTicketStatus, Restaurant, CancellationAlert, DuplicatePaymentAlert, RestaurantRefundLedgerEntry, CuisineOption, TeamChat, TransportRentalContractor, TransportRentalPayment, TransportRentalVehicleType, MenuExtraGroup, MenuPopUpExtra, DriverHq } from '../types';
+import { collection, query, onSnapshot, doc, updateDoc, deleteDoc, orderBy, addDoc, setDoc, getDoc, getDocs, where, arrayUnion } from 'firebase/firestore';
+import { Order, UserProfile, UserRole, DriverPayoutMode, FoodProduct, AuthorizedUser, BusinessSettings, BankDetails, SupportTicket, SupportTicketStatus, SupportTicketReply, Restaurant, CancellationAlert, DuplicatePaymentAlert, RestaurantRefundLedgerEntry, CuisineOption, TeamChat, TransportRentalContractor, TransportRentalPayment, TransportRentalVehicleType, MenuExtraGroup, MenuPopUpExtra, DriverHq } from '../types';
 import { sendOrderReceipt } from '../services/emailService';
 import { formatCurrency, cn, getDistance, toDate, toISODate, isRestaurantOpen, calculateCommissionFeeAmount, calculatePriceWithCommission, getEffectiveCommissionPercentage, getExtraPricingWithTenPercentFee } from '../lib/utils';
 import { calculateDriverDue, calculateNetInHouseDeliveryPayout, calculateProgressiveDistanceExtraFee, calculateOrderPaystackFeeSplit, resolveEffectiveDeliveryRates, DeliveryPricingConfig, buildDriverPayoutCycles, getOrderDeliveryTimestampMs, getPayoutCycleForTimestamp, isRealPlatformDeliveredOrder, filterOrdersByPayoutCycle, DriverPayoutCycle } from '../lib/payouts';
 import { completeOrderDeliveryWithCodSettlement } from '../utils/codSettlement';
-import { Truck, CheckCircle, Clock, MapPin, Phone, Users, Package, Settings, Search, ArrowLeft, ArrowRight, CreditCard, Navigation, User, Plus, Trash2, Edit2, Save, X, ShieldCheck, ShieldAlert, Key, Landmark, Bell, Volume2, MessageCircle, Loader2, Maximize2, ChevronDown, ChevronLeft, ChevronRight, Calendar, RotateCcw, BarChart3, HelpCircle, RefreshCw, Mail, Store, Upload, TriangleAlert, ImagePlus, Utensils, ExternalLink, Check, AlertCircle, Car, Building, FileText, Folder, Crown, Download, Sparkles, Server, Bike, ShoppingBag, LocateFixed, Eye, EyeOff, Gift } from 'lucide-react';
+import { Truck, CheckCircle, Clock, MapPin, Phone, Users, Package, Settings, Search, ArrowLeft, ArrowRight, CreditCard, Navigation, User, Plus, Trash2, Edit2, Save, X, ShieldCheck, ShieldAlert, Key, Landmark, Bell, Volume2, MessageCircle, Loader2, Maximize2, ChevronDown, ChevronLeft, ChevronRight, Calendar, RotateCcw, BarChart3, HelpCircle, RefreshCw, Mail, Store, Upload, TriangleAlert, ImagePlus, Utensils, ExternalLink, Check, AlertCircle, Car, Building, FileText, Folder, Crown, Download, Sparkles, Server, Bike, ShoppingBag, LocateFixed, Eye, EyeOff, Gift, Send } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import logo from '../assets/images/the_crave_logo_1779111721398.png';
 import { ADMIN_BUSINESS_PLAN, generatePdfDocument, generateDocxBusinessPlan } from '../utils/documentGenerator';
@@ -41,7 +41,7 @@ import {
 } from '../utils/ownerContractDriveArchive';
 import { useNativeStatusBarPadding } from '../hooks/useNativeStatusBarPadding';
 import { compressImage, compressExistingFirestoreImages } from '../utils/imageCompressor';
-import { requestAdminPushNotificationPermission, playAdminAlertSound, notifyCustomersInRestaurantRadiusForApprovedBanner, notifyNearbyCustomersForApprovedBanner } from '../services/adminNotificationService';
+import { requestAdminPushNotificationPermission, playAdminAlertSound, notifyCustomersInRestaurantRadiusForApprovedBanner, notifyNearbyCustomersForApprovedBanner, dispatchAdminSupportActivityPush } from '../services/adminNotificationService';
 import { DEFAULT_ADMIN_DRIVE_FOLDER_ID, DEFAULT_ADMIN_DRIVE_FOLDER_URL, VISIBILITY_PERIMETER_OPTIONS, normalizeVisibilityPerimeterSelectValue } from '../constants';
 
 // Default built-in cuisines representation for matching defaults
@@ -202,26 +202,289 @@ const createCustomerDropoffIcon = (customerName: string) => {
   });
 };
 
-// Component to dynamically update map view
-function ChangeView({ center, zoom }: { center: [number, number], zoom: number }) {
+function isValidLatLngPair(pt: [number, number] | null | undefined): pt is [number, number] {
+  return Boolean(
+    pt &&
+      Array.isArray(pt) &&
+      typeof pt[0] === 'number' &&
+      typeof pt[1] === 'number' &&
+      Number.isFinite(pt[0]) &&
+      Number.isFinite(pt[1])
+  );
+}
+
+// Viewport controller that preserves user zoom, pans to live GPS while following,
+// pauses auto-follow on manual drag/pan, and exposes imperative re-center & fit actions.
+function OwnerMapViewportController({
+  center,
+  defaultZoom,
+  subjectKey,
+  isFollowing = true,
+  onFollowChange,
+  recenterSeq = 0,
+  recenterMode = 'follow',
+  fitSeq = 0,
+  fitPoints = null,
+  fitOnInitial = false,
+  onZoomChange
+}: {
+  center: [number, number] | null;
+  defaultZoom: number;
+  subjectKey: string;
+  isFollowing?: boolean;
+  onFollowChange?: (following: boolean) => void;
+  recenterSeq?: number;
+  recenterMode?: 'follow' | 'fit';
+  fitSeq?: number;
+  fitPoints?: [number, number][] | null;
+  fitOnInitial?: boolean;
+  onZoomChange?: (zoom: number) => void;
+}) {
   const map = useMap();
+  const initializedSubjectRef = useRef<string | null>(null);
+  const lastCenteredRef = useRef<[number, number] | null>(null);
+  const lastRecenterSeqRef = useRef(0);
+  const lastFitSeqRef = useRef(0);
+  const isFollowingRef = useRef(isFollowing);
+  const onFollowChangeRef = useRef(onFollowChange);
+  const onZoomChangeRef = useRef(onZoomChange);
+
   useEffect(() => {
-    if (center && typeof center[0] === 'number' && typeof center[1] === 'number' && !isNaN(center[0]) && !isNaN(center[1])) {
-      map.setView(center, zoom);
+    isFollowingRef.current = isFollowing;
+  }, [isFollowing]);
+
+  useEffect(() => {
+    onFollowChangeRef.current = onFollowChange;
+  }, [onFollowChange]);
+
+  useEffect(() => {
+    onZoomChangeRef.current = onZoomChange;
+  }, [onZoomChange]);
+
+  useEffect(() => {
+    const t1 = window.setTimeout(() => { try { map.invalidateSize({ animate: false }); } catch {} }, 60);
+    const t2 = window.setTimeout(() => { try { map.invalidateSize({ animate: false }); } catch {} }, 220);
+    const t3 = window.setTimeout(() => { try { map.invalidateSize({ animate: false }); } catch {} }, 450);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+      window.clearTimeout(t3);
+    };
+  }, [map, subjectKey]);
+
+  useEffect(() => {
+    const handleDragStart = () => {
+      if (isFollowingRef.current) {
+        isFollowingRef.current = false;
+        onFollowChangeRef.current?.(false);
+      }
+    };
+    const handleZoomEnd = () => {
+      try {
+        onZoomChangeRef.current?.(Math.round(map.getZoom() * 10) / 10);
+      } catch {}
+    };
+
+    map.on('dragstart', handleDragStart);
+    map.on('zoomend', handleZoomEnd);
+    return () => {
+      map.off('dragstart', handleDragStart);
+      map.off('zoomend', handleZoomEnd);
+    };
+  }, [map]);
+
+  // Center once per subjectKey, then only pan (preserving current zoom) while following
+  useEffect(() => {
+    const validFitPts = (fitPoints || []).filter(isValidLatLngPair);
+
+    if (initializedSubjectRef.current !== subjectKey) {
+      if (fitOnInitial && validFitPts.length >= 2) {
+        const bounds = L.latLngBounds(validFitPts);
+        if (bounds.isValid()) {
+          initializedSubjectRef.current = subjectKey;
+          map.fitBounds(bounds, { padding: [48, 48], maxZoom: Math.max(defaultZoom, 15), animate: false });
+          lastCenteredRef.current = isValidLatLngPair(center) ? [center[0], center[1]] : null;
+          onZoomChangeRef.current?.(Math.round(map.getZoom() * 10) / 10);
+          return;
+        }
+      }
+      if (isValidLatLngPair(center)) {
+        initializedSubjectRef.current = subjectKey;
+        lastCenteredRef.current = [center[0], center[1]];
+        map.setView(center, defaultZoom, { animate: false });
+        onZoomChangeRef.current?.(defaultZoom);
+      }
+      return;
     }
-  }, [center?.[0], center?.[1], zoom, map]);
+
+    if (!isFollowing || !isValidLatLngPair(center)) {
+      return;
+    }
+
+    const prev = lastCenteredRef.current;
+    const moved =
+      !prev ||
+      Math.abs(center[0] - prev[0]) > 0.000005 ||
+      Math.abs(center[1] - prev[1]) > 0.000005;
+
+    if (moved) {
+      lastCenteredRef.current = [center[0], center[1]];
+      map.panTo(center, { animate: true });
+    }
+  }, [center?.[0], center?.[1], defaultZoom, subjectKey, isFollowing, fitOnInitial, fitPoints, map]);
+
+  // Explicit user Re-center trigger (preserves current zoom on follow mode)
+  useEffect(() => {
+    if (recenterSeq <= 0 || recenterSeq === lastRecenterSeqRef.current) return;
+    lastRecenterSeqRef.current = recenterSeq;
+
+    if (recenterMode === 'fit') {
+      const validFitPts = (fitPoints || []).filter(isValidLatLngPair);
+      if (validFitPts.length >= 2) {
+        const bounds = L.latLngBounds(validFitPts);
+        if (bounds.isValid()) {
+          map.fitBounds(bounds, { padding: [48, 48], maxZoom: Math.max(defaultZoom, 15), animate: true });
+          return;
+        }
+      }
+      const fallback = validFitPts[0] || (isValidLatLngPair(center) ? center : null);
+      if (fallback) {
+        map.panTo(fallback, { animate: true });
+      }
+      return;
+    }
+
+    if (isValidLatLngPair(center)) {
+      isFollowingRef.current = true;
+      lastCenteredRef.current = [center[0], center[1]];
+      map.panTo(center, { animate: true });
+    }
+  }, [recenterSeq, recenterMode, center, fitPoints, defaultZoom, map]);
+
+  // Explicit user Fit Route trigger (frames all stops without resetting later unless clicked again)
+  useEffect(() => {
+    if (fitSeq <= 0 || fitSeq === lastFitSeqRef.current) return;
+    lastFitSeqRef.current = fitSeq;
+
+    const validFitPts = (fitPoints || []).filter(isValidLatLngPair);
+    if (validFitPts.length === 0) return;
+
+    isFollowingRef.current = false;
+    onFollowChangeRef.current?.(false);
+
+    if (validFitPts.length === 1) {
+      map.panTo(validFitPts[0], { animate: true });
+      return;
+    }
+
+    const bounds = L.latLngBounds(validFitPts);
+    if (bounds.isValid()) {
+      map.fitBounds(bounds, { padding: [48, 48], maxZoom: 16, animate: true });
+    }
+  }, [fitSeq, fitPoints, map]);
+
   return null;
+}
+
+function MapRecenterControl({
+  mode = 'follow',
+  isFollowing = true,
+  onRecenter,
+  onFitRoute,
+  showFitRoute = false,
+  compact = false
+}: {
+  mode?: 'follow' | 'fit';
+  isFollowing?: boolean;
+  onRecenter: () => void;
+  onFitRoute?: () => void;
+  showFitRoute?: boolean;
+  compact?: boolean;
+}) {
+  const stopMapPropagation = (e: React.SyntheticEvent) => {
+    e.stopPropagation();
+  };
+
+  return (
+    <div
+      onMouseDown={stopMapPropagation}
+      onTouchStart={stopMapPropagation}
+      onDoubleClick={stopMapPropagation}
+      onWheel={stopMapPropagation}
+      className={cn(
+        "absolute z-[1000] flex items-center gap-1 bg-stone-950/90 backdrop-blur-md border border-white/15 rounded-xl p-1 shadow-xl",
+        compact ? "top-2.5 right-2.5" : "top-3.5 right-3.5"
+      )}
+    >
+      {showFitRoute && onFitRoute && (
+        <button
+          type="button"
+          onClick={onFitRoute}
+          className={cn(
+            "whitespace-nowrap shrink-0 flex items-center gap-1.5 rounded-lg font-bold text-white/85 hover:text-white hover:bg-white/10 transition-colors cursor-pointer",
+            compact ? "min-h-[32px] px-2.5 text-[11px]" : "min-h-[38px] px-3 text-xs"
+          )}
+          title="Fit driver and all active stops in view"
+        >
+          <Maximize2 size={compact ? 12 : 14} />
+          <span>Fit Route</span>
+        </button>
+      )}
+      <button
+        type="button"
+        onClick={onRecenter}
+        className={cn(
+          "whitespace-nowrap shrink-0 flex items-center gap-1.5 rounded-lg font-bold transition-colors cursor-pointer",
+          compact ? "min-h-[32px] px-2.5 text-[11px]" : "min-h-[38px] px-3 text-xs",
+          mode === 'follow' && !isFollowing
+            ? "bg-primary text-white hover:bg-primary/90 shadow-sm"
+            : "text-white hover:bg-white/10"
+        )}
+        title={
+          mode === 'fit'
+            ? "Re-center map on all active markers"
+            : isFollowing
+            ? "Following driver GPS (zoom preserved)"
+            : "Resume following driver GPS at your current zoom"
+        }
+      >
+        <LocateFixed
+          size={compact ? 13 : 15}
+          className={cn(mode === 'follow' && isFollowing ? "text-emerald-400" : "text-white")}
+        />
+        <span>
+          {mode === 'fit'
+            ? 'Re-center'
+            : isFollowing
+            ? compact
+              ? 'Following'
+              : 'Following · Re-center'
+            : 'Re-center'}
+        </span>
+      </button>
+    </div>
+  );
 }
 
 interface DriverLocation {
   driverId: string;
   driverName: string;
+  driverPhone?: string;
+  driverEmail?: string;
+  vehicleType?: string;
+  isInHouseDriver?: boolean;
+  inHouseRestaurantId?: string;
   lat: number;
   lng: number;
   heading: number;
   speed: number;
   status: 'online' | 'offline';
   lastUpdated: any;
+  lastMovedAtIso?: string;
+  lastPingIso?: string;
+  lastStuckAlertSentAt?: string;
+  lastStuckAlertReason?: string;
+  lastStuckOrderIds?: string[];
 }
 
 interface PaystackBankOption {
@@ -1064,6 +1327,7 @@ export default function AdminDashboard() {
 
   // Driver Payouts State & Reset Logic
   const [expandedDriverId, setExpandedDriverId] = useState<string | null>(null);
+  const [focusedDriverId, setFocusedDriverId] = useState<string | null>(null);
   const [resettingDriverId, setResettingDriverId] = useState<string | null>(null);
   const [selectedDriverCycleId, setSelectedDriverCycleId] = useState<string>('current');
   const [driverCycleNowMs, setDriverCycleNowMs] = useState<number>(() => Date.now());
@@ -1096,6 +1360,8 @@ export default function AdminDashboard() {
     const params = new URLSearchParams(location.search);
     const tabParam = params.get('tab');
     const chatIdParam = params.get('chatId');
+    const orderIdParam = params.get('orderId');
+    const driverIdParam = params.get('driverId');
     if (tabParam === 'ad_approvals' || tabParam === 'banners') {
       setActiveTab('ad_approvals');
     } else if (tabParam === 'team_chat') {
@@ -1103,10 +1369,43 @@ export default function AdminDashboard() {
       if (chatIdParam) {
         setDeepLinkChatId(chatIdParam);
       }
+    } else if (tabParam === 'support') {
+      setActiveTab('support');
+    } else if (tabParam === 'drivers') {
+      setActiveTab('drivers');
+      if (driverIdParam) {
+        setFocusedDriverId(driverIdParam);
+        setExpandedDriverId(driverIdParam);
+        setDriverSearchQuery('');
+      }
+    } else if (tabParam === 'orders') {
+      setActiveTab('orders');
+      if (orderIdParam) {
+        setExpandedOrderId(orderIdParam);
+        const matched = orders.find((o) => o.id === orderIdParam);
+        if (matched && ['delivered', 'cancelled'].includes(String(matched.status || '').toLowerCase())) {
+          setOrdersTab('history');
+        } else {
+          setOrdersTab('active');
+        }
+      }
     } else if (tabParam === 'accounting' && (isAdminSenior || isAccountant)) {
       setActiveTab('accounting');
     }
-  }, [location.search, isAdminSenior, isAccountant]);
+  }, [location.search, isAdminSenior, isAccountant, orders]);
+
+  useEffect(() => {
+    if (activeTab !== 'drivers' || !focusedDriverId) return;
+    const timer = window.setTimeout(() => {
+      const target =
+        document.getElementById(`admin-driver-card-${focusedDriverId}`) ||
+        document.getElementById('admin-focused-driver-banner');
+      if (target) {
+        target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [activeTab, focusedDriverId]);
 
   // Keep pure accountant role scoped to Team Chat and Accounting & Google Sheets
   useEffect(() => {
@@ -1176,11 +1475,29 @@ export default function AdminDashboard() {
   const [fullscreenMap, setFullscreenMap] = useState<'driver' | 'postal' | 'tracking' | null>(null);
   const [selectedMapStyle, setSelectedMapStyle] = useState<MapStylePreset>(() => getMapTileConfig().stylePreset);
   const [activeDriverId, setActiveDriverId] = useState<string | null>(null);
+  const [fullscreenMapFollowing, setFullscreenMapFollowing] = useState(true);
+  const [fullscreenRecenterSeq, setFullscreenRecenterSeq] = useState(0);
+  const [fullscreenFitSeq, setFullscreenFitSeq] = useState(0);
   const [customerSearch, setCustomerSearch] = useState('');
   const [orderSearch, setOrderSearch] = useState('');
   const [driverSearchQuery, setDriverSearchQuery] = useState('');
   const [inlineMapDriverId, setInlineMapDriverId] = useState<string | null>(null);
+  const [inlineMapFollowing, setInlineMapFollowing] = useState(true);
+  const [inlineRecenterSeq, setInlineRecenterSeq] = useState(0);
+  const [inlineFitSeq, setInlineFitSeq] = useState(0);
   const [isMounted, setIsMounted] = useState(false);
+
+  useEffect(() => {
+    setFullscreenMapFollowing(true);
+    setFullscreenRecenterSeq(0);
+    setFullscreenFitSeq(0);
+  }, [fullscreenMap, activeDriverId]);
+
+  useEffect(() => {
+    setInlineMapFollowing(true);
+    setInlineRecenterSeq(0);
+    setInlineFitSeq(0);
+  }, [inlineMapDriverId]);
 
   useEffect(() => {
     setIsMounted(true);
@@ -3036,6 +3353,11 @@ export default function AdminDashboard() {
                       <Truck className="text-primary" />
                       Live Driver Tracking: {driverLocations.find(d => d.driverId === activeDriverId)?.driverName}
                     </>
+                  ) : fullscreenMap === 'tracking' ? (
+                    <>
+                      <Navigation className="text-primary" />
+                      Precision Order &amp; Alert Tracking
+                    </>
                   ) : (
                     <>
                       <MapPin className="text-primary" />
@@ -3044,7 +3366,11 @@ export default function AdminDashboard() {
                   )}
                 </h2>
                 <p className="text-white/50 text-xs font-bold uppercase tracking-widest mt-1">
-                  {fullscreenMap === 'driver' ? 'Real-time GPS Monitoring' : 'Geographical Customer Distribution'}
+                  {fullscreenMap === 'driver'
+                    ? 'Real-time GPS Monitoring · Zoom stays locked until Re-center'
+                    : fullscreenMap === 'tracking'
+                    ? 'Active Orders & Flagged Locations'
+                    : 'Geographical Customer Distribution'}
                 </p>
               </div>
               <div className="flex items-center gap-3">
@@ -3100,218 +3426,310 @@ export default function AdminDashboard() {
                       o.status !== 'delivered' && o.status !== 'cancelled'
                     );
 
+                    const driverFitPoints: [number, number][] = [[loc.lat, loc.lng]];
+                    driverActiveOrders.forEach(ord => {
+                      const rest = restaurants.find(r =>
+                        r.id === ord.restaurantId ||
+                        (r.name && ord.restaurantName && r.name.toLowerCase() === ord.restaurantName.toLowerCase())
+                      );
+                      if (rest && typeof rest.lat === 'number' && typeof rest.lng === 'number' && !isNaN(rest.lat) && !isNaN(rest.lng)) {
+                        driverFitPoints.push([rest.lat, rest.lng]);
+                      }
+                      if (ord.location && typeof ord.location.lat === 'number' && typeof ord.location.lng === 'number' && !isNaN(ord.location.lat) && !isNaN(ord.location.lng)) {
+                        driverFitPoints.push([ord.location.lat, ord.location.lng]);
+                      }
+                    });
+
                     return (
-                      <MapContainer 
-                        center={[loc.lat, loc.lng]} 
-                        zoom={14} 
-                        style={{ height: '100%', width: '100%' }}
-                      >
-                        <TileLayer 
-                          url={getMapTileConfig(selectedMapStyle).url}
-                          attribution={getMapTileConfig(selectedMapStyle).attribution}
-                          maxZoom={19}
+                      <div className="relative h-full w-full">
+                        <MapRecenterControl
+                          mode="follow"
+                          isFollowing={fullscreenMapFollowing}
+                          showFitRoute={driverFitPoints.length > 1}
+                          onRecenter={() => {
+                            setFullscreenMapFollowing(true);
+                            setFullscreenRecenterSeq(s => s + 1);
+                          }}
+                          onFitRoute={() => {
+                            setFullscreenMapFollowing(false);
+                            setFullscreenFitSeq(s => s + 1);
+                          }}
                         />
-                        <ChangeView center={[loc.lat, loc.lng]} zoom={14} />
 
-                        {/* Driver Location Marker */}
-                        <Marker position={[loc.lat, loc.lng]} icon={createDriverTrackingMarkerIcon(loc.driverName, loc.speed)}>
-                          <Popup>
-                            <div className="p-2.5 font-sans text-stone-900 min-w-[170px]">
-                              <div className="text-xs font-black uppercase text-stone-950 flex items-center gap-1.5">
-                                <span>🚚</span> {loc.driverName}
-                              </div>
-                              <div className="text-[10px] text-stone-500 font-bold uppercase mt-1">
-                                Status: <span className={loc.status === 'online' ? 'text-emerald-600 font-extrabold' : 'text-stone-400'}>{loc.status}</span>
-                              </div>
-                              {loc.speed > 0 && (
-                                <div className="text-[10px] text-stone-600 font-bold">
-                                  Speed: {Math.round(loc.speed * 3.6)} km/h
+                        <MapContainer 
+                          center={[loc.lat, loc.lng]} 
+                          zoom={14}
+                          scrollWheelZoom={true}
+                          touchZoom={true}
+                          style={{ height: '100%', width: '100%' }}
+                        >
+                          <TileLayer 
+                            url={getMapTileConfig(selectedMapStyle).url}
+                            attribution={getMapTileConfig(selectedMapStyle).attribution}
+                            maxZoom={19}
+                          />
+                          <OwnerMapViewportController
+                            center={[loc.lat, loc.lng]}
+                            defaultZoom={14}
+                            subjectKey={`fullscreen-driver-${loc.driverId}`}
+                            isFollowing={fullscreenMapFollowing}
+                            onFollowChange={setFullscreenMapFollowing}
+                            recenterSeq={fullscreenRecenterSeq}
+                            recenterMode="follow"
+                            fitSeq={fullscreenFitSeq}
+                            fitPoints={driverFitPoints}
+                          />
+
+                          {/* Driver Location Marker */}
+                          <Marker position={[loc.lat, loc.lng]} icon={createDriverTrackingMarkerIcon(loc.driverName, loc.speed)}>
+                            <Popup>
+                              <div className="p-2.5 font-sans text-stone-900 min-w-[170px]">
+                                <div className="text-xs font-black uppercase text-stone-950 flex items-center gap-1.5">
+                                  <span>🚚</span> {loc.driverName}
                                 </div>
-                              )}
-                              <div className="text-[10px] text-stone-500 mt-2 pt-2 border-t border-stone-200">
-                                Active Deliveries: <span className="font-extrabold text-stone-900">{driverActiveOrders.length}</span>
+                                <div className="text-[10px] text-stone-500 font-bold uppercase mt-1">
+                                  Status: <span className={loc.status === 'online' ? 'text-emerald-600 font-extrabold' : 'text-stone-400'}>{loc.status}</span>
+                                </div>
+                                {loc.speed > 0 && (
+                                  <div className="text-[10px] text-stone-600 font-bold">
+                                    Speed: {Math.round(loc.speed * 3.6)} km/h
+                                  </div>
+                                )}
+                                <div className="text-[10px] text-stone-500 mt-2 pt-2 border-t border-stone-200">
+                                  Active Deliveries: <span className="font-extrabold text-stone-900">{driverActiveOrders.length}</span>
+                                </div>
                               </div>
+                            </Popup>
+                          </Marker>
+
+                          {/* Pins and Polylines for Active Assigned Orders */}
+                          {driverActiveOrders.map((ord, ordIdx) => {
+                            const rest = restaurants.find(r => 
+                              r.id === ord.restaurantId || 
+                              (r.name && ord.restaurantName && r.name.toLowerCase() === ord.restaurantName.toLowerCase())
+                            );
+                            const hasRestPos = rest && typeof rest.lat === 'number' && typeof rest.lng === 'number' && !isNaN(rest.lat) && !isNaN(rest.lng);
+                            const hasDropoffPos = ord.location && typeof ord.location.lat === 'number' && typeof ord.location.lng === 'number' && !isNaN(ord.location.lat) && !isNaN(ord.location.lng);
+                            const safeOrdKey = ord.id ? `driver-map-ord-${ord.id}` : `driver-map-ord-${ordIdx}`;
+
+                            return (
+                              <React.Fragment key={safeOrdKey}>
+                                {/* Pickup Restaurant Pin */}
+                                {hasRestPos && (
+                                  <React.Fragment key={`pickup-${safeOrdKey}`}>
+                                    <Marker 
+                                      key={`pickup-marker-${safeOrdKey}`}
+                                      position={[rest!.lat!, rest!.lng!]} 
+                                      icon={createRestaurantPickupIcon(rest!.name || ord.restaurantName || 'Restaurant')}
+                                    >
+                                      <Popup>
+                                        <div className="p-2.5 font-sans text-stone-900 min-w-[190px]">
+                                          <div className="text-[10px] font-black text-amber-600 uppercase tracking-wider mb-0.5">STORE PICKUP</div>
+                                          <div className="text-xs font-extrabold text-stone-950 mb-1">{rest!.name || ord.restaurantName}</div>
+                                          <div className="text-[10px] text-stone-500 mb-2">{rest!.address || 'Pickup Store'}</div>
+                                          <div className="bg-amber-50 p-2 rounded-xl border border-amber-200 text-[10px] font-semibold text-amber-900">
+                                            <div>Order #{ord.id.slice(-6).toUpperCase()}</div>
+                                            <div>Customer: <span className="font-bold">{ord.customerName}</span></div>
+                                            <div className="mt-1 font-mono text-[9px] text-amber-700 uppercase font-bold">Status: {ord.status.replace(/_/g, ' ')}</div>
+                                          </div>
+                                        </div>
+                                      </Popup>
+                                    </Marker>
+
+                                    <Polyline 
+                                      key={`pickup-poly-${safeOrdKey}`}
+                                      positions={[[loc.lat, loc.lng], [rest!.lat!, rest!.lng!]]}
+                                      color="#d97706"
+                                      dashArray="6, 8"
+                                      weight={3.5}
+                                      opacity={0.85}
+                                    />
+                                  </React.Fragment>
+                                )}
+
+                                {/* Customer Dropoff Pin */}
+                                {hasDropoffPos && (
+                                  <React.Fragment key={`dropoff-${safeOrdKey}`}>
+                                    <Marker 
+                                      key={`dropoff-marker-${safeOrdKey}`}
+                                      position={[ord.location.lat, ord.location.lng]} 
+                                      icon={createCustomerDropoffIcon(ord.customerName || 'Customer')}
+                                    >
+                                      <Popup>
+                                        <div className="p-2.5 font-sans text-stone-900 min-w-[190px]">
+                                          <div className="text-[10px] font-black text-emerald-600 uppercase tracking-wider mb-0.5">CUSTOMER DROPOFF</div>
+                                          <div className="text-xs font-extrabold text-stone-950 mb-1">{ord.customerName}</div>
+                                          <div className="text-[10px] text-stone-500 mb-2">{ord.deliveryAddress || ord.location.address || 'Delivery Address'}</div>
+                                          <div className="bg-emerald-50 p-2 rounded-xl border border-emerald-200 text-[10px] font-semibold text-emerald-900">
+                                            <div>Order #{ord.id.slice(-6).toUpperCase()} • {formatCurrency(ord.totalAmount)}</div>
+                                            {ord.customerPhone && <div>Phone: {ord.customerPhone}</div>}
+                                            <div className="mt-1 font-mono text-[9px] text-emerald-700 uppercase font-bold">Status: {ord.status.replace(/_/g, ' ')}</div>
+                                          </div>
+                                        </div>
+                                      </Popup>
+                                    </Marker>
+
+                                    <Polyline 
+                                      key={`dropoff-poly-${safeOrdKey}`}
+                                      positions={[
+                                        hasRestPos ? [rest!.lat!, rest!.lng!] : [loc.lat, loc.lng],
+                                        [ord.location.lat, ord.location.lng]
+                                      ]}
+                                      color="#059669"
+                                      dashArray="6, 8"
+                                      weight={3.5}
+                                      opacity={0.85}
+                                    />
+                                  </React.Fragment>
+                                )}
+                              </React.Fragment>
+                            );
+                          })}
+
+                          {/* Overlay Legend Badge */}
+                          <div className="absolute bottom-4 left-4 z-[1000] bg-stone-950/90 text-white p-3 rounded-2xl border border-white/10 shadow-2xl text-[10px] font-bold flex flex-col gap-1.5 backdrop-blur-md min-w-[150px]">
+                            <div className="text-[9px] uppercase tracking-wider text-amber-400 font-black border-b border-white/10 pb-1">Tracking Pins</div>
+                            <div className="flex items-center gap-2">
+                              <span className="w-2.5 h-2.5 rounded-full bg-blue-500 border border-white shadow-sm" />
+                              <span>🚚 Driver Location</span>
                             </div>
-                          </Popup>
-                        </Marker>
-
-                        {/* Pins and Polylines for Active Assigned Orders */}
-                        {driverActiveOrders.map((ord, ordIdx) => {
-                          const rest = restaurants.find(r => 
-                            r.id === ord.restaurantId || 
-                            (r.name && ord.restaurantName && r.name.toLowerCase() === ord.restaurantName.toLowerCase())
-                          );
-                          const hasRestPos = rest && typeof rest.lat === 'number' && typeof rest.lng === 'number' && !isNaN(rest.lat) && !isNaN(rest.lng);
-                          const hasDropoffPos = ord.location && typeof ord.location.lat === 'number' && typeof ord.location.lng === 'number' && !isNaN(ord.location.lat) && !isNaN(ord.location.lng);
-                          const safeOrdKey = ord.id ? `driver-map-ord-${ord.id}` : `driver-map-ord-${ordIdx}`;
-
-                          return (
-                            <React.Fragment key={safeOrdKey}>
-                              {/* Pickup Restaurant Pin */}
-                              {hasRestPos && (
-                                <React.Fragment key={`pickup-${safeOrdKey}`}>
-                                  <Marker 
-                                    key={`pickup-marker-${safeOrdKey}`}
-                                    position={[rest!.lat!, rest!.lng!]} 
-                                    icon={createRestaurantPickupIcon(rest!.name || ord.restaurantName || 'Restaurant')}
-                                  >
-                                    <Popup>
-                                      <div className="p-2.5 font-sans text-stone-900 min-w-[190px]">
-                                        <div className="text-[10px] font-black text-amber-600 uppercase tracking-wider mb-0.5">STORE PICKUP</div>
-                                        <div className="text-xs font-extrabold text-stone-950 mb-1">{rest!.name || ord.restaurantName}</div>
-                                        <div className="text-[10px] text-stone-500 mb-2">{rest!.address || 'Pickup Store'}</div>
-                                        <div className="bg-amber-50 p-2 rounded-xl border border-amber-200 text-[10px] font-semibold text-amber-900">
-                                          <div>Order #{ord.id.slice(-6).toUpperCase()}</div>
-                                          <div>Customer: <span className="font-bold">{ord.customerName}</span></div>
-                                          <div className="mt-1 font-mono text-[9px] text-amber-700 uppercase font-bold">Status: {ord.status.replace(/_/g, ' ')}</div>
-                                        </div>
-                                      </div>
-                                    </Popup>
-                                  </Marker>
-
-                                  <Polyline 
-                                    key={`pickup-poly-${safeOrdKey}`}
-                                    positions={[[loc.lat, loc.lng], [rest!.lat!, rest!.lng!]]}
-                                    color="#d97706"
-                                    dashArray="6, 8"
-                                    weight={3.5}
-                                    opacity={0.85}
-                                  />
-                                </React.Fragment>
-                              )}
-
-                              {/* Customer Dropoff Pin */}
-                              {hasDropoffPos && (
-                                <React.Fragment key={`dropoff-${safeOrdKey}`}>
-                                  <Marker 
-                                    key={`dropoff-marker-${safeOrdKey}`}
-                                    position={[ord.location.lat, ord.location.lng]} 
-                                    icon={createCustomerDropoffIcon(ord.customerName || 'Customer')}
-                                  >
-                                    <Popup>
-                                      <div className="p-2.5 font-sans text-stone-900 min-w-[190px]">
-                                        <div className="text-[10px] font-black text-emerald-600 uppercase tracking-wider mb-0.5">CUSTOMER DROPOFF</div>
-                                        <div className="text-xs font-extrabold text-stone-950 mb-1">{ord.customerName}</div>
-                                        <div className="text-[10px] text-stone-500 mb-2">{ord.deliveryAddress || ord.location.address || 'Delivery Address'}</div>
-                                        <div className="bg-emerald-50 p-2 rounded-xl border border-emerald-200 text-[10px] font-semibold text-emerald-900">
-                                          <div>Order #{ord.id.slice(-6).toUpperCase()} • {formatCurrency(ord.totalAmount)}</div>
-                                          {ord.customerPhone && <div>Phone: {ord.customerPhone}</div>}
-                                          <div className="mt-1 font-mono text-[9px] text-emerald-700 uppercase font-bold">Status: {ord.status.replace(/_/g, ' ')}</div>
-                                        </div>
-                                      </div>
-                                    </Popup>
-                                  </Marker>
-
-                                  <Polyline 
-                                    key={`dropoff-poly-${safeOrdKey}`}
-                                    positions={[
-                                      hasRestPos ? [rest!.lat!, rest!.lng!] : [loc.lat, loc.lng],
-                                      [ord.location.lat, ord.location.lng]
-                                    ]}
-                                    color="#059669"
-                                    dashArray="6, 8"
-                                    weight={3.5}
-                                    opacity={0.85}
-                                  />
-                                </React.Fragment>
-                              )}
-                            </React.Fragment>
-                          );
-                        })}
-
-                        {/* Overlay Legend Badge */}
-                        <div className="absolute bottom-4 left-4 z-[1000] bg-stone-950/90 text-white p-3 rounded-2xl border border-white/10 shadow-2xl text-[10px] font-bold flex flex-col gap-1.5 backdrop-blur-md min-w-[150px]">
-                          <div className="text-[9px] uppercase tracking-wider text-amber-400 font-black border-b border-white/10 pb-1">Tracking Pins</div>
-                          <div className="flex items-center gap-2">
-                            <span className="w-2.5 h-2.5 rounded-full bg-blue-500 border border-white shadow-sm" />
-                            <span>🚚 Driver Location</span>
+                            <div className="flex items-center gap-2">
+                              <span className="w-2.5 h-2.5 rounded-full bg-amber-500 border border-white shadow-sm" />
+                              <span>🏪 Store Pickup</span>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 border border-white shadow-sm" />
+                              <span>🏡 Customer Drop-off</span>
+                            </div>
                           </div>
-                          <div className="flex items-center gap-2">
-                            <span className="w-2.5 h-2.5 rounded-full bg-amber-500 border border-white shadow-sm" />
-                            <span>🏪 Store Pickup</span>
-                          </div>
-                          <div className="flex items-center gap-2">
-                            <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 border border-white shadow-sm" />
-                            <span>🏡 Customer Drop-off</span>
-                          </div>
-                        </div>
-                      </MapContainer>
+                        </MapContainer>
+                      </div>
                     );
                   })()
                 ) : fullscreenMap === 'postal' ? (
-                  <MapContainer 
-                    center={deliveryPerimeters[0]?.center || [-26.2041, 28.0473]} 
-                    zoom={12} 
-                    style={{ height: '100%', width: '100%' }}
-                  >
-                    <TileLayer 
-                      url={getMapTileConfig(selectedMapStyle).url}
-                      attribution={getMapTileConfig(selectedMapStyle).attribution}
-                      maxZoom={19}
-                    />
-                    {deliveryPerimeters.map(area => (
-                      <Circle
-                        key={area.postalCode}
-                        center={area.center}
-                        radius={area.radius}
-                        pathOptions={{
-                          color: '#005f73',
-                          fillColor: '#005f73',
-                          fillOpacity: 0.2,
-                          weight: 3
-                        }}
-                      >
-                        <LeafletTooltip sticky direction="top">
-                          <div className="p-3 font-sans">
-                            <div className="font-black text-primary uppercase text-sm mb-1">Postal Code: {area.postalCode}</div>
-                            <div className="text-xs text-stone-500 font-bold">{area.count} Active Customers in this Area</div>
-                          </div>
-                        </LeafletTooltip>
-                        <Popup>
-                          <div className="p-2 font-sans text-center">
-                            <div className="text-[10px] font-bold text-stone-400 uppercase tracking-widest mb-1">Area Identifier</div>
-                            <div className="text-lg font-black text-primary leading-tight">Postal Code: {area.postalCode}</div>
-                            <div className="text-xs text-stone-600 mt-1 font-medium">{area.count} total customers</div>
-                          </div>
-                        </Popup>
-                      </Circle>
-                    ))}
-                  </MapContainer>
+                  (() => {
+                    const postalCenter: [number, number] = deliveryPerimeters[0]?.center || [-26.2041, 28.0473];
+                    const postalPoints: [number, number][] = deliveryPerimeters.map(area => area.center);
+                    return (
+                      <div className="relative h-full w-full">
+                        <MapRecenterControl
+                          mode="fit"
+                          onRecenter={() => setFullscreenRecenterSeq(s => s + 1)}
+                        />
+                        <MapContainer 
+                          center={postalCenter} 
+                          zoom={12}
+                          scrollWheelZoom={true}
+                          touchZoom={true}
+                          style={{ height: '100%', width: '100%' }}
+                        >
+                          <TileLayer 
+                            url={getMapTileConfig(selectedMapStyle).url}
+                            attribution={getMapTileConfig(selectedMapStyle).attribution}
+                            maxZoom={19}
+                          />
+                          <OwnerMapViewportController
+                            center={postalCenter}
+                            defaultZoom={12}
+                            subjectKey="fullscreen-postal"
+                            isFollowing={false}
+                            recenterSeq={fullscreenRecenterSeq}
+                            recenterMode="fit"
+                            fitPoints={postalPoints}
+                            fitOnInitial={postalPoints.length > 1}
+                          />
+                          {deliveryPerimeters.map(area => (
+                            <Circle
+                              key={area.postalCode}
+                              center={area.center}
+                              radius={area.radius}
+                              pathOptions={{
+                                color: '#005f73',
+                                fillColor: '#005f73',
+                                fillOpacity: 0.2,
+                                weight: 3
+                              }}
+                            >
+                              <LeafletTooltip sticky direction="top">
+                                <div className="p-3 font-sans">
+                                  <div className="font-black text-primary uppercase text-sm mb-1">Postal Code: {area.postalCode}</div>
+                                  <div className="text-xs text-stone-500 font-bold">{area.count} Active Customers in this Area</div>
+                                </div>
+                              </LeafletTooltip>
+                              <Popup>
+                                <div className="p-2 font-sans text-center">
+                                  <div className="text-[10px] font-bold text-stone-400 uppercase tracking-widest mb-1">Area Identifier</div>
+                                  <div className="text-lg font-black text-primary leading-tight">Postal Code: {area.postalCode}</div>
+                                  <div className="text-xs text-stone-600 mt-1 font-medium">{area.count} total customers</div>
+                                </div>
+                              </Popup>
+                            </Circle>
+                          ))}
+                        </MapContainer>
+                      </div>
+                    );
+                  })()
                 ) : fullscreenMap === 'tracking' ? (
-                  <MapContainer 
-                    center={trackedPoints[0] ? [trackedPoints[0].lat, trackedPoints[0].lng] : [-26.2041, 28.0473]} 
-                    zoom={12} 
-                    style={{ height: '100%', width: '100%' }}
-                  >
-                    <TileLayer 
-                      url={getMapTileConfig(selectedMapStyle).url}
-                      attribution={getMapTileConfig(selectedMapStyle).attribution}
-                      maxZoom={19}
-                    />
-                    {trackedPoints.map((point, idx) => (
-                      <Marker key={idx} position={[point.lat, point.lng]}>
-                        <Popup>
-                          <div className="p-3 font-sans text-center">
-                            <div className={`text-[10px] font-bold uppercase tracking-widest mb-1 ${point.type === 'unpaid' ? 'text-red-500' : 'text-primary'}`}>
-                              {point.type === 'unpaid' ? 'Security Alert: Flagged Unpaid' : 'Precision Tracking: Active Order'}
-                            </div>
-                            <div className="text-lg font-black text-primary leading-tight">{point.name}</div>
-                            <div className="text-sm text-stone-600 mt-1 font-medium italic">{point.details}</div>
-                            <div className="mt-3 flex flex-col gap-2">
-                               <a 
-                                 href={`https://www.openstreetmap.org/?mlat=${point.lat}&mlon=${point.lng}`}
-                                 target="_blank"
-                                 rel="noopener noreferrer"
-                                 className="btn-primary py-2 text-xs flex justify-center gap-2"
-                               >
-                                 <Navigation size={14} /> Navigate to Location
-                               </a>
-                            </div>
-                          </div>
-                        </Popup>
-                      </Marker>
-                    ))}
-                  </MapContainer>
+                  (() => {
+                    const trackingCenter: [number, number] = trackedPoints[0]
+                      ? [trackedPoints[0].lat, trackedPoints[0].lng]
+                      : [-26.2041, 28.0473];
+                    const trackingPts: [number, number][] = trackedPoints.map(pt => [pt.lat, pt.lng]);
+                    return (
+                      <div className="relative h-full w-full">
+                        <MapRecenterControl
+                          mode="fit"
+                          onRecenter={() => setFullscreenRecenterSeq(s => s + 1)}
+                        />
+                        <MapContainer 
+                          center={trackingCenter} 
+                          zoom={12}
+                          scrollWheelZoom={true}
+                          touchZoom={true}
+                          style={{ height: '100%', width: '100%' }}
+                        >
+                          <TileLayer 
+                            url={getMapTileConfig(selectedMapStyle).url}
+                            attribution={getMapTileConfig(selectedMapStyle).attribution}
+                            maxZoom={19}
+                          />
+                          <OwnerMapViewportController
+                            center={trackingCenter}
+                            defaultZoom={12}
+                            subjectKey="fullscreen-tracking"
+                            isFollowing={false}
+                            recenterSeq={fullscreenRecenterSeq}
+                            recenterMode="fit"
+                            fitPoints={trackingPts}
+                            fitOnInitial={trackingPts.length > 1}
+                          />
+                          {trackedPoints.map((point, idx) => (
+                            <Marker key={idx} position={[point.lat, point.lng]}>
+                              <Popup>
+                                <div className="p-3 font-sans text-center">
+                                  <div className={`text-[10px] font-bold uppercase tracking-widest mb-1 ${point.type === 'unpaid' ? 'text-red-500' : 'text-primary'}`}>
+                                    {point.type === 'unpaid' ? 'Security Alert: Flagged Unpaid' : 'Precision Tracking: Active Order'}
+                                  </div>
+                                  <div className="text-lg font-black text-primary leading-tight">{point.name}</div>
+                                  <div className="text-sm text-stone-600 mt-1 font-medium italic">{point.details}</div>
+                                  <div className="mt-3 flex flex-col gap-2">
+                                     <a 
+                                       href={`https://www.openstreetmap.org/?mlat=${point.lat}&mlon=${point.lng}`}
+                                       target="_blank"
+                                       rel="noopener noreferrer"
+                                       className="btn-primary py-2 text-xs flex justify-center gap-2"
+                                     >
+                                       <Navigation size={14} /> Navigate to Location
+                                     </a>
+                                  </div>
+                                </div>
+                              </Popup>
+                            </Marker>
+                          ))}
+                        </MapContainer>
+                      </div>
+                    );
+                  })()
                 ) : null
               ) : (
                 <div className="flex flex-col items-center justify-center h-full gap-2 text-white/50">
@@ -4112,96 +4530,143 @@ export default function AdminDashboard() {
                         </div>
 
                         {/* Inline Map preview ONLY when explicitly expanded by user */}
-                        {isInlineExpanded && (
-                          <div className="mt-3 pt-3 border-t border-border-custom">
-                            <div className="h-56 bg-bg-light rounded-xl border border-border-custom relative overflow-hidden z-0">
-                              {isMounted && typeof loc.lat === 'number' && typeof loc.lng === 'number' && !isNaN(loc.lat) && !isNaN(loc.lng) ? (
-                                <MapContainer 
-                                  center={[loc.lat, loc.lng]} 
-                                  zoom={13} 
-                                  style={{ height: '100%', width: '100%' }}
-                                  zoomControl={true}
-                                >
-                                  <TileLayer 
-                                    url={getMapTileConfig(selectedMapStyle).url}
-                                    attribution={getMapTileConfig(selectedMapStyle).attribution}
-                                    maxZoom={19}
-                                  />
-                                  <ChangeView center={[loc.lat, loc.lng]} zoom={13} />
+                        {isInlineExpanded && (() => {
+                          const inlineFitPoints: [number, number][] =
+                            typeof loc.lat === 'number' && typeof loc.lng === 'number' && !isNaN(loc.lat) && !isNaN(loc.lng)
+                              ? [[loc.lat, loc.lng]]
+                              : [];
+                          activeAssignedOrders.forEach(ord => {
+                            const rest = restaurants.find(r =>
+                              r.id === ord.restaurantId ||
+                              (r.name && ord.restaurantName && r.name.toLowerCase() === ord.restaurantName.toLowerCase())
+                            );
+                            if (rest && typeof rest.lat === 'number' && typeof rest.lng === 'number' && !isNaN(rest.lat) && !isNaN(rest.lng)) {
+                              inlineFitPoints.push([rest.lat, rest.lng]);
+                            }
+                            if (ord.location && typeof ord.location.lat === 'number' && typeof ord.location.lng === 'number' && !isNaN(ord.location.lat) && !isNaN(ord.location.lng)) {
+                              inlineFitPoints.push([ord.location.lat, ord.location.lng]);
+                            }
+                          });
 
-                                  {/* Driver Pin */}
-                                  <Marker position={[loc.lat, loc.lng]} icon={createDriverTrackingMarkerIcon(loc.driverName, loc.speed)}>
-                                    <Popup>
-                                      <div className="p-2 font-sans text-stone-900 text-xs">
-                                        <div className="font-bold">🚚 {loc.driverName}</div>
-                                        <div className="text-[10px] text-stone-500">Active Orders: {activeAssignedOrders.length}</div>
-                                      </div>
-                                    </Popup>
-                                  </Marker>
+                          return (
+                            <div className="mt-3 pt-3 border-t border-border-custom">
+                              <div className="h-56 bg-bg-light rounded-xl border border-border-custom relative overflow-hidden z-0">
+                                {isMounted && typeof loc.lat === 'number' && typeof loc.lng === 'number' && !isNaN(loc.lat) && !isNaN(loc.lng) ? (
+                                  <>
+                                    <MapRecenterControl
+                                      compact={true}
+                                      mode="follow"
+                                      isFollowing={inlineMapFollowing}
+                                      showFitRoute={inlineFitPoints.length > 1}
+                                      onRecenter={() => {
+                                        setInlineMapFollowing(true);
+                                        setInlineRecenterSeq(s => s + 1);
+                                      }}
+                                      onFitRoute={() => {
+                                        setInlineMapFollowing(false);
+                                        setInlineFitSeq(s => s + 1);
+                                      }}
+                                    />
+                                    <MapContainer 
+                                      center={[loc.lat, loc.lng]} 
+                                      zoom={13}
+                                      scrollWheelZoom={true}
+                                      touchZoom={true}
+                                      style={{ height: '100%', width: '100%' }}
+                                      zoomControl={true}
+                                    >
+                                      <TileLayer 
+                                        url={getMapTileConfig(selectedMapStyle).url}
+                                        attribution={getMapTileConfig(selectedMapStyle).attribution}
+                                        maxZoom={19}
+                                      />
+                                      <OwnerMapViewportController
+                                        center={[loc.lat, loc.lng]}
+                                        defaultZoom={13}
+                                        subjectKey={`inline-driver-${loc.driverId}`}
+                                        isFollowing={inlineMapFollowing}
+                                        onFollowChange={setInlineMapFollowing}
+                                        recenterSeq={inlineRecenterSeq}
+                                        recenterMode="follow"
+                                        fitSeq={inlineFitSeq}
+                                        fitPoints={inlineFitPoints}
+                                      />
 
-                                  {/* Store Pickup & Customer Dropoff Pins */}
-                                  {activeAssignedOrders.map((ord, ordIdx) => {
-                                    const rest = restaurants.find(r => 
-                                      r.id === ord.restaurantId || 
-                                      (r.name && ord.restaurantName && r.name.toLowerCase() === ord.restaurantName.toLowerCase())
-                                    );
-                                    const hasRestPos = rest && typeof rest.lat === 'number' && typeof rest.lng === 'number' && !isNaN(rest.lat) && !isNaN(rest.lng);
-                                    const hasDropoffPos = ord.location && typeof ord.location.lat === 'number' && typeof ord.location.lng === 'number' && !isNaN(ord.location.lat) && !isNaN(ord.location.lng);
-                                    const safeOrdKey = ord.id ? `inline-driver-ord-${ord.id}` : `inline-driver-ord-${ordIdx}`;
+                                      {/* Driver Pin */}
+                                      <Marker position={[loc.lat, loc.lng]} icon={createDriverTrackingMarkerIcon(loc.driverName, loc.speed)}>
+                                        <Popup>
+                                          <div className="p-2 font-sans text-stone-900 text-xs">
+                                            <div className="font-bold">🚚 {loc.driverName}</div>
+                                            <div className="text-[10px] text-stone-500">Active Orders: {activeAssignedOrders.length}</div>
+                                          </div>
+                                        </Popup>
+                                      </Marker>
 
-                                    return (
-                                      <React.Fragment key={safeOrdKey}>
-                                        {/* Pickup Pin */}
-                                        {hasRestPos && (
-                                          <React.Fragment key={`pickup-${safeOrdKey}`}>
-                                            <Marker 
-                                              key={`pickup-marker-${safeOrdKey}`}
-                                              position={[rest!.lat!, rest!.lng!]} 
-                                              icon={createRestaurantPickupIcon(rest!.name || ord.restaurantName || 'Restaurant')}
-                                            />
-                                            <Polyline 
-                                              key={`pickup-poly-${safeOrdKey}`}
-                                              positions={[[loc.lat, loc.lng], [rest!.lat!, rest!.lng!]]}
-                                              color="#d97706"
-                                              dashArray="5, 5"
-                                              weight={2.5}
-                                            />
+                                      {/* Store Pickup & Customer Dropoff Pins */}
+                                      {activeAssignedOrders.map((ord, ordIdx) => {
+                                        const rest = restaurants.find(r => 
+                                          r.id === ord.restaurantId || 
+                                          (r.name && ord.restaurantName && r.name.toLowerCase() === ord.restaurantName.toLowerCase())
+                                        );
+                                        const hasRestPos = rest && typeof rest.lat === 'number' && typeof rest.lng === 'number' && !isNaN(rest.lat) && !isNaN(rest.lng);
+                                        const hasDropoffPos = ord.location && typeof ord.location.lat === 'number' && typeof ord.location.lng === 'number' && !isNaN(ord.location.lat) && !isNaN(ord.location.lng);
+                                        const safeOrdKey = ord.id ? `inline-driver-ord-${ord.id}` : `inline-driver-ord-${ordIdx}`;
+
+                                        return (
+                                          <React.Fragment key={safeOrdKey}>
+                                            {/* Pickup Pin */}
+                                            {hasRestPos && (
+                                              <React.Fragment key={`pickup-${safeOrdKey}`}>
+                                                <Marker 
+                                                  key={`pickup-marker-${safeOrdKey}`}
+                                                  position={[rest!.lat!, rest!.lng!]} 
+                                                  icon={createRestaurantPickupIcon(rest!.name || ord.restaurantName || 'Restaurant')}
+                                                />
+                                                <Polyline 
+                                                  key={`pickup-poly-${safeOrdKey}`}
+                                                  positions={[[loc.lat, loc.lng], [rest!.lat!, rest!.lng!]]}
+                                                  color="#d97706"
+                                                  dashArray="5, 5"
+                                                  weight={2.5}
+                                                />
+                                              </React.Fragment>
+                                            )}
+
+                                            {/* Dropoff Pin */}
+                                            {hasDropoffPos && (
+                                              <React.Fragment key={`dropoff-${safeOrdKey}`}>
+                                                <Marker 
+                                                  key={`dropoff-marker-${safeOrdKey}`}
+                                                  position={[ord.location.lat, ord.location.lng]} 
+                                                  icon={createCustomerDropoffIcon(ord.customerName || 'Customer')}
+                                                />
+                                                <Polyline 
+                                                  key={`dropoff-poly-${safeOrdKey}`}
+                                                  positions={[
+                                                    hasRestPos ? [rest!.lat!, rest!.lng!] : [loc.lat, loc.lng],
+                                                    [ord.location.lat, ord.location.lng]
+                                                  ]}
+                                                  color="#059669"
+                                                  dashArray="5, 5"
+                                                  weight={2.5}
+                                                />
+                                              </React.Fragment>
+                                            )}
                                           </React.Fragment>
-                                        )}
-
-                                        {/* Dropoff Pin */}
-                                        {hasDropoffPos && (
-                                          <React.Fragment key={`dropoff-${safeOrdKey}`}>
-                                            <Marker 
-                                              key={`dropoff-marker-${safeOrdKey}`}
-                                              position={[ord.location.lat, ord.location.lng]} 
-                                              icon={createCustomerDropoffIcon(ord.customerName || 'Customer')}
-                                            />
-                                            <Polyline 
-                                              key={`dropoff-poly-${safeOrdKey}`}
-                                              positions={[
-                                                hasRestPos ? [rest!.lat!, rest!.lng!] : [loc.lat, loc.lng],
-                                                [ord.location.lat, ord.location.lng]
-                                              ]}
-                                              color="#059669"
-                                              dashArray="5, 5"
-                                              weight={2.5}
-                                            />
-                                          </React.Fragment>
-                                        )}
-                                      </React.Fragment>
-                                    );
-                                  })}
-                                </MapContainer>
-                              ) : (
-                                <div className="flex flex-col items-center justify-center h-full gap-2 text-text-dim">
-                                  <Navigation size={20} className="opacity-20 animate-pulse" />
-                                  <span className="text-[10px] font-bold uppercase">Waiting for Driver Coordinates...</span>
-                                </div>
-                              )}
+                                        );
+                                      })}
+                                    </MapContainer>
+                                  </>
+                                ) : (
+                                  <div className="flex flex-col items-center justify-center h-full gap-2 text-text-dim">
+                                    <Navigation size={20} className="opacity-20 animate-pulse" />
+                                    <span className="text-[10px] font-bold uppercase">Waiting for Driver Coordinates...</span>
+                                  </div>
+                                )}
+                              </div>
                             </div>
-                          </div>
-                        )}
+                          );
+                        })()}
                       </div>
                     );
                   });
@@ -6857,6 +7322,151 @@ export default function AdminDashboard() {
 
             return (
               <>
+                {/* Deep-linked Driver Info & Stuck / Breakdown Alert Panel */}
+                {focusedDriverId && (() => {
+                  const focusedProfile = customers.find(
+                    c => c.uid === focusedDriverId || c.id === focusedDriverId || c.email?.toLowerCase() === focusedDriverId.toLowerCase()
+                  );
+                  const focusedLoc = driverLocations.find(d => d.driverId === focusedDriverId);
+                  const focusedActiveOrders = orders.filter(
+                    o =>
+                      ['preparing', 'ready_for_collection', 'out_for_delivery'].includes(o.status) &&
+                      (o.driverId === focusedDriverId || o.handoffFromDriverId === focusedDriverId)
+                  );
+                  const fName =
+                    (focusedProfile?.firstName ? `${focusedProfile.firstName} ${focusedProfile.lastName || ''}`.trim() : '') ||
+                    focusedProfile?.displayName ||
+                    focusedLoc?.driverName ||
+                    focusedActiveOrders[0]?.driverName ||
+                    focusedActiveOrders[0]?.handoffFromDriverName ||
+                    'Driver';
+                  const fPhone =
+                    focusedProfile?.phone ||
+                    focusedLoc?.driverPhone ||
+                    focusedActiveOrders[0]?.driverPhone ||
+                    focusedActiveOrders[0]?.handoffFromDriverPhone ||
+                    '';
+                  const fEmail =
+                    focusedProfile?.email ||
+                    focusedLoc?.driverEmail ||
+                    focusedActiveOrders[0]?.driverEmail ||
+                    focusedActiveOrders[0]?.handoffFromDriverEmail ||
+                    '';
+                  const fVehicle = focusedProfile?.vehicleType || focusedLoc?.vehicleType || 'Driver';
+                  const movedMs = focusedLoc?.lastMovedAtIso ? new Date(focusedLoc.lastMovedAtIso).getTime() : 0;
+                  const stationaryMins = movedMs > 0 ? Math.max(0, Math.floor((driverCycleNowMs - movedMs) / 60000)) : null;
+
+                  return (
+                    <div
+                      id="admin-focused-driver-banner"
+                      className="bg-amber-500/10 border border-amber-500/40 rounded-[2rem] p-5 sm:p-6 space-y-4 text-white"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-4">
+                        <div className="flex items-center gap-3.5">
+                          <div className="w-12 h-12 rounded-2xl bg-amber-500/20 border border-amber-500/40 text-amber-300 flex items-center justify-center font-black text-lg italic shrink-0">
+                            {fName.slice(0, 2).toUpperCase()}
+                          </div>
+                          <div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-[10px] font-black uppercase tracking-widest text-amber-300">
+                                Driver Info &amp; Live Alert View
+                              </span>
+                              {focusedLoc?.lastStuckAlertReason && (
+                                <span className="px-2 py-0.5 rounded-md bg-rose-500/20 border border-rose-500/35 text-rose-200 text-[10px] font-black uppercase">
+                                  Stuck Alert
+                                </span>
+                              )}
+                            </div>
+                            <h3 className="text-xl font-black text-white uppercase italic mt-0.5">{fName}</h3>
+                            <p className="text-xs text-white/60 font-semibold capitalize">
+                              Vehicle: {fVehicle} · Status: {focusedLoc?.status || 'offline'}
+                              {stationaryMins !== null ? ` · Stationary ${stationaryMins} min` : ''}
+                            </p>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFocusedDriverId(null);
+                            try {
+                              const p = new URLSearchParams(location.search);
+                              p.delete('driverId');
+                              const s = p.toString();
+                              window.history.replaceState({}, '', `${location.pathname}${s ? `?${s}` : ''}`);
+                            } catch {}
+                          }}
+                          className="min-h-[40px] px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-xs font-bold text-white cursor-pointer"
+                        >
+                          Clear Focus
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                        <div className="p-3.5 rounded-2xl bg-black/35 border border-white/10 space-y-1.5">
+                          <span className="text-[10px] font-black uppercase tracking-wider text-white/45 block">Contact Details</span>
+                          <div className="flex justify-between gap-2">
+                            <span className="text-white/55">Phone:</span>
+                            {fPhone ? (
+                              <a href={`tel:${fPhone}`} className="font-bold text-amber-300 hover:underline tabular-nums">
+                                {fPhone}
+                              </a>
+                            ) : (
+                              <span className="text-white/45">Not provided</span>
+                            )}
+                          </div>
+                          <div className="flex justify-between gap-2">
+                            <span className="text-white/55">Email:</span>
+                            {fEmail ? (
+                              <a href={`mailto:${fEmail}`} className="font-semibold text-white hover:underline truncate">
+                                {fEmail}
+                              </a>
+                            ) : (
+                              <span className="text-white/45">N/A</span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="p-3.5 rounded-2xl bg-black/35 border border-white/10 space-y-1.5">
+                          <span className="text-[10px] font-black uppercase tracking-wider text-white/45 block">Live Location &amp; Movement</span>
+                          <div className="font-mono text-white/85 tabular-nums">
+                            {typeof focusedLoc?.lat === 'number' && typeof focusedLoc?.lng === 'number'
+                              ? `${focusedLoc.lat.toFixed(5)}, ${focusedLoc.lng.toFixed(5)}`
+                              : 'No live GPS coordinates'}
+                          </div>
+                          <div className="text-[11px] text-white/60">
+                            {focusedLoc?.lastStuckAlertReason || (stationaryMins !== null ? `Last meaningful movement ${stationaryMins}m ago` : 'Tracking movement')}
+                          </div>
+                        </div>
+
+                        <div className="p-3.5 rounded-2xl bg-black/35 border border-white/10 space-y-1.5">
+                          <span className="text-[10px] font-black uppercase tracking-wider text-white/45 block">
+                            Active Orders ({focusedActiveOrders.length})
+                          </span>
+                          {focusedActiveOrders.length === 0 ? (
+                            <p className="text-white/45">No active orders currently assigned.</p>
+                          ) : (
+                            <div className="space-y-1 max-h-24 overflow-y-auto">
+                              {focusedActiveOrders.map(ao => (
+                                <div key={ao.id} className="text-[11px] flex items-center justify-between gap-2">
+                                  <span className="font-bold text-white tabular-nums">#{ao.id.slice(-6).toUpperCase()}</span>
+                                  <span className="text-amber-300 uppercase text-[10px] font-black">
+                                    {ao.handoffStatus === 'searching'
+                                      ? 'Breakdown: No Rescue Yet'
+                                      : ao.handoffStatus === 'rescue_en_route'
+                                        ? `Rescue ETA ${ao.rescueEtaMinutes ?? '?'}m`
+                                        : ao.status.replace(/_/g, ' ')}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 {/* Weekly Friday 00:00 - Thursday 23:59 CAT Cycle Selector */}
                 <div className="bg-[#1c1917]/60 border border-white/10 rounded-[2rem] p-5 sm:p-6 space-y-4">
                   <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
@@ -7072,8 +7682,21 @@ export default function AdminDashboard() {
                       const hqBank = driver.driverHqId ? driverHqs.find(h => h.id === driver.driverHqId) : undefined;
                       const primaryDriverAmount = selectedCycle.isCurrent ? dueInfo.totalDue : dueInfo.totalCyclePayout;
 
+                      const driverLoc = driverLocations.find(d => d.driverId === driverUid);
+                      const isFocusedDriver = focusedDriverId === driverUid;
+                      const cardPhone = driver.phone || driverLoc?.driverPhone || '';
+                      const movedMs = driverLoc?.lastMovedAtIso ? new Date(driverLoc.lastMovedAtIso).getTime() : 0;
+                      const stationaryMins = movedMs > 0 ? Math.max(0, Math.floor((driverCycleNowMs - movedMs) / 60000)) : null;
+
                       return (
-                        <div key={driverUid} className="bg-white/5 border border-white/10 rounded-[2.5rem] p-6 sm:p-8 hover:border-white/15 transition-all">
+                        <div
+                          key={driverUid}
+                          id={`admin-driver-card-${driverUid}`}
+                          className={cn(
+                            "bg-white/5 border rounded-[2.5rem] p-6 sm:p-8 hover:border-white/15 transition-all",
+                            isFocusedDriver ? "border-amber-400 ring-2 ring-amber-400/40" : "border-white/10"
+                          )}
+                        >
                           {/* Driver Info Row */}
                           <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-6 pb-6 border-b border-white/5">
                             <div className="flex items-center gap-4">
@@ -7086,13 +7709,18 @@ export default function AdminDashboard() {
                                   <span className="px-2.5 py-0.5 rounded-full text-[9px] font-black uppercase bg-amber-500/15 border border-amber-500/30 text-amber-300">
                                     Thursday ERP / CSV
                                   </span>
+                                  {driverLoc?.status === 'online' && (
+                                    <span className="px-2.5 py-0.5 rounded-full text-[9px] font-black uppercase bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
+                                      Online{stationaryMins !== null && stationaryMins >= 5 ? ` · Stationary ${stationaryMins}m` : ''}
+                                    </span>
+                                  )}
                                   {driver.driverHqId && (
                                     <span className="px-2.5 py-0.5 rounded-full text-[9px] font-black uppercase bg-indigo-500/15 border border-indigo-500/30 text-indigo-300">
                                       HQ Fleet: {hqBank?.name || driver.driverHqName || 'Registered Driver'}
                                     </span>
                                   )}
                                 </div>
-                                <p className="text-xs text-white/40 font-bold mt-0.5">{driver.email || 'No Email'} • {driver.phone || 'No Phone'}</p>
+                                <p className="text-xs text-white/40 font-bold mt-0.5">{driver.email || 'No Email'} • {cardPhone || 'No Phone'}</p>
                               </div>
                             </div>
 
@@ -7163,11 +7791,23 @@ export default function AdminDashboard() {
                               <div className="flex flex-col gap-1 text-white/70">
                                 <div className="flex justify-between">
                                   <span>Phone (Updated):</span>
-                                  <span className="font-bold text-white">{driver.phone || 'Not provided'}</span>
+                                  {cardPhone ? (
+                                    <a href={`tel:${cardPhone}`} className="font-bold text-amber-300 hover:underline">
+                                      {cardPhone}
+                                    </a>
+                                  ) : (
+                                    <span className="font-bold text-white">Not provided</span>
+                                  )}
                                 </div>
                                 <div className="flex justify-between">
                                   <span>Email:</span>
-                                  <span className="font-semibold text-white/50">{driver.email || 'N/A'}</span>
+                                  {driver.email ? (
+                                    <a href={`mailto:${driver.email}`} className="font-semibold text-white/75 hover:underline">
+                                      {driver.email}
+                                    </a>
+                                  ) : (
+                                    <span className="font-semibold text-white/50">N/A</span>
+                                  )}
                                 </div>
                                 <div className="flex justify-between items-center pt-1">
                                   <span>Payout Process:</span>
@@ -8079,23 +8719,61 @@ export default function AdminDashboard() {
               tickets={supportTickets}
               onUpdateStatus={async (id, status, notes) => {
                 try {
+                  const nowIso = new Date().toISOString();
                   await updateDoc(doc(db, 'support_tickets', id), { 
                     status, 
                     adminNotes: notes,
-                    updatedAt: new Date().toISOString()
+                    lastActivityAt: nowIso,
+                    updatedAt: nowIso
                   });
-                  alert('Ticket updated successfully!');
+                  void dispatchAdminSupportActivityPush({
+                    ticketId: id,
+                    activityType: 'updated',
+                    summary: notes.trim().slice(0, 100) || `Status changed to ${status}`,
+                    actorRole: 'admin'
+                  });
+                  setRefundFeedbackBanner({ type: 'success', text: 'Support ticket updated and team notified.' });
                 } catch (error) {
                   console.error('Error updating ticket:', error);
-                  alert('Failed to update ticket.');
+                  setRefundFeedbackBanner({ type: 'error', text: 'Failed to update ticket.' });
+                }
+              }}
+              onReplyTicket={async (ticket, replyText) => {
+                try {
+                  const nowIso = new Date().toISOString();
+                  const newReply: SupportTicketReply = {
+                    id: `rep_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                    senderRole: 'admin',
+                    senderName: user?.displayName || user?.email?.split('@')[0] || 'Admin',
+                    senderEmail: user?.email || '',
+                    text: replyText.trim(),
+                    createdAt: nowIso,
+                  };
+                  await updateDoc(doc(db, 'support_tickets', ticket.id), {
+                    replies: arrayUnion(newReply),
+                    status: ticket.status === 'open' ? 'in-progress' : ticket.status,
+                    lastActivityAt: nowIso,
+                    updatedAt: nowIso,
+                  });
+                  void dispatchAdminSupportActivityPush({
+                    ticketId: ticket.id,
+                    activityType: 'reply',
+                    summary: replyText.trim().slice(0, 100),
+                    actorRole: 'admin',
+                  });
+                  setRefundFeedbackBanner({ type: 'success', text: 'Reply saved and all admins notified.' });
+                } catch (error) {
+                  console.error('Error replying to ticket:', error);
+                  setRefundFeedbackBanner({ type: 'error', text: 'Failed to send reply.' });
                 }
               }}
               onDelete={async (id) => {
-                if (!confirm('Are you sure you want to delete this ticket?')) return;
                 try {
                   await deleteDoc(doc(db, 'support_tickets', id));
+                  setRefundFeedbackBanner({ type: 'success', text: 'Support ticket removed.' });
                 } catch (error) {
                   console.error('Error deleting ticket:', error);
+                  setRefundFeedbackBanner({ type: 'error', text: 'Failed to delete ticket.' });
                 }
               }}
             />
@@ -10606,15 +11284,20 @@ export default function AdminDashboard() {
 function SupportTicketManager({ 
   tickets, 
   onUpdateStatus, 
+  onReplyTicket,
   onDelete 
 }: { 
   tickets: SupportTicket[]; 
   onUpdateStatus: (id: string, status: SupportTicket['status'], notes: string) => void;
+  onReplyTicket: (ticket: SupportTicket, replyText: string) => Promise<void>;
   onDelete: (id: string) => void;
 }) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [adminNotes, setAdminNotes] = useState('');
   const [status, setStatus] = useState<SupportTicket['status']>('open');
+  const [replyTexts, setReplyTexts] = useState<Record<string, string>>({});
+  const [sendingReplyId, setSendingReplyId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   return (
     <div className="space-y-6">
@@ -10622,7 +11305,7 @@ function SupportTicketManager({
         <h2 className="text-xl font-extrabold text-text-main flex items-center gap-2">
           <HelpCircle size={20} className="text-primary" />
           Support & Refunds
-          <span className="text-xs font-bold bg-bg-light px-2 py-0.5 rounded-full text-text-dim ml-2">{tickets.length} Total</span>
+          <span className="text-xs font-bold bg-bg-light px-2 py-0.5 rounded-full text-text-dim ml-2 tabular-nums">{tickets.length} Total</span>
         </h2>
       </div>
 
@@ -10663,14 +11346,14 @@ function SupportTicketManager({
                         </span>
                       </div>
                       <h3 className="text-lg font-bold text-text-main">{ticket.subject}</h3>
-                      <div className="text-xs text-text-dim flex items-center gap-2 mt-1">
+                      <div className="text-xs text-text-dim flex items-center gap-2 mt-1 flex-wrap">
                         <User size={12} /> {ticket.customerName}
-                        <span className="opacity-30">•</span>
-                        <Clock size={12} /> {new Date(ticket.createdAt).toLocaleString()}
+                        <span className="opacity-30">·</span>
+                        <Clock size={12} /> <span className="tabular-nums">{new Date(ticket.createdAt).toLocaleString()}</span>
                       </div>
                     </div>
                   </div>
-                  <div className="flex gap-2">
+                  <div className="flex gap-2 shrink-0">
                     {editingId !== ticket.id ? (
                       <button 
                         onClick={() => {
@@ -10678,7 +11361,7 @@ function SupportTicketManager({
                           setAdminNotes(ticket.adminNotes || '');
                           setStatus(ticket.status);
                         }}
-                        className="p-3 bg-stone-50 hover:bg-primary hover:text-white rounded-xl text-stone-400 transition-all active:scale-95 border border-stone-100"
+                        className="p-3 min-h-[44px] min-w-[44px] bg-stone-50 hover:bg-primary hover:text-white rounded-xl text-stone-400 transition-all active:scale-95 border border-stone-100 flex items-center justify-center"
                         title="Handle Ticket"
                       >
                         <Edit2 size={20} />
@@ -10686,23 +11369,43 @@ function SupportTicketManager({
                     ) : (
                       <button 
                         onClick={() => setEditingId(null)}
-                        className="p-3 bg-stone-100 hover:bg-stone-200 rounded-xl text-stone-600 transition-all active:scale-95"
+                        className="p-3 min-h-[44px] min-w-[44px] bg-stone-100 hover:bg-stone-200 rounded-xl text-stone-600 transition-all active:scale-95 flex items-center justify-center"
                       >
                         <X size={20} />
                       </button>
                     )}
-                    <button 
-                      onClick={() => onDelete(ticket.id)}
-                      className="p-3 bg-red-50 hover:bg-red-600 hover:text-white rounded-xl text-red-600 transition-all active:scale-95 border border-red-100"
-                      title="Delete Ticket"
-                    >
-                      <Trash2 size={20} />
-                    </button>
+                    {confirmDeleteId === ticket.id ? (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          onClick={() => {
+                            onDelete(ticket.id);
+                            setConfirmDeleteId(null);
+                          }}
+                          className="px-3 min-h-[44px] bg-red-600 text-white rounded-xl text-xs font-bold whitespace-nowrap shrink-0"
+                        >
+                          Confirm Delete
+                        </button>
+                        <button
+                          onClick={() => setConfirmDeleteId(null)}
+                          className="px-3 min-h-[44px] bg-stone-100 text-stone-600 rounded-xl text-xs font-bold whitespace-nowrap shrink-0"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button 
+                        onClick={() => setConfirmDeleteId(ticket.id)}
+                        className="p-3 min-h-[44px] min-w-[44px] bg-red-50 hover:bg-red-600 hover:text-white rounded-xl text-red-600 transition-all active:scale-95 border border-red-100 flex items-center justify-center"
+                        title="Delete Ticket"
+                      >
+                        <Trash2 size={20} />
+                      </button>
+                    )}
                   </div>
                 </div>
 
-                <div className="bg-stone-50 rounded-2xl p-5 border border-stone-100 mb-6">
-                  <p className="text-sm text-text-main leading-relaxed italic">"{ticket.message}"</p>
+                <div className="bg-stone-50 rounded-2xl p-5 border border-stone-100 mb-4">
+                  <p className="text-sm text-text-main leading-relaxed">"{ticket.message}"</p>
                   
                   {(ticket.customerEmail || ticket.customerPhone) && (
                     <div className="mt-4 pt-4 border-t border-stone-200 grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -10719,7 +11422,7 @@ function SupportTicketManager({
                 </div>
 
                 {ticket.type === 'refund' && ticket.bankDetails && (
-                  <div className="mb-6 p-5 bg-stone-900 rounded-2xl text-white">
+                  <div className="mb-4 p-5 bg-stone-900 rounded-2xl text-white">
                     <h4 className="text-[10px] font-black uppercase tracking-[0.2em] mb-4 text-primary">Refund Bank Destination</h4>
                     <div className="grid grid-cols-2 gap-y-4 gap-x-8">
                       <div>
@@ -10752,7 +11455,7 @@ function SupportTicketManager({
                   <motion.div 
                     initial={{ opacity: 0, height: 0 }}
                     animate={{ opacity: 1, height: 'auto' }}
-                    className="p-5 bg-primary/5 rounded-2xl border border-primary/20"
+                    className="p-5 bg-primary/5 rounded-2xl border border-primary/20 mb-4"
                   >
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
                       <div>
@@ -10781,7 +11484,7 @@ function SupportTicketManager({
                     <div className="flex justify-end gap-3">
                       <button 
                         onClick={() => setEditingId(null)}
-                        className="px-6 py-3 text-sm font-bold text-text-dim hover:text-text-main"
+                        className="px-6 min-h-[44px] text-sm font-bold text-text-dim hover:text-text-main whitespace-nowrap shrink-0"
                       >
                         Cancel
                       </button>
@@ -10790,21 +11493,86 @@ function SupportTicketManager({
                           onUpdateStatus(ticket.id, status, adminNotes);
                           setEditingId(null);
                         }}
-                        className="bg-primary text-white px-10 py-3 rounded-xl font-black text-sm shadow-xl shadow-primary/20 hover:scale-105 transition-transform"
+                        className="bg-primary text-white px-8 min-h-[44px] rounded-xl font-black text-sm shadow-sm hover:opacity-95 transition-opacity whitespace-nowrap shrink-0"
                       >
                         Update & Save
                       </button>
                     </div>
                   </motion.div>
                 ) : ticket.adminNotes && (
-                   <div className="p-4 bg-green-50 rounded-2xl border border-green-100 flex gap-3">
+                   <div className="p-4 bg-green-50 rounded-2xl border border-green-100 flex gap-3 mb-4">
                       <CheckCircle className="text-green-600 shrink-0" size={18} />
                       <div>
-                        <p className="text-[10px] font-black text-green-700 uppercase tracking-[0.1em] mb-1">Internal Notes / Customer Feedback:</p>
-                        <p className="text-sm text-green-800 italic">"{ticket.adminNotes}"</p>
+                        <p className="text-[10px] font-black text-green-700 uppercase tracking-[0.1em] mb-1">Internal Notes / Customer Feedback</p>
+                        <p className="text-sm text-green-800">{ticket.adminNotes}</p>
                       </div>
                    </div>
                 )}
+
+                {Array.isArray(ticket.replies) && ticket.replies.length > 0 && (
+                  <div className="mb-4 pt-4 border-t border-stone-100 space-y-2">
+                    <p className="text-[10px] font-black uppercase tracking-widest text-stone-400">Ticket Thread</p>
+                    {ticket.replies.map((rep) => (
+                      <div
+                        key={rep.id}
+                        className={`p-3 rounded-xl border text-xs ${
+                          rep.senderRole === 'admin'
+                            ? 'bg-primary/5 border-primary/20 text-text-main'
+                            : 'bg-stone-50 border-stone-200 text-text-main'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                          <span className={`text-[10px] font-black uppercase tracking-wider ${rep.senderRole === 'admin' ? 'text-primary' : 'text-stone-600'}`}>
+                            {rep.senderRole === 'admin' ? `Admin · ${rep.senderName}` : `Customer · ${rep.senderName}`}
+                          </span>
+                          <span className="text-[10px] font-mono tabular-nums text-stone-400">
+                            {new Date(rep.createdAt).toLocaleString()}
+                          </span>
+                        </div>
+                        <p className="leading-relaxed">{rep.text}</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="pt-3 border-t border-stone-100 flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={replyTexts[ticket.id] || ''}
+                    onChange={(e) => setReplyTexts((prev) => ({ ...prev, [ticket.id]: e.target.value }))}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        const text = (replyTexts[ticket.id] || '').trim();
+                        if (!text || sendingReplyId) return;
+                        setSendingReplyId(ticket.id);
+                        void onReplyTicket(ticket, text).finally(() => {
+                          setReplyTexts((prev) => ({ ...prev, [ticket.id]: '' }));
+                          setSendingReplyId(null);
+                        });
+                      }
+                    }}
+                    placeholder="Reply to customer on this ticket..."
+                    className="flex-1 min-w-0 bg-stone-50 border border-stone-200 rounded-xl px-4 py-2.5 min-h-[44px] text-xs text-text-main placeholder-stone-400 focus:border-primary outline-none transition-colors"
+                  />
+                  <button
+                    type="button"
+                    disabled={sendingReplyId === ticket.id || !(replyTexts[ticket.id] || '').trim()}
+                    onClick={() => {
+                      const text = (replyTexts[ticket.id] || '').trim();
+                      if (!text || sendingReplyId) return;
+                      setSendingReplyId(ticket.id);
+                      void onReplyTicket(ticket, text).finally(() => {
+                        setReplyTexts((prev) => ({ ...prev, [ticket.id]: '' }));
+                        setSendingReplyId(null);
+                      });
+                    }}
+                    className="px-4 min-h-[44px] bg-stone-900 hover:bg-primary text-white rounded-xl text-xs font-bold whitespace-nowrap shrink-0 transition-colors disabled:opacity-40 flex items-center gap-1.5"
+                  >
+                    <Send size={14} />
+                    <span>{sendingReplyId === ticket.id ? 'Sending' : 'Reply'}</span>
+                  </button>
+                </div>
               </div>
             </motion.div>
           ))

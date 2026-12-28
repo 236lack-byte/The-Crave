@@ -2,7 +2,12 @@ import React, { useState, useEffect } from 'react';
 import { useAuth, getRoleLandingRoute } from '../firebase';
 import { useNavigate, Link, useSearchParams } from 'react-router-dom';
 import { motion } from 'motion/react';
-import { LogIn, UserPlus, Loader2, Mail, Lock, User, Eye, EyeOff, AlertCircle } from 'lucide-react';
+import { LogIn, UserPlus, Loader2, Mail, Lock, User, Eye, EyeOff, AlertCircle, BellRing, X } from 'lucide-react';
+import {
+  AUTO_LOGOUT_REASON_KEY,
+  PENDING_AUTO_LOGOUT_KEY,
+  AUTO_LOGOUT_REASON_MISSING_PUSH_TOKEN,
+} from '../services/pushNotificationService';
 
 import craveLogo from '../assets/images/the_crave_logo_1779111721398.png';
 
@@ -24,9 +29,46 @@ export default function Login() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isGoogleSubmitting, setIsGoogleSubmitting] = useState(false);
   const [isAppleSubmitting, setIsAppleSubmitting] = useState(false);
+  const [autoLogoutReason, setAutoLogoutReason] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      return localStorage.getItem(AUTO_LOGOUT_REASON_KEY);
+    } catch {
+      return null;
+    }
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncReason = () => {
+      try {
+        setAutoLogoutReason(localStorage.getItem(AUTO_LOGOUT_REASON_KEY));
+      } catch {}
+    };
+    syncReason();
+    window.addEventListener('crave_auto_logout_triggered', syncReason);
+    window.addEventListener('storage', syncReason);
+    return () => {
+      window.removeEventListener('crave_auto_logout_triggered', syncReason);
+      window.removeEventListener('storage', syncReason);
+    };
+  }, []);
+
+  const dismissAutoLogoutNotice = () => {
+    setAutoLogoutReason(null);
+    try {
+      localStorage.removeItem(AUTO_LOGOUT_REASON_KEY);
+    } catch {}
+  };
 
   useEffect(() => {
     if (!loading && !authChecking && user) {
+      try {
+        if (localStorage.getItem(PENDING_AUTO_LOGOUT_KEY) !== 'true') {
+          localStorage.removeItem(AUTO_LOGOUT_REASON_KEY);
+          setAutoLogoutReason(null);
+        }
+      } catch {}
       navigate(redirectUrl, { replace: true });
     }
   }, [user, loading, authChecking, navigate, redirectUrl]);
@@ -202,6 +244,42 @@ export default function Login() {
             Create Account
           </button>
         </div>
+
+        {/* Simple Plain-Language Auto-Logout Notice */}
+        {autoLogoutReason === AUTO_LOGOUT_REASON_MISSING_PUSH_TOKEN && (
+          <motion.div
+            initial={{ opacity: 0, y: -6 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.18 }}
+            role="alert"
+            className="mb-6 p-4 bg-amber-50 border border-amber-300 rounded-2xl text-left text-stone-900"
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-amber-100 text-amber-800 flex items-center justify-center shrink-0">
+                <BellRing size={20} />
+              </div>
+              <div className="flex-1 min-w-0">
+                <p className="text-sm font-extrabold text-stone-900 leading-snug mb-1">
+                  Please sign in again
+                </p>
+                <p className="text-sm text-stone-800 leading-relaxed">
+                  We signed you out so you can sign in again. The system could not detect your device, so it could not send you orders or delivery requests when your phone is locked.
+                </p>
+                <p className="text-xs font-bold text-amber-900 mt-2">
+                  Tap Sign In below to reconnect your phone.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={dismissAutoLogoutNotice}
+                aria-label="Close message"
+                className="min-w-[44px] min-h-[44px] -mr-2 -mt-2 flex items-center justify-center text-stone-500 hover:text-stone-800 rounded-xl transition-colors shrink-0"
+              >
+                <X size={18} />
+              </button>
+            </div>
+          </motion.div>
+        )}
 
         {/* Error Alert */}
         {errorMsg && (

@@ -23,6 +23,7 @@ import OfflineIndicator from './components/OfflineIndicator';
 import FloatingTeamChatWidget from './components/FloatingTeamChatWidget';
 import OwnerContractArchiveBanner from './components/OwnerContractArchiveBanner';
 import craveLogo from './assets/images/the_crave_logo_1779111721398.png';
+import { AUTO_LOGOUT_REASON_KEY, PENDING_AUTO_LOGOUT_KEY } from './services/pushNotificationService';
 
 /**
  * Tracks and persists the current active route in localStorage so when a user
@@ -68,6 +69,14 @@ function ActiveRouteTracker() {
     const fullPath = location.pathname + location.search + location.hash;
 
     const saveRoute = () => {
+      try {
+        if (
+          localStorage.getItem(PENDING_AUTO_LOGOUT_KEY) === 'true' ||
+          localStorage.getItem(AUTO_LOGOUT_REASON_KEY)
+        ) {
+          return;
+        }
+      } catch {}
       if (
         location.pathname &&
         location.pathname !== '/' &&
@@ -344,16 +353,31 @@ const Home = () => {
       } else {
         navigate('/order', { replace: true });
       }
+    } else {
+      try {
+        if (localStorage.getItem(AUTO_LOGOUT_REASON_KEY)) {
+          navigate('/login', { replace: true });
+        }
+      } catch {}
     }
   }, [user, profile, isOwner, isResolvingAuth, navigate]);
 
-  // Never show the landing page while auth is still resolving or when user is signed in
-  if (user || (hadPreviousSession && isResolvingAuth)) {
+  const hasAutoLogoutNotice = (() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return Boolean(localStorage.getItem(AUTO_LOGOUT_REASON_KEY));
+    } catch {
+      return false;
+    }
+  })();
+
+  // Never show the landing page while auth is still resolving, when user is signed in, or when redirecting to show an auto-logout notice
+  if (user || (hadPreviousSession && isResolvingAuth) || (!user && !isResolvingAuth && hasAutoLogoutNotice)) {
     return (
       <AppLoadingScreen 
         fullScreen
-        title="Welcome Back" 
-        message="Resuming your Crave session..." 
+        title={hasAutoLogoutNotice && !user ? "Sign In Again" : "Welcome Back"} 
+        message={hasAutoLogoutNotice && !user ? "Opening sign-in screen..." : "Resuming your Crave session..."} 
       />
     );
   }

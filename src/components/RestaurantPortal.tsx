@@ -16,16 +16,34 @@ import {
   setDoc, 
   deleteDoc,
   deleteField,
-  serverTimestamp 
+  serverTimestamp,
+  arrayUnion,
+  arrayRemove
 } from 'firebase/firestore';
 import { OperatingSchedule, OperatingHours, Order, OrderMessage, Restaurant, RestaurantMenu, FoodProduct, AuthorizedUser, MenuAddOnGroup, MenuExtraGroup, MenuExtraItem, MenuPopUpExtra, InHouseDriver, VehicleType, TransportRentalContractor, TransportRentalPayment } from '../types';
-import { findAndQueueDrivers, moveToNextDriver, escalateHqOfferAtOneMinute, normalizeVehicleType, getEffectiveDeliveryDistanceKm, getHaversineDistance, NormalizedVehicleType } from '../utils/assignment';
-import { isRestaurantOpen, getRestaurantOperatingStatus, DEFAULT_OPERATING_SCHEDULE, hasConfiguredOperatingSchedule, formatCurrency, cn, toISODate, getSaleInfo, calculateCommissionFeeAmount, calculatePriceWithCommission, getEffectiveCommissionPercentage, getMenuPageAvailability, MENU_WEEKDAYS, normalizeAvailableDays, formatMenuDaysSummary, EXTRAS_COMMISSION_PERCENTAGE, getExtraPricingWithTenPercentFee } from '../lib/utils';
+import {
+  findAndQueueDrivers,
+  moveToNextDriver,
+  escalateHqOfferAtOneMinute,
+  normalizeVehicleType,
+  getEffectiveDeliveryDistanceKm,
+  getHaversineDistance,
+  getBearing,
+  getBearingDifference,
+  isValidCoordinates,
+  evaluateSmartBatchGroup,
+  findSmartBatchCandidatesForOrder,
+  evaluateEtaScheduledDispatch,
+  DRIVER_DISPATCH_BUFFER_SECONDS,
+  type SmartBatchProposal,
+  NormalizedVehicleType
+} from '../utils/assignment';
+import { isRestaurantOpen, getRestaurantOperatingStatus, DEFAULT_OPERATING_SCHEDULE, hasConfiguredOperatingSchedule, formatCurrency, cn, toISODate, getSaleInfo, calculateCommissionFeeAmount, calculatePriceWithCommission, getEffectiveCommissionPercentage, getMenuPageAvailability, isProductOutOfStock, MENU_WEEKDAYS, normalizeAvailableDays, formatMenuDaysSummary, EXTRAS_COMMISSION_PERCENTAGE, getExtraPricingWithTenPercentFee } from '../lib/utils';
 import { calculateOrderPaystackFeeSplit, calculateDriverTipShare, calculateInHousePlatformDeliveryFee, calculateNetInHouseDeliveryPayout } from '../lib/payouts';
 import { calculateOrderServiceFee, getEffectiveVisibilityCommission } from '../utils/restaurantUtils';
 import { playOrderAlarm, stopOrderAlarm } from '../lib/sound';
 import { notifyAdminsForPendingBanner } from '../services/adminNotificationService';
-import { dispatchCustomerReadyForPickupPush, dispatchOrderMessagePush, savePushTokenToUserAccount } from '../services/pushNotificationService';
+import { dispatchCustomerReadyForPickupPush, dispatchOrderMessagePush, savePushTokenToUserAccount, setActivePushRestaurantId } from '../services/pushNotificationService';
 import { completeOrderDeliveryWithCodSettlement } from '../utils/codSettlement';
 import {
   OWNER_TEST_EMAIL,
@@ -85,13 +103,15 @@ import {
   CloudRain,
   Car,
   Lock,
-  Phone
+  Phone,
+  Ban
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import imageCompression from 'browser-image-compression';
 import RestaurantAgreementGate from './RestaurantAgreementGate';
 import RestaurantQrPromotions from './RestaurantQrPromotions';
 import { getInHouseDriverTierInfo, hasInHouseDriverProgram, hasOnlyInHouseBicycleDrivers, shouldDispatchToPlatformDrivers } from '../utils/restaurantUtils';
+import { EmergencyReason, getEmergencyReasonLabel, resolveEmergencyReason } from '../utils/emergency';
 
 interface AdOption {
   id: string;
@@ -256,7 +276,7 @@ export default function RestaurantPortal() {
     updatedAt: number;
   }>>({});
   const fetchedEtaKeysRef = useRef<Record<string, number>>({});
-  const [activeTab, setActiveTab] = useState<'orders' | 'menu' | 'drivers' | 'customers' | 'promo' | 'settings'>('orders');
+  const [activeTab, setActiveTab] = useState<'orders' | 'menu' | 'drivers' | 'customers' | 'promo' | 'emergency' | 'settings'>('orders');
   const [selectedCustomerForOrders, setSelectedCustomerForOrders] = useState<any | null>(null);
   const [customerSearchInput, setCustomerSearchInput] = useState('');
   const [ordersTab, setOrdersTab] = useState<'active' | 'history'>('active');
@@ -284,7 +304,14 @@ export default function RestaurantPortal() {
   const [spotSettingsMessage, setSpotSettingsMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [pickupPushSendingIds, setPickupPushSendingIds] = useState<string[]>([]);
   const [pickupPushFeedback, setPickupPushFeedback] = useState<Record<string, { type: 'success' | 'error'; text: string }>>({});
-  const [weatherToggleBusy, setWeatherToggleBusy] = useState<'weatherEmergencyLockOrders' | 'weatherEmergencyCarsOnly' | 'weatherEmergencyDelayWarning' | null>(null);
+  const [weatherToggleBusy, setWeatherToggleBusy] = useState<'weatherEmergencyLockOrders' | 'weatherEmergencyCarsOnly' | 'weatherEmergencyDelayWarning' | 'weatherEmergencyReason' | null>(null);
+  const [prepModalOrder, setPrepModalOrder] = useState<Order | null>(null);
+  const [prepMinutesInput, setPrepMinutesInput] = useState('');
+  const [prepTimeError, setPrepTimeError] = useState<string | null>(null);
+  const [isSavingPrepTime, setIsSavingPrepTime] = useState(false);
+  const [deferredPrepOrderIds, setDeferredPrepOrderIds] = useState<string[]>([]);
+  const [batchProposalModal, setBatchProposalModal] = useState<SmartBatchProposal | null>(null);
+  const [isApplyingBatchProposal, setIsApplyingBatchProposal] = useState(false);
   const [chatOrderId, setChatOrderId] = useState<string | null>(null);
   const [orderChatMessages, setOrderChatMessages] = useState<OrderMessage[]>([]);
   const [orderChatInput, setOrderChatInput] = useState('');
@@ -313,6 +340,7 @@ export default function RestaurantPortal() {
     description: string;
   } | null>(null);
   const [isDeletingMenuTarget, setIsDeletingMenuTarget] = useState(false);
+  const [togglingStockProductId, setTogglingStockProductId] = useState<string | null>(null);
   const [menuActionFeedback, setMenuActionFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const [addOnGroups, setAddOnGroups] = useState<MenuAddOnGroup[]>([]);
@@ -1330,44 +1358,72 @@ export default function RestaurantPortal() {
       return;
     }
 
-    if (ordersToBatch.length > 3) {
-      setBatchMessage({ type: 'error', text: 'Cannot batch: A single batch cannot exceed 3 orders.' });
+    if (ordersToBatch.length > 4) {
+      setBatchMessage({ type: 'error', text: 'Cannot batch: A single batch cannot exceed 4 orders.' });
       return;
     }
 
-    // Validate status - can only batch pending/preparing/paid/ready_for_collection orders that are not already assigned to drivers
     const invalidStatusOrder = ordersToBatch.find(o => !['pending', 'preparing', 'paid', 'ready_for_collection'].includes(o.status));
     if (invalidStatusOrder) {
       setBatchMessage({ type: 'error', text: `Cannot batch: Order #${invalidStatusOrder.id.slice(-6).toUpperCase()} is already ${invalidStatusOrder.status}.` });
       return;
     }
 
-    // Validate they aren't already assigned to a driver
     const alreadyAssigned = ordersToBatch.find(o => o.driverId);
     if (alreadyAssigned) {
       setBatchMessage({ type: 'error', text: `Cannot batch: Order #${alreadyAssigned.id.slice(-6).toUpperCase()} is already assigned to a driver.` });
       return;
     }
 
-    // Validate they aren't already part of another batch
     const alreadyBatched = ordersToBatch.find(o => o.batchId);
     if (alreadyBatched) {
       setBatchMessage({ type: 'error', text: `Cannot batch: Order #${alreadyBatched.id.slice(-6).toUpperCase()} is already in another batch.` });
       return;
     }
 
-    // Validate maximum customer distance constraint of 2.5km
-    for (let i = 0; i < ordersToBatch.length; i++) {
-      for (let j = i + 1; j < ordersToBatch.length; j++) {
-        const o1 = ordersToBatch[i];
-        const o2 = ordersToBatch[j];
-        if (o1.location?.lat && o1.location?.lng && o2.location?.lat && o2.location?.lng) {
-          const dist = calculateDistance(o1.location.lat, o1.location.lng, o2.location.lat, o2.location.lng);
-          if (dist > 2.5) {
-            setBatchMessage({ type: 'error', text: `Cannot batch: Distance between ${o1.customerName} and ${o2.customerName} is ${dist.toFixed(2)}km (maximum allowed is 2.5km).` });
-            return;
+    const restLoc = {
+      lat: Number(restaurant.lat || ordersToBatch[0].pickupLocation?.lat || ordersToBatch[0].location?.lat || 0),
+      lng: Number(restaurant.lng || ordersToBatch[0].pickupLocation?.lng || ordersToBatch[0].location?.lng || 0),
+    };
+
+    const hasAllReadyTimes = ordersToBatch.every(o => o.status === 'ready_for_collection' || Boolean(o.estimatedReadyAt));
+    let orderedOrders = ordersToBatch;
+    let combinedReadyAtIso: string | undefined;
+
+    if (hasAllReadyTimes && isValidCoordinates(restLoc.lat, restLoc.lng)) {
+      const evalResult = evaluateSmartBatchGroup(ordersToBatch, restLoc);
+      if (!evalResult.valid) {
+        setBatchMessage({ type: 'error', text: `Cannot batch: ${evalResult.reason || 'Orders do not meet anti-zig-zag & 5-min ready rules.'}` });
+        return;
+      }
+      orderedOrders = evalResult.orderedOrders;
+      combinedReadyAtIso = evalResult.combinedReadyAtIso;
+    } else {
+      // Fallback spatial check if prep times have not been entered yet
+      for (let i = 0; i < ordersToBatch.length; i++) {
+        for (let j = i + 1; j < ordersToBatch.length; j++) {
+          const o1 = ordersToBatch[i];
+          const o2 = ordersToBatch[j];
+          if (o1.location?.lat && o1.location?.lng && o2.location?.lat && o2.location?.lng) {
+            const dist = calculateDistance(o1.location.lat, o1.location.lng, o2.location.lat, o2.location.lng);
+            if (dist > 2.5) {
+              setBatchMessage({ type: 'error', text: `Cannot batch: Detour distance between ${o1.customerName} and ${o2.customerName} is ${dist.toFixed(2)}km (max 2.5km).` });
+              return;
+            }
+            if (isValidCoordinates(restLoc.lat, restLoc.lng)) {
+              const cone = getBearingDifference(getBearing(restLoc, o1.location), getBearing(restLoc, o2.location));
+              if (cone > 45) {
+                setBatchMessage({ type: 'error', text: `Cannot batch: Route direction difference is ${Math.round(cone)}° (max 45° allowed).` });
+                return;
+              }
+            }
           }
         }
+      }
+      if (isValidCoordinates(restLoc.lat, restLoc.lng)) {
+        orderedOrders = [...ordersToBatch].sort(
+          (a, b) => getHaversineDistance(restLoc, a.location) - getHaversineDistance(restLoc, b.location)
+        );
       }
     }
 
@@ -1376,9 +1432,8 @@ export default function RestaurantPortal() {
       const batchCreatedAt = new Date().toISOString();
       const basePercentage = getEffectiveCommissionPercentage(restaurant);
 
-      // Batch and update in Firestore (no commission or customer discounts)
-      for (let idx = 0; idx < ordersToBatch.length; idx++) {
-        const o = ordersToBatch[idx];
+      for (let idx = 0; idx < orderedOrders.length; idx++) {
+        const o = orderedOrders[idx];
         const isFirst = idx === 0;
 
         await updateDoc(doc(db, 'orders', o.id), {
@@ -1388,16 +1443,26 @@ export default function RestaurantPortal() {
           batchCreatedAt,
           isFirstInBatch: isFirst,
           batchAddedOrder: !isFirst,
+          batchStopOrder: idx + 1,
+          ...(combinedReadyAtIso ? { estimatedReadyAt: combinedReadyAtIso } : {}),
           appliedCommissionPercentage: basePercentage,
           smallOrderFee: 0,
           splitFromThreeOrderBatchDueToNoCar: false
         });
       }
 
+      if (combinedReadyAtIso && orderedOrders[0]) {
+        void evaluateEtaScheduledDispatch(
+          db,
+          { ...orderedOrders[0], batchId: newBatchId, isFirstInBatch: true, estimatedReadyAt: combinedReadyAtIso },
+          restaurant
+        );
+      }
+
       setSelectedOrderIds([]);
       setBatchMessage({
         type: 'success',
-        text: `Batch created successfully! ${ordersToBatch.length} orders batched.`
+        text: `Batch created successfully! ${orderedOrders.length} stops ordered outbound.`
       });
     } catch (err: any) {
       console.error('Error creating batch:', err);
@@ -1409,15 +1474,11 @@ export default function RestaurantPortal() {
     if (!restaurant) return;
     setBatchMessage(null);
 
-    // Get all orders that have this batch ID
     const batchOrders = orders.filter(o => o.batchId === targetBatchId);
     if (batchOrders.length === 0) return;
 
-    // Check if the batch is ready or if ready to collect was pressed.
-    // If orders are still in pending batch status and haven't reached 'ready' / 'ready_for_collection',
-    // show a clear message instead of attempting invalid update or failing security rules.
     const isAutoTimeout = batchOrders.every(o => {
-      if (!o.batchCreatedAt) return false;
+      if (!o.batchCreatedAt || o.estimatedReadyAt) return false;
       const elapsed = Math.floor((Date.now() - new Date(o.batchCreatedAt).getTime()) / 1000);
       return elapsed >= 600;
     });
@@ -1435,11 +1496,10 @@ export default function RestaurantPortal() {
     try {
       let takebackAccumulator = 0;
       let activeDiscountReturnAccumulator = 0;
-      let wasSmallOrderFeeWaived = false;
+      const wasSmallOrderFeeWaived = false;
       const basePercentage = getEffectiveCommissionPercentage(restaurant);
 
       for (const o of batchOrders) {
-        // Calculate the 3% discount amount for this order
         const appliedPercentage = o.appliedCommissionPercentage ?? basePercentage;
         const subtotal = o.items.reduce((s, item) => s + (item.price * item.quantity), 0);
         const discountAmount = appliedPercentage < basePercentage
@@ -1459,11 +1519,11 @@ export default function RestaurantPortal() {
           batchCreatedAt: null,
           isFirstInBatch: null,
           batchAddedOrder: null,
+          batchStopOrder: null,
           appliedCommissionPercentage: null,
           smallOrderFee: 0,
         });
 
-        // Re-trigger driver queue search if order is ready or already preparing on platform-driver dispatch
         const oRestLoc = o.pickupLocation || { lat: restaurant.lat || o.location?.lat || 0, lng: restaurant.lng || o.location?.lng || 0 };
         const oDistKm = getEffectiveDeliveryDistanceKm(o, oRestLoc);
         const shouldRequeueOnPreparing = o.status === 'preparing' && shouldDispatchToPlatformDrivers(restaurant, oDistKm, driverLocations);
@@ -1475,21 +1535,20 @@ export default function RestaurantPortal() {
             batchStatus: undefined,
             isFirstInBatch: undefined,
             batchAddedOrder: undefined,
+            batchStopOrder: undefined,
             appliedCommissionPercentage: undefined,
             smallOrderFee: 0,
             totalAmount: o.totalAmount
           } as Order;
-          await findAndQueueDrivers(db, updatedOrderForQueue, restaurant);
+          await evaluateEtaScheduledDispatch(db, updatedOrderForQueue, restaurant, {
+            forceImmediate: o.status === 'ready_for_collection' || !o.estimatedReadyAt
+          });
         }
       }
 
-      // Discount Return Engine: Restaurants are allowed to choose not to batch orders.
-      // If a batch is dissolved, only take back the discount given to them (adjusting commission back to baseline).
       let penaltyAccumulator = 0;
       if (wasSmallOrderFeeWaived) {
-        // Only return the discount given (no flat R5 clawback penalty charged)
         penaltyAccumulator = takebackAccumulator + activeDiscountReturnAccumulator;
-        // Do not double-add delivered takebacks to pendingTakebackAmount
         takebackAccumulator = 0;
       }
 
@@ -1545,25 +1604,215 @@ export default function RestaurantPortal() {
     if (batchOrders.length === 0) return;
 
     try {
-      // Update all orders in the batch to ready_for_collection and status = ready
       for (const bo of batchOrders) {
         await updateDoc(doc(db, 'orders', bo.id), {
           status: 'ready_for_collection',
-          batchStatus: 'ready'
+          batchStatus: 'ready',
+          scheduledDispatchAt: null,
         });
       }
 
-      // Trigger automatic driver assignment on the first order representing the batch if not already assigned or offered
       const firstOrder = batchOrders.find(o => o.isFirstInBatch) || batchOrders[0];
       const batchAlreadyAssignedOrOffered = batchOrders.some(o => o.driverId || o.assignmentStatus === 'offered');
       if (firstOrder && !batchAlreadyAssignedOrOffered) {
-        await findAndQueueDrivers(db, { ...firstOrder, status: 'ready_for_collection' }, restaurant);
+        await evaluateEtaScheduledDispatch(
+          db,
+          { ...firstOrder, status: 'ready_for_collection', scheduledDispatchAt: undefined },
+          restaurant,
+          { forceImmediate: true }
+        );
       }
 
       setBatchMessage({ type: 'success', text: 'All orders in batch marked Ready for Collection!' });
     } catch (err: any) {
       console.error('Error marking batch ready:', err);
       setBatchMessage({ type: 'error', text: err.message || 'Failed to mark batch ready.' });
+    }
+  };
+
+  const openPrepTimeModal = (order: Order) => {
+    setPrepModalOrder(order);
+    setPrepMinutesInput(order.estimatedPrepMinutes ? String(order.estimatedPrepMinutes) : '');
+    setPrepTimeError(null);
+  };
+
+  const handleConfirmPrepTime = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!prepModalOrder || isSavingPrepTime) return;
+
+    const parsedMins = Number(prepMinutesInput.trim());
+    if (!Number.isInteger(parsedMins) || parsedMins < 1 || parsedMins > 180) {
+      setPrepTimeError('Enter whole minutes between 1 and 180.');
+      return;
+    }
+
+    setIsSavingPrepTime(true);
+    setPrepTimeError(null);
+
+    try {
+      const targetOrder = prepModalOrder;
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const readyIso = new Date(nowMs + parsedMins * 60_000).toISOString();
+      const isPickup = isPickupOrderRecord(targetOrder);
+      const nextStatus = (targetOrder.status === 'pending' || targetOrder.status === 'paid') ? 'preparing' : targetOrder.status;
+      const canScheduleDispatch = !isPickup && !targetOrder.driverId && targetOrder.assignmentStatus !== 'offered' && targetOrder.assignmentStatus !== 'accepted';
+
+      const updateFields: Record<string, any> = {
+        status: nextStatus,
+        restaurantAcceptedAt: targetOrder.restaurantAcceptedAt || nowIso,
+        estimatedPrepMinutes: parsedMins,
+        prepAcceptedAt: nowIso,
+        estimatedReadyAt: readyIso,
+        ...(canScheduleDispatch ? { assignmentStatus: 'pending' } : {}),
+      };
+
+      await updateDoc(doc(db, 'orders', targetOrder.id), updateFields);
+      setDeferredPrepOrderIds(prev => prev.filter(id => id !== targetOrder.id));
+      setPrepModalOrder(null);
+      setPrepMinutesInput('');
+
+      const updatedOrder: Order = {
+        ...targetOrder,
+        ...updateFields,
+      };
+
+      if (canScheduleDispatch) {
+        if (updatedOrder.batchId) {
+          await evaluateEtaScheduledDispatch(db, updatedOrder, restaurant);
+        } else {
+          const proposal = findSmartBatchCandidatesForOrder(updatedOrder, orders, restaurant, nowMs);
+          if (proposal) {
+            setBatchProposalModal(proposal);
+          } else {
+            await evaluateEtaScheduledDispatch(db, updatedOrder, restaurant);
+          }
+        }
+      }
+    } catch (err: any) {
+      console.error('Failed to save prep time:', err);
+      setPrepTimeError(err?.message || 'Failed to save preparation time.');
+    } finally {
+      setIsSavingPrepTime(false);
+    }
+  };
+
+  const handleRemoveCandidateFromProposal = async (removeOrderId: string) => {
+    if (!batchProposalModal || isApplyingBatchProposal) return;
+    const remainingCandidates = batchProposalModal.candidateOrders.filter(o => o.id !== removeOrderId);
+
+    if (remainingCandidates.length === 0) {
+      const anchor = batchProposalModal.anchorOrder;
+      setBatchProposalModal(null);
+      await evaluateEtaScheduledDispatch(db, anchor, restaurant);
+      return;
+    }
+
+    const restLoc = batchProposalModal.anchorOrder.pickupLocation && isValidCoordinates(batchProposalModal.anchorOrder.pickupLocation.lat, batchProposalModal.anchorOrder.pickupLocation.lng)
+      ? batchProposalModal.anchorOrder.pickupLocation
+      : {
+          lat: Number(restaurant?.lat || batchProposalModal.anchorOrder.location?.lat || 0),
+          lng: Number(restaurant?.lng || batchProposalModal.anchorOrder.location?.lng || 0),
+        };
+
+    const reEval = evaluateSmartBatchGroup([batchProposalModal.anchorOrder, ...remainingCandidates], restLoc);
+    if (!reEval.valid) {
+      const anchor = batchProposalModal.anchorOrder;
+      setBatchProposalModal(null);
+      await evaluateEtaScheduledDispatch(db, anchor, restaurant);
+      return;
+    }
+
+    setBatchProposalModal({
+      anchorOrder: batchProposalModal.anchorOrder,
+      candidateOrders: remainingCandidates,
+      evaluation: reEval,
+    });
+  };
+
+  const handleApproveSmartBatchProposal = async () => {
+    if (!batchProposalModal || !restaurant || isApplyingBatchProposal) return;
+    setIsApplyingBatchProposal(true);
+    try {
+      const existingBatchOrder = batchProposalModal.candidateOrders.find(o => o.batchId);
+      const targetBatchId = existingBatchOrder?.batchId || ('batch_' + Math.random().toString(36).substring(2, 9));
+      const batchCreatedAt = existingBatchOrder?.batchCreatedAt || new Date().toISOString();
+      const basePercentage = getEffectiveCommissionPercentage(restaurant);
+      const ordered = batchProposalModal.evaluation.orderedOrders;
+      const combinedReadyAtIso = batchProposalModal.evaluation.combinedReadyAtIso;
+
+      for (let idx = 0; idx < ordered.length; idx++) {
+        const o = ordered[idx];
+        const isFirst = idx === 0;
+        const canResetStatus = !o.driverId && o.assignmentStatus !== 'offered' && o.assignmentStatus !== 'accepted';
+        await updateDoc(doc(db, 'orders', o.id), {
+          batchId: targetBatchId,
+          is_batched: true,
+          batchStatus: 'pending',
+          batchCreatedAt,
+          isFirstInBatch: isFirst,
+          batchAddedOrder: !isFirst,
+          batchStopOrder: idx + 1,
+          estimatedReadyAt: combinedReadyAtIso,
+          appliedCommissionPercentage: basePercentage,
+          smallOrderFee: 0,
+          splitFromThreeOrderBatchDueToNoCar: false,
+          ...(canResetStatus ? { assignmentStatus: 'pending' } : {}),
+        });
+      }
+
+      const repOrder: Order = {
+        ...ordered[0],
+        batchId: targetBatchId,
+        isFirstInBatch: true,
+        batchStopOrder: 1,
+        estimatedReadyAt: combinedReadyAtIso,
+        assignmentStatus: (!ordered[0].driverId && ordered[0].assignmentStatus !== 'offered' && ordered[0].assignmentStatus !== 'accepted')
+          ? 'pending'
+          : ordered[0].assignmentStatus,
+      };
+
+      setBatchProposalModal(null);
+      setBatchMessage({
+        type: 'success',
+        text: `Batch approved (${ordered.length} stops, +${batchProposalModal.evaluation.detourKm.toFixed(1)} km detour). Dispatch synced to driver ETA.`
+      });
+
+      await evaluateEtaScheduledDispatch(db, repOrder, restaurant);
+    } catch (err: any) {
+      console.error('Error approving smart batch:', err);
+      setBatchMessage({ type: 'error', text: err?.message || 'Failed to approve batch.' });
+    } finally {
+      setIsApplyingBatchProposal(false);
+    }
+  };
+
+  const handleRejectSmartBatchProposal = async () => {
+    if (!batchProposalModal || isApplyingBatchProposal) return;
+    setIsApplyingBatchProposal(true);
+    try {
+      const { anchorOrder, candidateOrders } = batchProposalModal;
+      const anchorDismissed = new Set(anchorOrder.smartBatchDismissedIds || []);
+      candidateOrders.forEach(c => anchorDismissed.add(c.id));
+
+      await updateDoc(doc(db, 'orders', anchorOrder.id), {
+        smartBatchDismissedIds: Array.from(anchorDismissed),
+      });
+
+      for (const cand of candidateOrders) {
+        const candDismissed = new Set(cand.smartBatchDismissedIds || []);
+        candDismissed.add(anchorOrder.id);
+        await updateDoc(doc(db, 'orders', cand.id), {
+          smartBatchDismissedIds: Array.from(candDismissed),
+        });
+      }
+
+      setBatchProposalModal(null);
+      await evaluateEtaScheduledDispatch(db, anchorOrder, restaurant);
+    } catch (err: any) {
+      console.error('Error rejecting smart batch:', err);
+    } finally {
+      setIsApplyingBatchProposal(false);
     }
   };
 
@@ -2003,8 +2252,8 @@ export default function RestaurantPortal() {
           }
         }
 
-        // Automatic batch countdown check (strict 5-minute/300s dissolution for pending batches)
-        if (order.batchId && order.batchStatus === 'pending' && order.batchCreatedAt && !processedBatches.has(order.batchId)) {
+        // Automatic batch countdown check (strict 5-minute/300s dissolution only for legacy manual batches without prep sync)
+        if (order.batchId && order.batchStatus === 'pending' && order.batchCreatedAt && !order.estimatedReadyAt && !processedBatches.has(order.batchId)) {
           processedBatches.add(order.batchId);
           const createdAtTime = new Date(order.batchCreatedAt).getTime();
           const elapsed = Math.floor((Date.now() - createdAtTime) / 1000);
@@ -2062,14 +2311,13 @@ export default function RestaurantPortal() {
     });
   }, [orders, driverLocations, driverProfileMap, ownerTestUserIds, restaurant]);
 
-  // Live 1-second tick only while any active delivery order has a pending driver offer countdown
+  // Live 1-second tick while any active order has a pending driver offer OR scheduled prep dispatch countdown
   const hasActiveDriverOffer = useMemo(
     () =>
       orders.some(
         o =>
           (o.status === 'preparing' || o.status === 'ready_for_collection') &&
-          o.assignmentStatus === 'offered' &&
-          !o.driverId
+          ((o.assignmentStatus === 'offered' && !o.driverId) || o.assignmentStatus === 'scheduled_prep' || Boolean(o.estimatedReadyAt))
       ),
     [orders]
   );
@@ -2346,8 +2594,12 @@ export default function RestaurantPortal() {
     if (!user?.uid || !restaurant?.id || typeof window === 'undefined') return;
     const role = String(authUserInfo?.role || profile?.role || '').toLowerCase();
     const isAdminOrSystemOwner = isSystemOwnerEmail(user.email) || ['owner', 'admin', 'admin_senior', 'admin_junior'].includes(role);
-    if (isAdminOrSystemOwner) return;
+    if (isAdminOrSystemOwner) {
+      setActivePushRestaurantId(null);
+      return;
+    }
 
+    setActivePushRestaurantId(restaurant.id);
     const win = window as any;
     const token =
       win.NATIVE_PUSH_TOKEN ||
@@ -2356,7 +2608,16 @@ export default function RestaurantPortal() {
       localStorage.getItem('native_expo_push_token');
     if (typeof token === 'string' && token.trim()) {
       void savePushTokenToUserAccount(token, user.uid, restaurant.id);
+    } else if (win.ReactNativeWebView?.postMessage) {
+      try {
+        win.ReactNativeWebView.postMessage(JSON.stringify({ type: 'GET_PUSH_TOKEN' }));
+        win.ReactNativeWebView.postMessage(JSON.stringify({ type: 'REQUEST_PUSH_TOKEN' }));
+      } catch {}
     }
+
+    return () => {
+      setActivePushRestaurantId(null);
+    };
   }, [user?.uid, user?.email, restaurant?.id, authUserInfo?.role, profile?.role]);
 
   // Sync restaurant address with linked account profile if needed
@@ -2488,12 +2749,25 @@ export default function RestaurantPortal() {
           if (restaurant?.franchiseId) {
             setFranchiseHqRestaurant(data);
           } else {
-            setRestaurant(prev => (prev && prev.id === data.id) ? { ...prev, menus: data.menus || [] } : prev);
+            setRestaurant(prev => (prev && prev.id === data.id) ? { ...prev, menus: data.menus || [], outOfStockProductIds: data.outOfStockProductIds || [] } : prev);
           }
         }
       },
       (error) => console.warn('Error listening to menu pages:', error)
     );
+
+    const unsubOutletStock = restaurant?.franchiseId
+      ? onSnapshot(
+          doc(db, 'restaurants', currentRestaurantId),
+          (snap) => {
+            if (snap.exists()) {
+              const data = snap.data() as Restaurant;
+              setRestaurant(prev => (prev && prev.id === currentRestaurantId) ? { ...prev, outOfStockProductIds: data.outOfStockProductIds || [] } : prev);
+            }
+          },
+          (error) => console.warn('Error listening to outlet stock state:', error)
+        )
+      : () => {};
 
     const settingsPath = 'settings/business';
     const unsubSettings = onSnapshot(doc(db, settingsPath), (snap) => {
@@ -2512,6 +2786,7 @@ export default function RestaurantPortal() {
       unsubPopUpExtras();
       unsubAdImages();
       unsubMenusSource();
+      unsubOutletStock();
       unsubSettings();
     };
   }, [authUserInfo, restaurant?.id, restaurant?.franchiseId]);
@@ -2598,51 +2873,61 @@ export default function RestaurantPortal() {
 
   const updateOrderStatus = async (orderId: string, status: string) => {
     try {
+      const targetOrder = orders.find(o => o.id === orderId);
+      const isPickup = isPickupOrderRecord(targetOrder);
+
       if (status === 'delivered') {
         await completeOrderDeliveryWithCodSettlement(db, orderId);
       } else {
-        await updateDoc(doc(db, 'orders', orderId), { status });
+        const patch: Record<string, any> = { status };
+        if (status === 'preparing' && !targetOrder?.restaurantAcceptedAt) {
+          patch.restaurantAcceptedAt = new Date().toISOString();
+        }
+        if (
+          status === 'preparing' &&
+          !isPickup &&
+          !targetOrder?.driverId &&
+          targetOrder?.assignmentStatus !== 'offered' &&
+          !targetOrder?.estimatedReadyAt
+        ) {
+          patch.assignmentStatus = 'awaiting_prep_time';
+        }
+        if (status === 'ready_for_collection') {
+          patch.scheduledDispatchAt = null;
+        }
+        await updateDoc(doc(db, 'orders', orderId), patch);
       }
 
-      // Immediately look for a platform driver when the restaurant accepts the order,
-      // unless the restaurant has in-house drivers handling <=3km or motorized (motorcycle/scooter/car) in-house drivers for >3km.
-      if (status === 'preparing') {
-        const orderToAssign = orders.find(o => o.id === orderId);
+      // If marked preparing and prep timing is already present, schedule/trigger via ETA dispatcher
+      if (status === 'preparing' && targetOrder && !isPickup) {
         const batchAlreadyHasDriverOrOffer = Boolean(
-          orderToAssign?.batchId &&
+          targetOrder.batchId &&
           orders.some(
             o =>
-              o.batchId === orderToAssign.batchId &&
+              o.batchId === targetOrder.batchId &&
               o.status !== 'cancelled' &&
               (o.driverId || o.assignmentStatus === 'offered')
           )
         );
         if (
-          orderToAssign &&
-          !orderToAssign.isCollection &&
-          orderToAssign.orderType !== 'collection' &&
-          !orderToAssign.driverId &&
-          orderToAssign.assignmentStatus !== 'offered' &&
-          !batchAlreadyHasDriverOrOffer
+          !targetOrder.driverId &&
+          targetOrder.assignmentStatus !== 'offered' &&
+          !batchAlreadyHasDriverOrOffer &&
+          targetOrder.estimatedReadyAt
         ) {
-          const distKm = await resolveOrderDistanceForDispatch(orderToAssign);
-          if (shouldDispatchToPlatformDrivers(restaurant, distKm, driverLocations)) {
-            await findAndQueueDrivers(db, { ...orderToAssign, status: 'preparing' }, restaurant);
-          }
+          await evaluateEtaScheduledDispatch(db, { ...targetOrder, status: 'preparing' }, restaurant);
         }
       }
 
-      // Trigger automatic driver assignment when marked Ready for Collection if not already assigned or actively offered
-      if (status === 'ready_for_collection') {
-        const orderToAssign = orders.find(o => o.id === orderId);
-        if (
-          orderToAssign &&
-          !orderToAssign.isCollection &&
-          orderToAssign.orderType !== 'collection' &&
-          !orderToAssign.driverId &&
-          orderToAssign.assignmentStatus !== 'offered'
-        ) {
-          await findAndQueueDrivers(db, { ...orderToAssign, status: 'ready_for_collection' }, restaurant);
+      // Trigger immediate driver dispatch when marked Ready for Collection (early ready overrides scheduled prep hold)
+      if (status === 'ready_for_collection' && targetOrder && !isPickup) {
+        if (!targetOrder.driverId && targetOrder.assignmentStatus !== 'offered') {
+          await evaluateEtaScheduledDispatch(
+            db,
+            { ...targetOrder, status: 'ready_for_collection', scheduledDispatchAt: undefined },
+            restaurant,
+            { forceImmediate: true }
+          );
         }
       }
 
@@ -2674,11 +2959,13 @@ export default function RestaurantPortal() {
   ) => {
     if (!restaurant?.id || weatherToggleBusy) return;
     const nextValue = !Boolean(restaurant[field]);
+    const currentReason = resolveEmergencyReason(restaurant);
     const nowIso = new Date().toISOString();
     setWeatherToggleBusy(field);
     try {
       await updateDoc(doc(db, 'restaurants', restaurant.id), {
         [field]: nextValue,
+        weatherEmergencyReason: currentReason,
         weatherEmergencyUpdatedAt: nowIso,
       });
       setRestaurant((prev) =>
@@ -2686,6 +2973,33 @@ export default function RestaurantPortal() {
           ? {
               ...prev,
               [field]: nextValue,
+              weatherEmergencyReason: currentReason,
+              weatherEmergencyUpdatedAt: nowIso,
+            }
+          : prev
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `restaurants/${restaurant.id}`);
+    } finally {
+      setWeatherToggleBusy(null);
+    }
+  };
+
+  const handleSetEmergencyReason = async (reason: EmergencyReason) => {
+    if (!restaurant?.id || weatherToggleBusy) return;
+    if (resolveEmergencyReason(restaurant) === reason && restaurant.weatherEmergencyReason === reason) return;
+    const nowIso = new Date().toISOString();
+    setWeatherToggleBusy('weatherEmergencyReason');
+    try {
+      await updateDoc(doc(db, 'restaurants', restaurant.id), {
+        weatherEmergencyReason: reason,
+        weatherEmergencyUpdatedAt: nowIso,
+      });
+      setRestaurant((prev) =>
+        prev
+          ? {
+              ...prev,
+              weatherEmergencyReason: reason,
               weatherEmergencyUpdatedAt: nowIso,
             }
           : prev
@@ -2867,10 +3181,35 @@ export default function RestaurantPortal() {
           const nextSearch = params.toString();
           window.history.replaceState({}, '', `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`);
         } catch {}
-        void updateOrderStatus(matchedOrder.id, orderAction === 'accept' ? 'preparing' : 'cancelled');
+        if (orderAction === 'accept') {
+          void updateOrderStatus(matchedOrder.id, 'preparing').then(() => {
+            if (!matchedOrder.estimatedPrepMinutes) {
+              openPrepTimeModal({ ...matchedOrder, status: 'preparing' });
+            }
+          });
+        } else {
+          void updateOrderStatus(matchedOrder.id, 'cancelled');
+        }
       }
     }
   }, [orders, routeLocation.search]);
+
+  // Auto-open custom prep time pop-up when an accepted delivery order is awaiting prep time (e.g. accepted from lock-screen push)
+  useEffect(() => {
+    if (prepModalOrder || batchProposalModal || orders.length === 0) return;
+    const awaitingOrder = orders.find(
+      o =>
+        !isPickupOrderRecord(o) &&
+        o.status === 'preparing' &&
+        o.assignmentStatus === 'awaiting_prep_time' &&
+        !o.estimatedPrepMinutes &&
+        !o.driverId &&
+        !deferredPrepOrderIds.includes(o.id)
+    );
+    if (awaitingOrder) {
+      openPrepTimeModal(awaitingOrder);
+    }
+  }, [orders, prepModalOrder, batchProposalModal, deferredPrepOrderIds]);
 
   // Listen to messages for the currently open order chat
   useEffect(() => {
@@ -3101,6 +3440,48 @@ export default function RestaurantPortal() {
     });
   };
 
+  const handleToggleProductStock = async (product: FoodProduct) => {
+    if (!restaurant?.id || togglingStockProductId) return;
+    const nextOutOfStock = !isProductOutOfStock(product, restaurant);
+    setTogglingStockProductId(product.id);
+    setMenuActionFeedback(null);
+
+    try {
+      if (restaurant.franchiseId) {
+        const nextIds = nextOutOfStock
+          ? Array.from(new Set([...(restaurant.outOfStockProductIds || []), product.id]))
+          : (restaurant.outOfStockProductIds || []).filter((id) => id !== product.id);
+        await updateDoc(doc(db, 'restaurants', restaurant.id), {
+          outOfStockProductIds: nextOutOfStock ? arrayUnion(product.id) : arrayRemove(product.id),
+        });
+        setRestaurant((prev) => (prev && prev.id === restaurant.id ? { ...prev, outOfStockProductIds: nextIds } : prev));
+        setAssignedRestaurants((prev) =>
+          prev.map((r) => (r.id === restaurant.id ? { ...r, outOfStockProductIds: nextIds } : r))
+        );
+      } else {
+        await updateDoc(doc(db, 'products', product.id), {
+          isOutOfStock: nextOutOfStock,
+          outOfStockUpdatedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      setMenuActionFeedback({
+        type: 'success',
+        text: nextOutOfStock
+          ? `${product.name} marked Out of Stock on customer menus.`
+          : `${product.name} is back In Stock and available for ordering.`,
+      });
+    } catch (error) {
+      console.error('Error updating product stock state:', error);
+      setMenuActionFeedback({
+        type: 'error',
+        text: `Could not update stock status for ${product.name}. Please try again.`,
+      });
+    } finally {
+      setTogglingStockProductId(null);
+    }
+  };
+
   const handleSaveAddOnGroup = async (groupData: Partial<MenuAddOnGroup>) => {
     if (!restaurant?.id) return;
     try {
@@ -3306,8 +3687,21 @@ export default function RestaurantPortal() {
   const batchQualificationMap = React.useMemo(() => {
     const active = orders.filter(o => o.status !== 'delivered' && o.status !== 'cancelled');
     const map: { [orderId: string]: { label: string; bgClass: string; partnerOrderIds: string[] } } = {};
-    const unbatched = active.filter(o => !o.batchId && !o.isCollection && o.orderType !== 'collection' && ['pending', 'paid', 'preparing', 'ready_for_collection'].includes(o.status));
+    const unbatched = active.filter(
+      o =>
+        !o.batchId &&
+        !isPickupOrderRecord(o) &&
+        !o.driverId &&
+        ['preparing', 'ready_for_collection'].includes(o.status) &&
+        (o.status === 'ready_for_collection' || Boolean(o.estimatedReadyAt))
+    );
     if (unbatched.length < 2) return map;
+
+    const restLoc = {
+      lat: Number(restaurant?.lat || unbatched[0]?.pickupLocation?.lat || 0),
+      lng: Number(restaurant?.lng || unbatched[0]?.pickupLocation?.lng || 0),
+    };
+    if (!isValidCoordinates(restLoc.lat, restLoc.lng)) return map;
 
     const clusters: Order[][] = [];
     const visited = new Set<string>();
@@ -3319,16 +3713,14 @@ export default function RestaurantPortal() {
       const currentCluster: Order[] = [o1];
       visited.add(o1.id);
 
-      const t1 = parseOrderDate(o1.createdAt).getTime();
-
       for (let j = i + 1; j < unbatched.length; j++) {
         const o2 = unbatched[j];
         if (visited.has(o2.id)) continue;
-
-        const t2 = parseOrderDate(o2.createdAt).getTime();
-        const diffMins = Math.abs(t1 - t2) / (1000 * 60);
-
-        if (diffMins <= 30) {
+        if ((o1.smartBatchDismissedIds || []).includes(o2.id) || (o2.smartBatchDismissedIds || []).includes(o1.id)) {
+          continue;
+        }
+        const check = evaluateSmartBatchGroup([...currentCluster, o2], restLoc);
+        if (check.valid) {
           currentCluster.push(o2);
           visited.add(o2.id);
           if (currentCluster.length >= 3) break;
@@ -3360,7 +3752,7 @@ export default function RestaurantPortal() {
     });
 
     return map;
-  }, [orders]);
+  }, [orders, restaurant?.lat, restaurant?.lng]);
 
   // When signed in as 236lack@gmail.com, check whether the currently opened restaurant is assigned to another email.
   useEffect(() => {
@@ -3643,11 +4035,11 @@ export default function RestaurantPortal() {
           )}
 
           {/* Navigation Tabs */}
-          <div className="flex bg-white/5 border border-white/10 p-1 rounded-2xl shadow-sm mb-8 max-w-fit overflow-x-auto">
+          <div className="flex bg-white/5 border border-white/10 p-1 rounded-2xl shadow-sm mb-8 max-w-full overflow-x-auto">
             <button 
               onClick={() => setActiveTab('orders')}
               className={cn(
-                "px-6 py-3 rounded-xl text-sm font-bold flex items-center gap-2 transition-all",
+                "px-5 sm:px-6 py-3 rounded-xl text-sm font-bold flex items-center gap-2 transition-all whitespace-nowrap shrink-0 cursor-pointer",
                 activeTab === 'orders' ? "bg-primary text-white shadow-lg" : "text-white/60 hover:text-white"
               )}
             >
@@ -3657,7 +4049,7 @@ export default function RestaurantPortal() {
             <button 
               onClick={() => setActiveTab('menu')}
               className={cn(
-                "px-6 py-3 rounded-xl text-sm font-bold flex items-center gap-2 transition-all",
+                "px-5 sm:px-6 py-3 rounded-xl text-sm font-bold flex items-center gap-2 transition-all whitespace-nowrap shrink-0 cursor-pointer",
                 activeTab === 'menu' ? "bg-primary text-white shadow-lg" : "text-white/60 hover:text-white"
               )}
             >
@@ -3668,7 +4060,7 @@ export default function RestaurantPortal() {
               <button 
                 onClick={() => setActiveTab('drivers')}
                 className={cn(
-                  "px-6 py-3 rounded-xl text-sm font-bold flex items-center gap-2 transition-all cursor-pointer",
+                  "px-5 sm:px-6 py-3 rounded-xl text-sm font-bold flex items-center gap-2 transition-all whitespace-nowrap shrink-0 cursor-pointer",
                   activeTab === 'drivers' ? "bg-primary text-white shadow-lg" : "text-white/60 hover:text-white"
                 )}
               >
@@ -3684,7 +4076,7 @@ export default function RestaurantPortal() {
             <button 
               onClick={() => setActiveTab('customers')}
               className={cn(
-                "px-6 py-3 rounded-xl text-sm font-bold flex items-center gap-2 transition-all cursor-pointer",
+                "px-5 sm:px-6 py-3 rounded-xl text-sm font-bold flex items-center gap-2 transition-all whitespace-nowrap shrink-0 cursor-pointer",
                 activeTab === 'customers' ? "bg-primary text-white shadow-lg" : "text-white/60 hover:text-white"
               )}
             >
@@ -3694,17 +4086,50 @@ export default function RestaurantPortal() {
             <button 
               onClick={() => setActiveTab('promo')}
               className={cn(
-                "px-6 py-3 rounded-xl text-sm font-bold flex items-center gap-2 transition-all cursor-pointer",
+                "px-5 sm:px-6 py-3 rounded-xl text-sm font-bold flex items-center gap-2 transition-all whitespace-nowrap shrink-0 cursor-pointer",
                 activeTab === 'promo' ? "bg-primary text-white shadow-lg" : "text-white/60 hover:text-white"
               )}
             >
               <QrCode size={18} />
               QR Code & Links
             </button>
+            {(() => {
+              const activeEmergencyCount = [
+                restaurant?.weatherEmergencyLockOrders,
+                restaurant?.weatherEmergencyCarsOnly,
+                restaurant?.weatherEmergencyDelayWarning,
+              ].filter(Boolean).length;
+              return (
+                <button
+                  onClick={() => setActiveTab('emergency')}
+                  className={cn(
+                    "px-5 sm:px-6 py-3 rounded-xl text-sm font-bold flex items-center gap-2 transition-all whitespace-nowrap shrink-0 cursor-pointer",
+                    activeTab === 'emergency'
+                      ? "bg-primary text-white shadow-lg"
+                      : activeEmergencyCount > 0
+                        ? "text-amber-300 hover:text-amber-200 bg-amber-500/10"
+                        : "text-white/60 hover:text-white"
+                  )}
+                >
+                  <TriangleAlert size={18} />
+                  Emergency Actions
+                  {activeEmergencyCount > 0 && (
+                    <span className={cn(
+                      "px-2 py-0.5 text-[10px] font-black uppercase tracking-wider rounded-full",
+                      activeTab === 'emergency'
+                        ? "bg-white/25 text-white"
+                        : "bg-amber-500 text-stone-950"
+                    )}>
+                      {activeEmergencyCount} ON
+                    </span>
+                  )}
+                </button>
+              );
+            })()}
             <button 
               onClick={() => setActiveTab('settings')}
               className={cn(
-                "px-6 py-3 rounded-xl text-sm font-bold flex items-center gap-2 transition-all",
+                "px-5 sm:px-6 py-3 rounded-xl text-sm font-bold flex items-center gap-2 transition-all whitespace-nowrap shrink-0 cursor-pointer",
                 activeTab === 'settings' ? "bg-primary text-white shadow-lg" : "text-white/60 hover:text-white"
               )}
             >
@@ -3722,201 +4147,43 @@ export default function RestaurantPortal() {
                 exit={{ opacity: 0, y: -10 }}
                 className="space-y-6"
               >
-                {/* Emergency Weather Action Panel */}
+                {/* Compact Active Emergency Reminder Bar (Orders Tab) */}
                 {(() => {
                   const isLockActive = Boolean(restaurant?.weatherEmergencyLockOrders);
                   const isCarsOnlyActive = Boolean(restaurant?.weatherEmergencyCarsOnly);
                   const isDelayWarnActive = Boolean(restaurant?.weatherEmergencyDelayWarning);
-                  const anyWeatherActive = isLockActive || isCarsOnlyActive || isDelayWarnActive;
+                  if (!isLockActive && !isCarsOnlyActive && !isDelayWarnActive) return null;
+
+                  const activeLabels = [
+                    isLockActive ? 'Orders Locked' : null,
+                    isCarsOnlyActive ? 'Cars Only' : null,
+                    isDelayWarnActive ? 'Delay Warning ON' : null,
+                  ].filter(Boolean) as string[];
+                  const reasonLabel = getEmergencyReasonLabel(resolveEmergencyReason(restaurant));
+
                   return (
-                    <div
-                      className={cn(
-                        "rounded-[2rem] p-5 sm:p-6 border transition-all shadow-lg",
-                        anyWeatherActive
-                          ? "bg-amber-500/[0.08] border-amber-500/40"
-                          : "bg-white/5 border-white/10"
-                      )}
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-                        <div className="flex items-center gap-3">
-                          <div
-                            className={cn(
-                              "w-10 h-10 rounded-2xl flex items-center justify-center border shrink-0",
-                              anyWeatherActive
-                                ? "bg-amber-500/20 border-amber-400/40 text-amber-300"
-                                : "bg-sky-500/15 border-sky-400/30 text-sky-300"
-                            )}
-                          >
-                            <CloudRain size={20} />
-                          </div>
-                          <div>
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <h3 className="text-sm font-black uppercase tracking-wider text-white">
-                                Emergency Weather Action Panel
-                              </h3>
-                              <span
-                                className={cn(
-                                  "px-2.5 py-0.5 rounded-full text-[9px] font-black uppercase tracking-widest border",
-                                  anyWeatherActive
-                                    ? "bg-amber-500/20 border-amber-400/40 text-amber-300 animate-pulse"
-                                    : "bg-emerald-500/15 border-emerald-500/30 text-emerald-300"
-                                )}
-                              >
-                                {anyWeatherActive ? 'Weather Controls Active' : 'Normal Weather Mode'}
-                              </span>
-                            </div>
-                            <p className="text-[11px] text-white/55 font-medium mt-0.5">
-                              Instant overrides during severe weather without changing your daily schedule.
-                            </p>
-                          </div>
+                    <div className="rounded-2xl px-4 py-3 border border-amber-500/40 bg-amber-500/[0.08] flex flex-wrap items-center justify-between gap-3 shadow-sm">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-8 h-8 rounded-xl bg-amber-500/20 border border-amber-400/40 text-amber-300 flex items-center justify-center shrink-0">
+                          <TriangleAlert size={16} />
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-xs font-black uppercase tracking-wider text-amber-200 truncate">
+                            Emergency Active ({reasonLabel}): {activeLabels.join(' • ')}
+                          </p>
+                          <p className="text-[11px] text-white/65 truncate">
+                            Customers see active restrictions and entry delay notices.
+                          </p>
                         </div>
                       </div>
-
-                      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                        {/* 1. Temporary Lock Orders */}
-                        <button
-                          type="button"
-                          disabled={weatherToggleBusy === 'weatherEmergencyLockOrders'}
-                          onClick={() => handleToggleWeatherAction('weatherEmergencyLockOrders')}
-                          className={cn(
-                            "p-4 rounded-2xl border text-left transition-all flex flex-col justify-between gap-3 cursor-pointer disabled:opacity-60",
-                            isLockActive
-                              ? "bg-red-500/20 border-red-400/60 shadow-md shadow-red-900/20"
-                              : "bg-black/35 border-white/10 hover:border-white/25 hover:bg-black/45"
-                          )}
-                        >
-                          <div className="flex items-center justify-between gap-2 w-full">
-                            <span
-                              className={cn(
-                                "w-8 h-8 rounded-xl flex items-center justify-center shrink-0 border",
-                                isLockActive
-                                  ? "bg-red-500 text-white border-red-400"
-                                  : "bg-white/10 text-red-300 border-white/10"
-                              )}
-                            >
-                              {weatherToggleBusy === 'weatherEmergencyLockOrders' ? (
-                                <Loader2 size={15} className="animate-spin" />
-                              ) : (
-                                <Lock size={15} />
-                              )}
-                            </span>
-                            <span
-                              className={cn(
-                                "px-2.5 py-0.5 rounded-full text-[9px] font-black uppercase tracking-widest border",
-                                isLockActive
-                                  ? "bg-red-500 text-white border-red-400"
-                                  : "bg-white/10 text-white/50 border-white/10"
-                              )}
-                            >
-                              {isLockActive ? 'Locked ON' : 'OFF'}
-                            </span>
-                          </div>
-                          <div>
-                            <div className="text-xs font-black uppercase tracking-wide text-white">
-                              Temporary Lock Orders
-                            </div>
-                            <p className="text-[10px] text-white/60 leading-snug mt-1">
-                              Temporarily locks the &quot;+ Add to Selection&quot; button while keeping menus viewable.
-                            </p>
-                          </div>
-                        </button>
-
-                        {/* 2. Only Cars Delivery & Vehicle Prices */}
-                        <button
-                          type="button"
-                          disabled={weatherToggleBusy === 'weatherEmergencyCarsOnly'}
-                          onClick={() => handleToggleWeatherAction('weatherEmergencyCarsOnly')}
-                          className={cn(
-                            "p-4 rounded-2xl border text-left transition-all flex flex-col justify-between gap-3 cursor-pointer disabled:opacity-60",
-                            isCarsOnlyActive
-                              ? "bg-sky-500/20 border-sky-400/60 shadow-md shadow-sky-900/20"
-                              : "bg-black/35 border-white/10 hover:border-white/25 hover:bg-black/45"
-                          )}
-                        >
-                          <div className="flex items-center justify-between gap-2 w-full">
-                            <span
-                              className={cn(
-                                "w-8 h-8 rounded-xl flex items-center justify-center shrink-0 border",
-                                isCarsOnlyActive
-                                  ? "bg-sky-500 text-stone-950 border-sky-300"
-                                  : "bg-white/10 text-sky-300 border-white/10"
-                              )}
-                            >
-                              {weatherToggleBusy === 'weatherEmergencyCarsOnly' ? (
-                                <Loader2 size={15} className="animate-spin" />
-                              ) : (
-                                <Car size={15} />
-                              )}
-                            </span>
-                            <span
-                              className={cn(
-                                "px-2.5 py-0.5 rounded-full text-[9px] font-black uppercase tracking-widest border",
-                                isCarsOnlyActive
-                                  ? "bg-sky-400 text-stone-950 border-sky-300"
-                                  : "bg-white/10 text-white/50 border-white/10"
-                              )}
-                            >
-                              {isCarsOnlyActive ? 'Cars Only ON' : 'OFF'}
-                            </span>
-                          </div>
-                          <div>
-                            <div className="text-xs font-black uppercase tracking-wide text-white">
-                              Only Cars Delivery &amp; Prices
-                            </div>
-                            <p className="text-[10px] text-white/60 leading-snug mt-1">
-                              Dispatches cars only and charges Cars &amp; Scooters pricing regardless of the &lt;3km rule.
-                            </p>
-                          </div>
-                        </button>
-
-                        {/* 3. Warning Delayed Deliveries */}
-                        <button
-                          type="button"
-                          disabled={weatherToggleBusy === 'weatherEmergencyDelayWarning'}
-                          onClick={() => handleToggleWeatherAction('weatherEmergencyDelayWarning')}
-                          className={cn(
-                            "p-4 rounded-2xl border text-left transition-all flex flex-col justify-between gap-3 cursor-pointer disabled:opacity-60",
-                            isDelayWarnActive
-                              ? "bg-amber-500/20 border-amber-400/60 shadow-md shadow-amber-900/20"
-                              : "bg-black/35 border-white/10 hover:border-white/25 hover:bg-black/45"
-                          )}
-                        >
-                          <div className="flex items-center justify-between gap-2 w-full">
-                            <span
-                              className={cn(
-                                "w-8 h-8 rounded-xl flex items-center justify-center shrink-0 border",
-                                isDelayWarnActive
-                                  ? "bg-amber-500 text-stone-950 border-amber-300"
-                                  : "bg-white/10 text-amber-300 border-white/10"
-                              )}
-                            >
-                              {weatherToggleBusy === 'weatherEmergencyDelayWarning' ? (
-                                <Loader2 size={15} className="animate-spin" />
-                              ) : (
-                                <TriangleAlert size={15} />
-                              )}
-                            </span>
-                            <span
-                              className={cn(
-                                "px-2.5 py-0.5 rounded-full text-[9px] font-black uppercase tracking-widest border",
-                                isDelayWarnActive
-                                  ? "bg-amber-400 text-stone-950 border-amber-300"
-                                  : "bg-white/10 text-white/50 border-white/10"
-                              )}
-                            >
-                              {isDelayWarnActive ? 'Warning ON' : 'OFF'}
-                            </span>
-                          </div>
-                          <div>
-                            <div className="text-xs font-black uppercase tracking-wide text-white">
-                              Warn Delayed Deliveries
-                            </div>
-                            <p className="text-[10px] text-white/60 leading-snug mt-1">
-                              Notifies all active &amp; new customers that arrivals will be delayed due to bad weather.
-                            </p>
-                          </div>
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('emergency')}
+                        className="px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-stone-950 font-black text-[11px] uppercase tracking-wider transition-all whitespace-nowrap shrink-0 cursor-pointer flex items-center gap-1.5"
+                      >
+                        Manage Emergency Actions
+                        <ArrowRight size={13} />
+                      </button>
                     </div>
                   );
                 })()}
@@ -4143,10 +4410,17 @@ export default function RestaurantPortal() {
                               BATCH #{order.batchId.slice(-4).toUpperCase()}
                             </span>
                             {order.batchStatus === 'pending' && (
-                              <span className="text-[10px] font-black uppercase text-amber-400 flex items-center gap-1 bg-amber-500/10 px-2 py-0.5 rounded-lg border border-amber-500/20">
-                                <Clock size={12} className="animate-pulse" />
-                                Dissolving in {getBatchCountdown(order)}
-                              </span>
+                              order.estimatedReadyAt ? (
+                                <span className="text-[10px] font-mono font-bold uppercase tabular-nums text-amber-300 flex items-center gap-1.5 bg-amber-500/10 px-2.5 py-1 rounded-lg border border-amber-500/20">
+                                  <Clock size={12} />
+                                  Stop {order.batchStopOrder || '1'} • Ready ~{new Date(order.estimatedReadyAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                                </span>
+                              ) : (
+                                <span className="text-[10px] font-mono font-black uppercase tabular-nums text-amber-400 flex items-center gap-1 bg-amber-500/10 px-2 py-0.5 rounded-lg border border-amber-500/20">
+                                  <Clock size={12} />
+                                  Dissolving in {getBatchCountdown(order)}
+                                </span>
+                              )
                             )}
                             {order.batchStatus === 'ready' && (
                               <span className="text-[10px] font-black uppercase text-green-400 flex items-center gap-1 bg-green-500/10 px-2 py-0.5 rounded-lg border border-green-500/20">
@@ -4298,8 +4572,8 @@ export default function RestaurantPortal() {
                             )}
                           </div>
 
-                          {/* Platform Driver Acceptance & Pickup ETA Banner */}
-                          {!isPickupOrderCard && (order.status === 'preparing' || order.status === 'ready_for_collection' || order.dispatchedToPlatformDriver || order.driverId || order.assignmentStatus === 'offered' || order.assignmentStatus === 'no_drivers_available') && (() => {
+                          {/* Prep Timing & Scheduled Driver Dispatch Banner */}
+                          {!isPickupOrderCard && (order.status === 'preparing' || order.status === 'ready_for_collection' || order.dispatchedToPlatformDriver || order.driverId || order.assignmentStatus === 'offered' || order.assignmentStatus === 'no_drivers_available' || order.assignmentStatus === 'awaiting_prep_time' || order.assignmentStatus === 'scheduled_prep') && (() => {
                             const restLocForEta = order.pickupLocation || {
                               lat: restaurant?.lat || order.location?.lat || 0,
                               lng: restaurant?.lng || order.location?.lng || 0
@@ -4309,6 +4583,98 @@ export default function RestaurantPortal() {
                               order.driverType === 'platform_fleet' ||
                               Boolean(order.dispatchedToPlatformDriver) ||
                               shouldDispatchToPlatformDrivers(restaurant, distKmForDispatch, driverLocations);
+
+                            if (order.status === 'preparing' && !order.driverId && order.assignmentStatus === 'awaiting_prep_time') {
+                              return (
+                                <div className="mb-4 p-3.5 rounded-2xl border bg-amber-500/10 border-amber-500/35 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                  <div className="flex items-start gap-3">
+                                    <div className="w-9 h-9 rounded-xl bg-amber-500/20 text-amber-300 flex items-center justify-center shrink-0 mt-0.5">
+                                      <Clock size={18} />
+                                    </div>
+                                    <div className="space-y-0.5">
+                                      <span className="text-[11px] font-black uppercase tracking-wider text-amber-300 block">
+                                        Preparation Time Needed
+                                      </span>
+                                      <p className="text-xs text-white/80 font-medium">
+                                        Enter custom kitchen prep minutes to sync driver dispatch and check route batching.
+                                      </p>
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => openPrepTimeModal(order)}
+                                    className="min-h-[44px] px-4 py-2 bg-amber-500 hover:bg-amber-400 text-stone-950 rounded-xl text-xs font-black uppercase tracking-wider shrink-0 whitespace-nowrap cursor-pointer transition-colors"
+                                  >
+                                    Set Prep Time
+                                  </button>
+                                </div>
+                              );
+                            }
+
+                            if (order.status === 'preparing' && !order.driverId && order.assignmentStatus === 'scheduled_prep' && order.estimatedReadyAt) {
+                              void driverOfferTick;
+                              const nowMs = Date.now();
+                              const readyMs = Date.parse(order.estimatedReadyAt);
+                              const readyRemSecs = Number.isFinite(readyMs) ? Math.max(0, Math.floor((readyMs - nowMs) / 1000)) : 0;
+                              const readyMins = Math.floor(readyRemSecs / 60);
+                              const readySecs = readyRemSecs % 60;
+                              const readyLabel = `${readyMins}:${readySecs < 10 ? '0' : ''}${readySecs}`;
+
+                              const dispatchMs = order.scheduledDispatchAt ? Date.parse(order.scheduledDispatchAt) : NaN;
+                              const dispatchRemSecs = Number.isFinite(dispatchMs) ? Math.max(0, Math.floor((dispatchMs - nowMs) / 1000)) : 0;
+                              const dispatchMins = Math.floor(dispatchRemSecs / 60);
+                              const dispatchSecs = dispatchRemSecs % 60;
+                              const dispatchCountdownLabel = `${dispatchMins}:${dispatchSecs < 10 ? '0' : ''}${dispatchSecs}`;
+                              const driverEtaMins = order.lastEstimatedDriverEtaSeconds
+                                ? Math.max(1, Math.round(order.lastEstimatedDriverEtaSeconds / 60))
+                                : null;
+
+                              return (
+                                <div className="mb-4 p-3.5 rounded-2xl border bg-blue-500/10 border-blue-400/30 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                                  <div className="flex items-start gap-3">
+                                    <div className="w-9 h-9 rounded-xl bg-blue-500/20 text-blue-300 flex items-center justify-center shrink-0 mt-0.5">
+                                      <Clock size={18} />
+                                    </div>
+                                    <div className="space-y-1">
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <span className="text-[11px] font-black uppercase tracking-wider text-blue-200">
+                                          Driver Request Scheduled Around Prep Time
+                                        </span>
+                                        <span className="px-2 py-0.5 rounded bg-blue-500/20 border border-blue-400/30 text-blue-100 text-[10px] font-mono tabular-nums font-bold">
+                                          Ready in {readyLabel}
+                                        </span>
+                                      </div>
+                                      <p className="text-xs text-white/80 font-medium">
+                                        {driverEtaMins !== null
+                                          ? `Closest driver ETA ~${driverEtaMins} min (+${Math.round(DRIVER_DISPATCH_BUFFER_SECONDS / 60)} min buffer) — requesting driver in `
+                                          : 'Requesting driver in '}
+                                        <span className="font-mono tabular-nums font-bold text-white">{dispatchCountdownLabel}</span>
+                                        {order.scheduledDispatchAt
+                                          ? ` (at ${new Date(order.scheduledDispatchAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`
+                                          : ''}
+                                        .
+                                      </p>
+                                    </div>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => openPrepTimeModal(order)}
+                                      className="min-h-[44px] px-3.5 py-2 bg-white/10 hover:bg-white/15 border border-white/15 text-white rounded-xl text-[11px] font-bold uppercase tracking-wider whitespace-nowrap shrink-0 cursor-pointer"
+                                    >
+                                      Edit Prep Time
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void evaluateEtaScheduledDispatch(db, order, restaurant, { forceImmediate: true })}
+                                      className="min-h-[44px] px-3.5 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-[11px] font-black uppercase tracking-wider whitespace-nowrap shrink-0 cursor-pointer"
+                                    >
+                                      Dispatch Now
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            }
 
                             if (!isPlatformModel && !order.driverId && order.assignmentStatus !== 'offered' && order.assignmentStatus !== 'no_drivers_available') {
                               return null;
@@ -4791,8 +5157,9 @@ export default function RestaurantPortal() {
                                 {(order.status === 'pending' || order.status === 'paid') && (
                                   <div className="flex flex-col gap-2.5 w-full">
                                     <button 
-                                      onClick={() => updateOrderStatus(order.id, 'preparing')}
-                                      className="w-full px-4 py-3 bg-primary text-white rounded-2xl text-xs font-black uppercase tracking-widest hover:opacity-95 transition-all shadow-lg shadow-primary/20 cursor-pointer flex items-center justify-center"
+                                      type="button"
+                                      onClick={() => openPrepTimeModal(order)}
+                                      className="w-full min-h-[44px] px-4 py-3 bg-primary text-white rounded-2xl text-xs font-black uppercase tracking-widest hover:opacity-95 transition-all shadow-lg shadow-primary/20 cursor-pointer flex items-center justify-center whitespace-nowrap"
                                     >
                                       Accept &amp; Prepare
                                     </button>
@@ -5725,6 +6092,8 @@ export default function RestaurantPortal() {
                         const attachedExtras = extraGroups.filter(g => g.appliesToProductIds?.includes(product.id));
                         const attachedPopUpExtras = popUpExtras.filter(p => (p.appliesToProductIds?.length || 0) === 0 || p.appliesToProductIds?.includes(product.id));
                         const assignedMenu = activeMenus.find(m => m.id === product.menuId);
+                        const itemOutOfStock = isProductOutOfStock(product, restaurant);
+                        const isTogglingStock = togglingStockProductId === product.id;
 
                         return (
                           <div key={product.id} className="bg-white/5 border border-white/10 rounded-[2rem] overflow-hidden flex flex-col group hover:border-white/20 transition-all relative">
@@ -5859,6 +6228,38 @@ export default function RestaurantPortal() {
                                     {attachedPopUpExtras.length} Pop-Up{attachedPopUpExtras.length === 1 ? '' : 's'}
                                   </span>
                                 )}
+                              </div>
+
+                              <div className="mt-3 pt-3 border-t border-white/10">
+                                <button
+                                  type="button"
+                                  disabled={isTogglingStock || Boolean(togglingStockProductId)}
+                                  onClick={() => handleToggleProductStock(product)}
+                                  aria-pressed={itemOutOfStock}
+                                  className={cn(
+                                    "w-full py-2.5 px-3.5 rounded-xl font-bold text-xs uppercase tracking-wider border transition-all flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 disabled:cursor-wait",
+                                    itemOutOfStock
+                                      ? "bg-red-500/15 hover:bg-emerald-500/15 text-red-300 hover:text-emerald-300 border-red-500/40 hover:border-emerald-500/40"
+                                      : "bg-white/10 hover:bg-amber-500/15 text-white/85 hover:text-amber-300 border-white/15 hover:border-amber-500/40"
+                                  )}
+                                >
+                                  {isTogglingStock ? (
+                                    <>
+                                      <Loader2 size={14} className="animate-spin shrink-0" />
+                                      <span>Updating...</span>
+                                    </>
+                                  ) : itemOutOfStock ? (
+                                    <>
+                                      <Ban size={14} className="shrink-0" />
+                                      <span>Out of Stock · Restock</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Ban size={14} className="shrink-0" />
+                                      <span>Mark Out of Stock</span>
+                                    </>
+                                  )}
+                                </button>
                               </div>
                             </div>
                           </div>
@@ -8201,6 +8602,329 @@ export default function RestaurantPortal() {
               </div>
             </motion.div>
           )}
+          {activeTab === 'emergency' && (
+            <motion.div
+              key="emergency"
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -10 }}
+              className="space-y-6"
+            >
+              {(() => {
+                const isLockActive = Boolean(restaurant?.weatherEmergencyLockOrders);
+                const isCarsOnlyActive = Boolean(restaurant?.weatherEmergencyCarsOnly);
+                const isDelayWarnActive = Boolean(restaurant?.weatherEmergencyDelayWarning);
+                const anyEmergencyActive = isLockActive || isCarsOnlyActive || isDelayWarnActive;
+                const activeReason = resolveEmergencyReason(restaurant);
+                const activeReasonLabel = getEmergencyReasonLabel(activeReason);
+
+                const reasonOptions: Array<{
+                  id: EmergencyReason;
+                  label: string;
+                  hint: string;
+                  icon: React.ReactNode;
+                }> = [
+                  {
+                    id: 'weather',
+                    label: 'Bad Weather',
+                    hint: 'Heavy rain, storms, or unsafe road conditions',
+                    icon: <CloudRain size={16} />,
+                  },
+                  {
+                    id: 'high_volume',
+                    label: 'High Order Volume',
+                    hint: 'Busy kitchen or peak demand causing queues',
+                    icon: <Zap size={16} />,
+                  },
+                  {
+                    id: 'both',
+                    label: 'Weather & High Volume',
+                    hint: 'Both severe weather and high order load apply',
+                    icon: <TriangleAlert size={16} />,
+                  },
+                ];
+
+                return (
+                  <div className="bg-white/5 border border-white/10 rounded-[2rem] p-6 sm:p-8 shadow-sm space-y-8">
+                    {/* Header */}
+                    <div className="flex flex-wrap items-start justify-between gap-4 border-b border-white/10 pb-6">
+                      <div className="flex items-start gap-4">
+                        <div
+                          className={cn(
+                            "w-12 h-12 rounded-2xl flex items-center justify-center border shrink-0",
+                            anyEmergencyActive
+                              ? "bg-amber-500/20 border-amber-400/40 text-amber-300"
+                              : "bg-white/10 border-white/15 text-amber-300"
+                          )}
+                        >
+                          <TriangleAlert size={22} />
+                        </div>
+                        <div>
+                          <div className="flex items-center gap-2.5 flex-wrap">
+                            <h2 className="text-lg sm:text-xl font-black uppercase tracking-tight text-white">
+                              Emergency Action Panel
+                            </h2>
+                            <span
+                              className={cn(
+                                "px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-widest border",
+                                anyEmergencyActive
+                                  ? "bg-amber-500/20 border-amber-400/40 text-amber-300"
+                                  : "bg-emerald-500/15 border-emerald-500/30 text-emerald-300"
+                              )}
+                            >
+                              {anyEmergencyActive ? `Active • ${activeReasonLabel}` : 'Normal Operations'}
+                            </span>
+                          </div>
+                          <p className="text-xs text-white/60 font-medium mt-1 leading-relaxed">
+                            Instant operational overrides during bad weather or high order volume without changing your daily schedule.
+                          </p>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('orders')}
+                        className="px-4 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-white/80 hover:text-white text-xs font-bold flex items-center gap-2 transition-all whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <ArrowLeft size={14} />
+                        Back to Orders
+                      </button>
+                    </div>
+
+                    {/* Emergency Reason Picker */}
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div>
+                          <h3 className="text-xs font-black uppercase tracking-widest text-white/80">
+                            1. Select Active Reason
+                          </h3>
+                          <p className="text-[11px] text-white/50 mt-0.5">
+                            Controls the reason shown to customers in pop-up warnings, restaurant cards, locks, and live tracking.
+                          </p>
+                        </div>
+                        {weatherToggleBusy === 'weatherEmergencyReason' && (
+                          <span className="inline-flex items-center gap-1.5 text-[11px] text-amber-300 font-bold">
+                            <Loader2 size={13} className="animate-spin" />
+                            Updating reason...
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                        {reasonOptions.map((opt) => {
+                          const isSelected = activeReason === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              disabled={Boolean(weatherToggleBusy)}
+                              onClick={() => handleSetEmergencyReason(opt.id)}
+                              className={cn(
+                                "p-4 rounded-2xl border text-left transition-all flex items-start gap-3 cursor-pointer disabled:opacity-60 min-h-[76px]",
+                                isSelected
+                                  ? "bg-amber-500/15 border-amber-400/60 text-white shadow-sm"
+                                  : "bg-black/35 border-white/10 text-white/75 hover:border-white/25 hover:bg-black/45"
+                              )}
+                            >
+                              <span
+                                className={cn(
+                                  "w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border",
+                                  isSelected
+                                    ? "bg-amber-400 text-stone-950 border-amber-300"
+                                    : "bg-white/10 text-white/60 border-white/10"
+                                )}
+                              >
+                                {opt.icon}
+                              </span>
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-xs font-black uppercase tracking-wide text-white">
+                                    {opt.label}
+                                  </span>
+                                  {isSelected && (
+                                    <CheckCircle size={15} className="text-amber-300 shrink-0" />
+                                  )}
+                                </div>
+                                <p className="text-[11px] text-white/55 leading-snug mt-1">
+                                  {opt.hint}
+                                </p>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Emergency Control Toggles */}
+                    <div className="space-y-3">
+                      <div>
+                        <h3 className="text-xs font-black uppercase tracking-widest text-white/80">
+                          2. Emergency Overrides
+                        </h3>
+                        <p className="text-[11px] text-white/50 mt-0.5">
+                          Toggle any control immediately. Updates apply live across menus, checkout, and driver dispatch.
+                        </p>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                        {/* 1. Temporary Lock Orders */}
+                        <button
+                          type="button"
+                          disabled={weatherToggleBusy === 'weatherEmergencyLockOrders'}
+                          onClick={() => handleToggleWeatherAction('weatherEmergencyLockOrders')}
+                          className={cn(
+                            "p-5 rounded-2xl border text-left transition-all flex flex-col justify-between gap-4 cursor-pointer disabled:opacity-60 min-h-[144px]",
+                            isLockActive
+                              ? "bg-red-500/20 border-red-400/60"
+                              : "bg-black/35 border-white/10 hover:border-white/25 hover:bg-black/45"
+                          )}
+                        >
+                          <div className="flex items-center justify-between gap-2 w-full">
+                            <span
+                              className={cn(
+                                "w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border",
+                                isLockActive
+                                  ? "bg-red-500 text-white border-red-400"
+                                  : "bg-white/10 text-red-300 border-white/10"
+                              )}
+                            >
+                              {weatherToggleBusy === 'weatherEmergencyLockOrders' ? (
+                                <Loader2 size={16} className="animate-spin" />
+                              ) : (
+                                <Lock size={16} />
+                              )}
+                            </span>
+                            <span
+                              className={cn(
+                                "px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-widest border whitespace-nowrap shrink-0",
+                                isLockActive
+                                  ? "bg-red-500 text-white border-red-400"
+                                  : "bg-white/10 text-white/50 border-white/10"
+                              )}
+                            >
+                              {isLockActive ? 'Locked ON' : 'OFF'}
+                            </span>
+                          </div>
+                          <div>
+                            <div className="text-sm font-black uppercase tracking-wide text-white">
+                              Temporary Lock Orders
+                            </div>
+                            <p className="text-xs text-white/65 leading-relaxed mt-1">
+                              Temporarily locks the &quot;+ Add to Selection&quot; button while keeping menus viewable.
+                            </p>
+                          </div>
+                        </button>
+
+                        {/* 2. Only Cars Delivery & Vehicle Prices */}
+                        <button
+                          type="button"
+                          disabled={weatherToggleBusy === 'weatherEmergencyCarsOnly'}
+                          onClick={() => handleToggleWeatherAction('weatherEmergencyCarsOnly')}
+                          className={cn(
+                            "p-5 rounded-2xl border text-left transition-all flex flex-col justify-between gap-4 cursor-pointer disabled:opacity-60 min-h-[144px]",
+                            isCarsOnlyActive
+                              ? "bg-sky-500/20 border-sky-400/60"
+                              : "bg-black/35 border-white/10 hover:border-white/25 hover:bg-black/45"
+                          )}
+                        >
+                          <div className="flex items-center justify-between gap-2 w-full">
+                            <span
+                              className={cn(
+                                "w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border",
+                                isCarsOnlyActive
+                                  ? "bg-sky-500 text-stone-950 border-sky-300"
+                                  : "bg-white/10 text-sky-300 border-white/10"
+                              )}
+                            >
+                              {weatherToggleBusy === 'weatherEmergencyCarsOnly' ? (
+                                <Loader2 size={16} className="animate-spin" />
+                              ) : (
+                                <Car size={16} />
+                              )}
+                            </span>
+                            <span
+                              className={cn(
+                                "px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-widest border whitespace-nowrap shrink-0",
+                                isCarsOnlyActive
+                                  ? "bg-sky-400 text-stone-950 border-sky-300"
+                                  : "bg-white/10 text-white/50 border-white/10"
+                              )}
+                            >
+                              {isCarsOnlyActive ? 'Cars Only ON' : 'OFF'}
+                            </span>
+                          </div>
+                          <div>
+                            <div className="text-sm font-black uppercase tracking-wide text-white">
+                              Only Cars Delivery &amp; Prices
+                            </div>
+                            <p className="text-xs text-white/65 leading-relaxed mt-1">
+                              Dispatches cars only and charges Cars &amp; Scooters pricing regardless of the &lt;3km rule.
+                            </p>
+                          </div>
+                        </button>
+
+                        {/* 3. Warn Delayed Deliveries */}
+                        <button
+                          type="button"
+                          disabled={weatherToggleBusy === 'weatherEmergencyDelayWarning'}
+                          onClick={() => handleToggleWeatherAction('weatherEmergencyDelayWarning')}
+                          className={cn(
+                            "p-5 rounded-2xl border text-left transition-all flex flex-col justify-between gap-4 cursor-pointer disabled:opacity-60 min-h-[144px]",
+                            isDelayWarnActive
+                              ? "bg-amber-500/20 border-amber-400/60"
+                              : "bg-black/35 border-white/10 hover:border-white/25 hover:bg-black/45"
+                          )}
+                        >
+                          <div className="flex items-center justify-between gap-2 w-full">
+                            <span
+                              className={cn(
+                                "w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border",
+                                isDelayWarnActive
+                                  ? "bg-amber-500 text-stone-950 border-amber-300"
+                                  : "bg-white/10 text-amber-300 border-white/10"
+                              )}
+                            >
+                              {weatherToggleBusy === 'weatherEmergencyDelayWarning' ? (
+                                <Loader2 size={16} className="animate-spin" />
+                              ) : (
+                                <TriangleAlert size={16} />
+                              )}
+                            </span>
+                            <span
+                              className={cn(
+                                "px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-widest border whitespace-nowrap shrink-0",
+                                isDelayWarnActive
+                                  ? "bg-amber-400 text-stone-950 border-amber-300"
+                                  : "bg-white/10 text-white/50 border-white/10"
+                              )}
+                            >
+                              {isDelayWarnActive ? 'Warning ON' : 'OFF'}
+                            </span>
+                          </div>
+                          <div>
+                            <div className="text-sm font-black uppercase tracking-wide text-white">
+                              Warn Delayed Deliveries
+                            </div>
+                            <p className="text-xs text-white/65 leading-relaxed mt-1">
+                              Notifies all active &amp; new customers that arrivals will be delayed, this due to weather or high volume of orders
+                            </p>
+                          </div>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Customer Notification Behavior Note */}
+                    <div className="flex items-start gap-3 p-4 rounded-2xl bg-black/30 border border-white/10 text-xs text-white/70">
+                      <Bell size={16} className="text-amber-300 shrink-0 mt-0.5" />
+                      <p className="leading-relaxed">
+                        When <strong className="text-white">Warn Delayed Deliveries</strong> is active, customers opening your restaurant immediately see a pop-up warning before adding any items, while active orders and checkout show the <strong className="text-amber-300">{activeReasonLabel}</strong> delay notice.
+                      </p>
+                    </div>
+                  </div>
+                );
+              })()}
+            </motion.div>
+          )}
         </AnimatePresence>
       </main>
       </div>
@@ -8281,6 +9005,265 @@ export default function RestaurantPortal() {
               setIsAddingPopUpExtra(false);
             }}
           />
+        )}
+      </AnimatePresence>
+
+      {/* Custom Preparation Time Modal */}
+      <AnimatePresence>
+        {prepModalOrder && (
+          <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
+            <motion.form
+              onSubmit={handleConfirmPrepTime}
+              initial={{ opacity: 0, scale: 0.96 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.96 }}
+              className="bg-[#141414] border border-white/15 rounded-3xl p-6 max-w-md w-full space-y-5 shadow-2xl"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-11 h-11 rounded-2xl bg-primary/15 border border-primary/30 text-primary flex items-center justify-center shrink-0">
+                    <Clock size={20} />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-black text-white uppercase tracking-tight">
+                      Estimated Preparation Time
+                    </h3>
+                    <p className="text-xs text-white/60 font-mono">
+                      Order #{prepModalOrder.id.slice(-6).toUpperCase()} • {prepModalOrder.customerName}
+                    </p>
+                  </div>
+                </div>
+                {prepModalOrder.status === 'preparing' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (prepModalOrder.assignmentStatus === 'awaiting_prep_time') {
+                        setDeferredPrepOrderIds(prev => prev.includes(prepModalOrder.id) ? prev : [...prev, prepModalOrder.id]);
+                      }
+                      setPrepModalOrder(null);
+                    }}
+                    className="p-2 rounded-xl text-white/50 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+                    aria-label="Close preparation time modal"
+                  >
+                    <X size={18} />
+                  </button>
+                )}
+              </div>
+
+              <div className="bg-white/[0.03] border border-white/10 rounded-2xl p-3 space-y-1 max-h-36 overflow-y-auto">
+                <span className="text-[10px] font-black uppercase tracking-wider text-white/50 block">
+                  Order Items ({prepModalOrder.items.length})
+                </span>
+                {prepModalOrder.items.map((item, idx) => (
+                  <div key={idx} className="text-xs text-white/85 font-medium flex justify-between gap-2">
+                    <span className="truncate">{item.quantity}x {item.name}</span>
+                  </div>
+                ))}
+              </div>
+
+              <div className="space-y-2">
+                <label htmlFor="custom-prep-minutes-input" className="block text-xs font-bold text-white/80">
+                  Kitchen preparation time (minutes)
+                </label>
+                <input
+                  id="custom-prep-minutes-input"
+                  type="number"
+                  min={1}
+                  max={180}
+                  step={1}
+                  autoFocus
+                  required
+                  placeholder="Enter minutes (e.g. 18)"
+                  value={prepMinutesInput}
+                  onChange={(e) => {
+                    setPrepMinutesInput(e.target.value);
+                    if (prepTimeError) setPrepTimeError(null);
+                  }}
+                  className="w-full min-h-[48px] px-4 py-3 rounded-2xl bg-black/50 border border-white/15 focus:border-primary focus:outline-none text-white font-mono tabular-nums text-lg font-bold"
+                />
+                <p className="text-[11px] text-white/55 leading-relaxed">
+                  {isPickupOrderRecord(prepModalOrder)
+                    ? 'The customer will see a live countdown until pick up is ready.'
+                    : 'Driver requests are timed to reach the restaurant roughly 5 minutes before food is ready, and any same-route orders ready within 5 minutes will be offered for batching.'}
+                </p>
+                {prepTimeError && (
+                  <p className="text-xs font-semibold text-red-400">{prepTimeError}</p>
+                )}
+              </div>
+
+              <div className="flex items-center justify-end gap-2.5 pt-1">
+                <button
+                  type="button"
+                  disabled={isSavingPrepTime}
+                  onClick={() => {
+                    if (prepModalOrder.status === 'preparing' && prepModalOrder.assignmentStatus === 'awaiting_prep_time') {
+                      setDeferredPrepOrderIds(prev => prev.includes(prepModalOrder.id) ? prev : [...prev, prepModalOrder.id]);
+                    }
+                    setPrepModalOrder(null);
+                  }}
+                  className="min-h-[44px] px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-bold uppercase tracking-wider whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {prepModalOrder.status === 'preparing' ? 'Later' : 'Cancel'}
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingPrepTime}
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-primary hover:opacity-95 disabled:opacity-60 text-white text-xs font-black uppercase tracking-wider flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {isSavingPrepTime ? <Loader2 size={14} className="animate-spin" /> : <CheckCircle size={14} />}
+                  {isSavingPrepTime ? 'Saving...' : 'Confirm & Schedule'}
+                </button>
+              </div>
+            </motion.form>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Smart Batch Match Approval Pop-Up Modal */}
+      <AnimatePresence>
+        {batchProposalModal && (
+          <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.96 }}
+              className="bg-[#141414] border border-white/15 rounded-3xl p-6 max-w-2xl w-full max-h-[90vh] flex flex-col gap-5 shadow-2xl"
+            >
+              <div className="flex items-start justify-between gap-3 shrink-0">
+                <div className="flex items-center gap-3">
+                  <div className="w-11 h-11 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 flex items-center justify-center shrink-0">
+                    <Layers size={20} />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-black text-white uppercase tracking-tight">
+                      Smart Batch Match Found ({batchProposalModal.evaluation.orderedOrders.length} Orders)
+                    </h3>
+                    <p className="text-xs text-white/65">
+                      Same direction, under 2.5 km detour, and ready within 5 minutes. Check bag space below before approving.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2.5 shrink-0">
+                <div className="bg-white/[0.04] border border-white/10 rounded-xl px-3 py-2">
+                  <span className="text-[10px] font-bold uppercase text-white/50 block">Route Cone</span>
+                  <span className="text-sm font-mono tabular-nums font-bold text-white">
+                    {Math.round(batchProposalModal.evaluation.maxBearingSpreadDeg)}° / 45°
+                  </span>
+                </div>
+                <div className="bg-white/[0.04] border border-white/10 rounded-xl px-3 py-2">
+                  <span className="text-[10px] font-bold uppercase text-white/50 block">Extra Detour</span>
+                  <span className="text-sm font-mono tabular-nums font-bold text-emerald-300">
+                    +{batchProposalModal.evaluation.detourKm.toFixed(2)} km
+                  </span>
+                </div>
+                <div className="bg-white/[0.04] border border-white/10 rounded-xl px-3 py-2">
+                  <span className="text-[10px] font-bold uppercase text-white/50 block">Ready Gap</span>
+                  <span className="text-sm font-mono tabular-nums font-bold text-amber-300">
+                    {batchProposalModal.evaluation.readyGapMinutes.toFixed(1)} min
+                  </span>
+                </div>
+              </div>
+
+              <div className="overflow-y-auto space-y-3 pr-1">
+                {batchProposalModal.evaluation.orderedOrders.map((ord, idx) => {
+                  const isAnchor = ord.id === batchProposalModal.anchorOrder.id;
+                  const restLoc = ord.pickupLocation && isValidCoordinates(ord.pickupLocation.lat, ord.pickupLocation.lng)
+                    ? ord.pickupLocation
+                    : { lat: Number(restaurant?.lat || ord.location?.lat || 0), lng: Number(restaurant?.lng || ord.location?.lng || 0) };
+                  const kmOut = isValidCoordinates(restLoc.lat, restLoc.lng) && isValidCoordinates(ord.location?.lat, ord.location?.lng)
+                    ? getHaversineDistance(restLoc, ord.location).toFixed(1)
+                    : null;
+
+                  return (
+                    <div key={ord.id} className="bg-white/[0.03] border border-white/10 rounded-2xl p-4 space-y-3">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="px-2 py-0.5 rounded bg-white/10 text-white font-mono text-[10px] font-bold uppercase">
+                              Stop {idx + 1}
+                            </span>
+                            <span className="font-mono text-xs font-bold text-white">
+                              #{ord.id.slice(-6).toUpperCase()}
+                            </span>
+                            {isAnchor && (
+                              <span className="px-2 py-0.5 rounded bg-primary/20 border border-primary/30 text-primary text-[10px] font-bold uppercase">
+                                New Order
+                              </span>
+                            )}
+                            {ord.estimatedReadyAt && (
+                              <span className="text-[11px] font-mono tabular-nums text-amber-300">
+                                Ready ~{new Date(ord.estimatedReadyAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-xs font-semibold text-white/90 truncate">
+                            {ord.customerName} — {ord.location?.address || 'Address on map'}
+                            {kmOut ? ` (${kmOut} km)` : ''}
+                          </p>
+                        </div>
+
+                        {!isAnchor && (
+                          <button
+                            type="button"
+                            disabled={isApplyingBatchProposal}
+                            onClick={() => void handleRemoveCandidateFromProposal(ord.id)}
+                            className="min-h-[36px] px-3 py-1.5 rounded-xl bg-red-500/10 hover:bg-red-500/20 border border-red-500/25 text-red-300 text-[11px] font-bold flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            <X size={13} />
+                            Remove
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="bg-black/35 border border-white/10 rounded-xl p-3 space-y-1.5">
+                        <span className="text-[10px] font-black uppercase tracking-wider text-white/50 block">
+                          Items in Order (Bag Capacity Check)
+                        </span>
+                        {ord.items.map((item, iIdx) => (
+                          <div key={iIdx} className="text-xs text-white/90">
+                            <span className="font-bold">{item.quantity}x {item.name}</span>
+                            {item.optionsText && (
+                              <span className="text-white/60 ml-1.5">({item.optionsText})</span>
+                            )}
+                            {Array.isArray(item.selectedAddOns) && item.selectedAddOns.length > 0 && (
+                              <span className="text-amber-300/90 ml-1.5">• {item.selectedAddOns.join(', ')}</span>
+                            )}
+                            {Array.isArray(item.selectedExtras) && item.selectedExtras.length > 0 && (
+                              <span className="text-emerald-300/90 ml-1.5">
+                                • +{item.selectedExtras.map(ex => `${ex.quantity && ex.quantity > 1 ? `${ex.quantity}x ` : ''}${ex.name}`).join(', ')}
+                              </span>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-3 pt-2 border-t border-white/10 shrink-0">
+                <button
+                  type="button"
+                  disabled={isApplyingBatchProposal}
+                  onClick={() => void handleRejectSmartBatchProposal()}
+                  className="min-h-[44px] px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-bold uppercase tracking-wider whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Reject &amp; Keep Separate
+                </button>
+                <button
+                  type="button"
+                  disabled={isApplyingBatchProposal}
+                  onClick={() => void handleApproveSmartBatchProposal()}
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs font-black uppercase tracking-wider flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {isApplyingBatchProposal ? <Loader2 size={14} className="animate-spin" /> : <CheckCircle size={14} />}
+                  {isApplyingBatchProposal ? 'Approving...' : 'Approve Batch'}
+                </button>
+              </div>
+            </motion.div>
+          </div>
         )}
       </AnimatePresence>
 
