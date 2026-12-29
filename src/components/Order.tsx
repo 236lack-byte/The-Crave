@@ -497,7 +497,7 @@ export default function Order() {
   const recoveryCheckedOnMountRef = useRef<string | null>(null);
   const fulfillingRefSet = useRef<Set<string>>(new Set());
   const [loading, setLoading] = useState(false);
-  const [initialLoading, setInitialLoading] = useState<boolean>(() => Boolean(productIdParam || restaurantIdParam) && initialCachedRestaurants.length === 0);
+  const [initialLoading, setInitialLoading] = useState<boolean>(true);
   const [hasLoadedRestaurants, setHasLoadedRestaurants] = useState<boolean>(() => initialCachedRestaurants.length > 0);
   const [hasLiveProductsLoaded, setHasLiveProductsLoaded] = useState<boolean>(false);
   const [loadedSelectedRestaurantKeys, setLoadedSelectedRestaurantKeys] = useState<Record<string, boolean>>({});
@@ -1644,6 +1644,9 @@ export default function Order() {
         finishInitialLoading();
       }
     }, 12_000);
+
+    // Use locally cached menu URLs immediately on returning launches.
+    finishInitialLoading();
 
     const applyFetchedProducts = (rawProducts: FoodProduct[], fromSnapshot: boolean) => {
       if (isDisposed) return;
