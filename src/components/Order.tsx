@@ -29,6 +29,7 @@ import {
   type PlaceSearchResult
 } from '../utils/mapConfig';
 import { determineWelcomeCredits } from '../utils/fingerprint';
+import { warmMenuImages } from '../utils/imageCache';
 import { getEffectiveVisibilityCommission, getServiceFeeForRestaurant, isIndependentWithInHouseDrivers, hasOnlyInHouseBicycleDrivers } from '../utils/restaurantUtils';
 import { getEmergencyCopy } from '../utils/emergency';
 import {
@@ -1574,16 +1575,75 @@ export default function Order() {
   useEffect(() => {
     let isDisposed = false;
     let restaurantsLoaded = initialCachedRestaurants.length > 0;
+    let productsLoaded = initialCachedProducts.length > 0;
+    let latestProducts: FoodProduct[] = [...initialCachedProducts];
+    let latestRestaurants: Restaurant[] = [...initialCachedRestaurants];
+    let imagePreparationStarted = false;
     let secondaryStarted = false;
     let snapshotReceived = false;
     let productsSnapshotReceived = false;
 
     const secondaryUnsubs: Array<() => void> = [];
+    let safetyTimer: ReturnType<typeof setTimeout>;
 
-    // Fast safety fallback: ensure deep-link initialLoading spinner NEVER hangs for more than 800ms
-    const safetyTimer = setTimeout(() => {
-      if (!isDisposed) setInitialLoading(false);
-    }, 800);
+    const finishInitialLoading = () => {
+      if (isDisposed || !restaurantsLoaded || !productsLoaded || imagePreparationStarted) return;
+      imagePreparationStarted = true;
+
+      const isAvailableRestaurant = (restaurant: Restaurant) =>
+        !(restaurant as any).isDeleted && (restaurant as any).status !== 'deleted' && restaurant.isActive !== false;
+      const isFranchiseHeadquarters = (restaurant: Restaurant) =>
+        (restaurant.isFranchise && !restaurant.franchiseId) || latestRestaurants.some((item) => item.franchiseId === restaurant.id);
+
+      let imageRestaurant: Restaurant | undefined;
+      if (productIdParam) {
+        const linkedProduct = latestProducts.find((product) => product.id === productIdParam);
+        imageRestaurant = latestRestaurants.find((restaurant) => restaurant.id === linkedProduct?.restaurantId);
+      }
+      if (!imageRestaurant && restaurantIdParam) {
+        imageRestaurant = latestRestaurants.find((restaurant) => restaurant.id === restaurantIdParam);
+      }
+      if (imageRestaurant && isFranchiseHeadquarters(imageRestaurant)) {
+        imageRestaurant = latestRestaurants.find((restaurant) => restaurant.franchiseId === imageRestaurant?.id && isAvailableRestaurant(restaurant));
+      }
+
+      let initialImageUrls: string[];
+      if (imageRestaurant) {
+        const restaurantIds = new Set([imageRestaurant.id, imageRestaurant.franchiseId].filter((id): id is string => Boolean(id)));
+        const itemImages = latestProducts
+          .filter((product) => restaurantIds.has(product.restaurantId) && product.isActive !== false)
+          .map((product) => product.imageUrl || '');
+        initialImageUrls = [imageRestaurant.imageUrl || '', ...itemImages];
+      } else {
+        const restaurantImages = latestRestaurants
+          .filter(isAvailableRestaurant)
+          .filter((restaurant) => !isFranchiseHeadquarters(restaurant))
+          .slice(0, 4)
+          .map((restaurant) => restaurant.imageUrl || '');
+        const firstItemImages = latestProducts
+          .filter((product) => product.isActive !== false)
+          .slice(0, 2)
+          .map((product) => product.imageUrl || '');
+        initialImageUrls = [...restaurantImages, ...firstItemImages];
+      }
+
+      const releaseLoadingScreen = () => {
+        if (!isDisposed) {
+          clearTimeout(safetyTimer);
+          setInitialLoading(false);
+        }
+      };
+      warmMenuImages(initialImageUrls).then(releaseLoadingScreen, releaseLoadingScreen);
+    };
+
+    // Keep the loading screen bounded if Firestore cannot return initial menu data.
+    safetyTimer = setTimeout(() => {
+      if (!isDisposed) {
+        productsLoaded = true;
+        restaurantsLoaded = true;
+        finishInitialLoading();
+      }
+    }, 12_000);
 
     const applyFetchedProducts = (rawProducts: FoodProduct[], fromSnapshot: boolean) => {
       if (isDisposed) return;
@@ -1593,9 +1653,12 @@ export default function Order() {
         return;
       }
       const sorted = sortProductsByOrder(rawProducts);
+      latestProducts = sorted;
+      productsLoaded = true;
       setProducts(sorted);
       saveCachedProducts(sorted);
       setHasLiveProductsLoaded(true);
+      finishInitialLoading();
     };
 
     // Fetch products immediately in parallel with restaurants using getDocs + onSnapshot race (no orderBy index overhead)
@@ -1607,6 +1670,8 @@ export default function Order() {
       })
       .catch((err) => {
         console.warn('Direct products fetch failed:', err);
+        productsLoaded = true;
+        finishInitialLoading();
       });
 
     const unsubProducts = onSnapshot(productsColRef,
@@ -1617,7 +1682,9 @@ export default function Order() {
       (error) => {
         handleFirestoreError(error, OperationType.LIST, 'products');
         if (!isDisposed) {
+          productsLoaded = true;
           setHasLiveProductsLoaded(true);
+          finishInitialLoading();
         }
       }
     );
@@ -1708,13 +1775,13 @@ export default function Order() {
       } else if (snapshotReceived) {
         return;
       }
+      latestRestaurants = fetchedRestaurants;
       setRestaurants(fetchedRestaurants);
       saveCachedRestaurants(fetchedRestaurants);
       restaurantsLoaded = true;
       setHasLoadedRestaurants(true);
       setIsSlowRestaurantLoad(false);
-      clearTimeout(safetyTimer);
-      setInitialLoading(false);
+      finishInitialLoading();
       startSecondaryListeners();
     };
 
@@ -1746,8 +1813,7 @@ export default function Order() {
           restaurantsLoaded = true;
           setHasLoadedRestaurants(true);
           setIsSlowRestaurantLoad(false);
-          clearTimeout(safetyTimer);
-          setInitialLoading(false);
+          finishInitialLoading();
           startSecondaryListeners();
         }
       }
@@ -5252,7 +5318,9 @@ export default function Order() {
         {initialLoading ? (
           <div className="flex-1 flex flex-col items-center justify-center gap-6">
             <Loader2 className="animate-spin text-primary" size={64} />
-            <p className="text-white/30 font-black uppercase tracking-[0.3em] text-sm animate-pulse">Syncing Services...</p>
+            <p className="text-white/30 font-black uppercase tracking-[0.3em] text-sm animate-pulse">
+              {user ? 'Welcome back — loading your menu and images...' : 'Loading menu and images...'}
+            </p>
           </div>
         ) : (
           <div className="flex-1">
