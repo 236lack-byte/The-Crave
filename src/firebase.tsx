@@ -77,23 +77,7 @@ if (typeof window !== 'undefined') {
     }
   });
 
-  // Clean up any corrupted or stale Firestore IndexedDB persistence databases from previous sessions
-  try {
-    if (window.indexedDB && typeof window.indexedDB.databases === 'function') {
-      window.indexedDB.databases().then((dbs) => {
-        dbs.forEach((dbInfo) => {
-          if (dbInfo.name && dbInfo.name.includes('firestore')) {
-            try {
-              window.indexedDB.deleteDatabase(dbInfo.name);
-            } catch {}
-          }
-        });
-      }).catch(() => {});
-    }
-  } catch {}
-}
-
-const app = initializeApp(firebaseConfig);
+  const app = initializeApp(firebaseConfig);
 
 export const isSystemOwnerEmail = (email?: string | null): boolean => {
   if (!email) return false;
@@ -126,19 +110,6 @@ try {
 
 export const db = dbInstance;
 export const storage = getStorage(app, storageBucketUrl);
-
-// Validate Firestore connection after initial listeners settle
-if (typeof window !== 'undefined') {
-  setTimeout(async () => {
-    try {
-      await getDocFromServer(doc(db, 'test', 'connection'));
-    } catch (error) {
-      if (error instanceof Error && error.message.includes('the client is offline')) {
-        console.warn("Please check your Firebase configuration.");
-      }
-    }
-  }, 1500);
-}
 
 export const auth = getAuth(app);
 
