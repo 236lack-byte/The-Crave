@@ -180,11 +180,44 @@ service cloud.firestore {
         'lastOrderDate', 'isUnpaid', 'updatedAt', 'craveCredits',
         'hasClaimedWelcomeCredits', 'deviceFingerprint',
         'dismissedAdNotificationIds', 'expoPushToken', 'fcmToken', 'pushTokens',
+        'pushToken', 'pushTokenUpdatedAt',
         'parentalControls', 'driverHqSuspended'
       ];
       return request.resource.data.diff(existing).affectedKeys().hasOnly(allowedKeys)
         && (!('uid' in existing) || data.uid == existing.uid)
         && (data.role == existing.role || canClaimInvitedRole(data.role))
+        && (
+          !('accessCodeVerified' in data)
+          || data.accessCodeVerified == existing.accessCodeVerified
+          || data.accessCodeVerified != true
+          || isSystemOwner()
+          || authInviteExists()
+        )
+        && (
+          !('driverAgreementAccepted' in data)
+          || data.driverAgreementAccepted == existing.driverAgreementAccepted
+          || data.driverAgreementAccepted != true
+          || effectiveRole() == 'driver'
+          || isSystemOwner()
+        )
+        && (
+          !('seniorAdminContractSigned' in data)
+          || data.seniorAdminContractSigned == existing.seniorAdminContractSigned
+          || data.seniorAdminContractSigned != true
+          || effectiveRole() in ['owner', 'admin', 'admin_senior']
+        )
+        && (
+          !('isDriverHq' in data)
+          || data.isDriverHq == existing.isDriverHq
+          || isSystemOwner()
+          || (authInviteExists() && data.isDriverHq == authInviteData().isDriverHq)
+        )
+        && (
+          !('isInHouseDriver' in data)
+          || data.isInHouseDriver == existing.isInHouseDriver
+          || isSystemOwner()
+          || authInviteExists()
+        )
         && (
           !('restaurantId' in data)
           || data.restaurantId == existing.restaurantId
@@ -241,7 +274,7 @@ service cloud.firestore {
         && isNonEmptyString(data.restaurantId, 128)
         && isOptionalString(data.description, 2000)
         && isOptionalString(data.category, 120)
-        && isOptionalString(data.imageUrl, 2048);
+        && isOptionalString(data.imageUrl, 900000);
     }
 
     function isValidOrderMessage(data) {
@@ -320,7 +353,8 @@ service cloud.firestore {
             && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['commissionPercentage', 'isSuspended', 'adminNotes']))
         || (isDriverUser()
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['penaltyDebt'])
-            && isNonNegativeNumber(request.resource.data.penaltyDebt))
+            && isNonNegativeNumber(request.resource.data.penaltyDebt)
+            && (!('penaltyDebt' in resource.data) || resource.data.penaltyDebt == null || request.resource.data.penaltyDebt >= resource.data.penaltyDebt))
         || (isSignedIn()
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['rating', 'ratingCount', 'totalRatings', 'updatedAt'])
             && (!('rating' in request.resource.data) || (isNonNegativeNumber(request.resource.data.rating) && request.resource.data.rating <= 5)))
@@ -385,7 +419,7 @@ service cloud.firestore {
       allow list: if resource.data.status == 'approved' || isAdmin() || managesRestaurant(resource.data.restaurantId);
       allow create: if isValidId(adImageId)
         && isNonEmptyString(request.resource.data.restaurantId, 128)
-        && isNonEmptyString(request.resource.data.imageUrl, 2048)
+        && isNonEmptyString(request.resource.data.imageUrl, 900000)
         && (
           isAdmin()
           || (managesRestaurant(request.resource.data.restaurantId) && request.resource.data.status == 'pending')
@@ -547,9 +581,23 @@ service cloud.firestore {
             && request.resource.data.restaurantId == resource.data.restaurantId
             && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['paystackReference', 'totalAmount']))
         || (isDriverUser()
-            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['customerId', 'restaurantId', 'totalAmount', 'items', 'paystackReference']))
+            && (
+              resource.data.driverId == request.auth.uid
+              || resource.data.assignmentCandidateId == request.auth.uid
+              || !('driverId' in resource.data)
+              || resource.data.driverId == null
+              || resource.data.driverId == ''
+            )
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['customerId', 'restaurantId', 'totalAmount', 'items', 'paystackReference', 'paymentMethod', 'commissionPercentage']))
         || (isDriverHqUser()
-            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['customerId', 'restaurantId', 'totalAmount', 'items', 'paystackReference']))
+            && (
+              resource.data.driverHqId == userDriverHqId()
+              || resource.data.assignmentCandidateHqId == userDriverHqId()
+              || !('driverId' in resource.data)
+              || resource.data.driverId == null
+              || resource.data.driverId == ''
+            )
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['customerId', 'restaurantId', 'totalAmount', 'items', 'paystackReference', 'paymentMethod', 'commissionPercentage']))
       );
       allow delete: if isValidId(orderId) && isAdmin();
 
@@ -640,7 +688,8 @@ service cloud.firestore {
         || (isSignedIn() && resource.data.customerId == request.auth.uid)
       );
       allow list: if isAdminOrAccountant() || (isSignedIn() && resource.data.customerId == request.auth.uid);
-      allow create: if isValidId(alertId) && isSignedIn();
+      allow create: if isValidId(alertId) && isSignedIn()
+        && (isAdmin() || request.resource.data.customerId == request.auth.uid);
       allow update: if isValidId(alertId) && (
         isAdmin()
         || (isSignedIn()
@@ -710,13 +759,17 @@ service cloud.firestore {
 
     match /driver_locations/{driverId} {
       allow get: if isValidId(driverId) && isSignedIn();
-      allow list: if isSignedIn();
+      allow list: if isAdminOrAccountant() || isDriverUser() || isDriverHqUser() || isRestaurantUser();
       allow create, update: if isValidId(driverId) && (isOwnerSelf(driverId) || isAdmin());
       allow delete: if isValidId(driverId) && (isOwnerSelf(driverId) || isAdmin());
     }
 
     match /in_house_drivers/{driverDocId} {
-      allow get: if isValidId(driverDocId) && isSignedIn();
+      allow get: if isValidId(driverDocId) && isSignedIn() && (
+        isAdminOrAccountant()
+        || managesRestaurant(resource.data.restaurantId)
+        || (hasAuthEmail() && resource.data.email is string && resource.data.email.lower() == authEmailLower())
+      );
       allow list: if isSignedIn() && (
         isAdminOrAccountant()
         || managesRestaurant(resource.data.restaurantId)

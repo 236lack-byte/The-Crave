@@ -401,7 +401,7 @@ function saveCachedProducts(items: FoodProduct[]) {
   try {
     const compactItems = items.map((p) => {
       const copy: any = { ...p };
-      if (typeof copy.imageUrl === 'string' && copy.imageUrl.startsWith('data:') && copy.imageUrl.length > 40_000) {
+      if (typeof copy.imageUrl === 'string' && copy.imageUrl.startsWith('data:') && copy.imageUrl.length > 150_000) {
         delete copy.imageUrl;
       }
       return copy;
@@ -5698,6 +5698,8 @@ export default function Order() {
                                             <img 
                                               src={product.imageUrl} 
                                               alt={product.name} 
+                                              loading="lazy"
+                                              decoding="async"
                                               className="w-full h-full object-cover" 
                                               referrerPolicy="no-referrer" 
                                             />
@@ -5789,6 +5791,8 @@ export default function Order() {
                                             <img 
                                               src={product.imageUrl} 
                                               alt={product.name} 
+                                              loading="lazy"
+                                              decoding="async"
                                               className="w-full h-full object-cover" 
                                               referrerPolicy="no-referrer" 
                                             />
@@ -5880,6 +5884,8 @@ export default function Order() {
                                             <img 
                                               src={product.imageUrl} 
                                               alt={product.name} 
+                                              loading="lazy"
+                                              decoding="async"
                                               className="w-full h-full object-cover" 
                                               referrerPolicy="no-referrer" 
                                             />
@@ -5971,6 +5977,8 @@ export default function Order() {
                                             <img 
                                               src={product.imageUrl} 
                                               alt={product.name} 
+                                              loading="lazy"
+                                              decoding="async"
                                               className="w-full h-full object-cover" 
                                               referrerPolicy="no-referrer" 
                                             />

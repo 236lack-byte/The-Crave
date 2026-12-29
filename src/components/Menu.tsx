@@ -83,6 +83,8 @@ export default function Menu() {
                   <img 
                     src={restaurant.imageUrl} 
                     alt={restaurant.name} 
+                    loading="lazy"
+                    decoding="async"
                     className={cn(
                       "w-full h-full object-cover transition-transform duration-700",
                       isOpen && "group-hover:scale-110"

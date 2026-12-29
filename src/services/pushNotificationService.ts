@@ -213,21 +213,33 @@ export async function savePushTokenToUserAccount(token: string, userId?: string,
   }
 
   // 2. Direct Firestore account update if user is signed in
+  let firestoreSaved = false;
   if (activeUserId) {
     try {
       const userRef = doc(db, 'users', activeUserId);
       await setDoc(userRef, {
-        pushToken: trimmedToken,
+        expoPushToken: trimmedToken,
         pushTokens: arrayUnion(trimmedToken),
-        pushTokenUpdatedAt: new Date().toISOString()
+        updatedAt: new Date().toISOString()
       }, { merge: true });
+      firestoreSaved = true;
+      if (!backendSaved) {
+        lastSavedToken = trimmedToken;
+        lastSavedUserId = activeUserId;
+        lastSavedEmail = activeEmail;
+        if (activeRestaurantId) lastSavedRestaurantId = activeRestaurantId;
+        lastConfirmedToken = trimmedToken;
+        lastConfirmedUserId = activeUserId;
+        lastConfirmedRestaurantId = activeRestaurantId;
+        lastFailedSaveAtMs = 0;
+      }
       console.log('[Expo Push] Updated user document in Firestore with push token.');
     } catch (fsErr) {
       console.warn('[Expo Push] Non-fatal user document push token sync notice:', fsErr);
     }
   }
 
-  return backendSaved;
+  return backendSaved || firestoreSaved;
 }
 
 /**

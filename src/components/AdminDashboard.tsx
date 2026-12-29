@@ -1596,10 +1596,11 @@ export default function AdminDashboard() {
       (error) => handleFirestoreError(error, OperationType.LIST, 'driver_locations')
     );
 
-    const qProducts = query(collection(db, 'products'), orderBy('order', 'asc'));
+    const qProducts = query(collection(db, 'products'));
     const unsubProducts = onSnapshot(qProducts, 
       (snapshot) => {
-        setProducts(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as FoodProduct)));
+        const list = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as FoodProduct));
+        setProducts(list.sort((a, b) => (a.order ?? 0) - (b.order ?? 0)));
       },
       (error) => handleFirestoreError(error, OperationType.LIST, 'products')
     );

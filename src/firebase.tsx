@@ -505,34 +505,51 @@ export function hasPreviousLoginSession(): boolean {
   return false;
 }
 
-async function findAuthorizedUserDoc(rawEmail?: string | null): Promise<{ id: string; ref: ReturnType<typeof doc>; data: AuthorizedUser } | null> {
-  if (!rawEmail) return null;
+type AuthorizedUserLookupResult =
+  | { status: 'found'; id: string; ref: ReturnType<typeof doc>; data: AuthorizedUser }
+  | { status: 'not_found' }
+  | { status: 'error' };
+
+async function findAuthorizedUserDoc(rawEmail?: string | null): Promise<AuthorizedUserLookupResult> {
+  if (!rawEmail) return { status: 'not_found' };
   const trimmed = rawEmail.trim();
   const clean = trimmed.toLowerCase();
   const candidates = Array.from(new Set([clean, trimmed, rawEmail].filter(Boolean)));
+  let hadSuccessfulRead = false;
+  let hadError = false;
 
   for (const cand of candidates) {
     try {
       const ref = doc(db, 'authorized_users', cand);
       const snap = await getDoc(ref);
+      hadSuccessfulRead = true;
       if (snap.exists()) {
-        return { id: snap.id, ref, data: snap.data() as AuthorizedUser };
+        return { status: 'found', id: snap.id, ref, data: snap.data() as AuthorizedUser };
       }
-    } catch {}
+    } catch {
+      hadError = true;
+    }
   }
 
   for (const cand of candidates) {
     try {
       const q = query(collection(db, 'authorized_users'), where('email', '==', cand));
       const snap = await getDocs(q);
+      hadSuccessfulRead = true;
       if (!snap.empty) {
         const d = snap.docs[0];
-        return { id: d.id, ref: d.ref, data: d.data() as AuthorizedUser };
+        return { status: 'found', id: d.id, ref: d.ref, data: d.data() as AuthorizedUser };
       }
-    } catch {}
+    } catch {
+      hadError = true;
+    }
   }
 
-  return null;
+  if (hadError && !hadSuccessfulRead) {
+    return { status: 'error' };
+  }
+
+  return { status: 'not_found' };
 }
 
 async function hasPriorPortalVerification(
@@ -647,7 +664,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           if (!active) return;
           graceDoneRef.current = true;
           setGraceDone(true);
-        }, 2500);
+        }, 4000);
       } else {
         graceDoneRef.current = true;
         setGraceDone(true);
@@ -825,7 +842,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                     }
                   } else {
                     const authMatch = await findAuthorizedUserDoc(user.email);
-                    if (authMatch) {
+                    if (authMatch.status === 'found') {
                       const authData = authMatch.data;
                       const alreadyVerified = await hasPriorPortalVerification(profileData, authData, user.email, user.uid);
                       const verifiedAtIso = profileData.accessCodeVerifiedAt || authData.accessCodeVerifiedAt || new Date().toISOString();
@@ -960,8 +977,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                           console.warn('Error syncing HQ driver metadata:', hqSyncErr);
                         }
                       }
-                    } else if (profileData.role && profileData.role !== 'customer' && profileData.role !== 'owner') {
-                      // User was removed from authorized_users (Team Management) -> revoke role immediately
+                    } else if (authMatch.status === 'not_found' && profileData.role && profileData.role !== 'customer' && profileData.role !== 'owner') {
+                      // User was confirmed removed from authorized_users (Team Management) -> revoke role immediately
                       await updateDoc(docRef, {
                         role: 'customer',
                         accessCodeVerified: false,
@@ -1019,7 +1036,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                 if (user.email && !isSystemOwnerEmail(user.email)) {
                   try {
                     const authMatch = await findAuthorizedUserDoc(user.email);
-                    if (authMatch) {
+                    if (authMatch.status === 'found') {
                       const authData = authMatch.data;
                       role = authData.role;
                       restaurantId = authData.restaurantId || null;
@@ -1103,14 +1120,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                 }
                 try {
                   const authMatch = await findAuthorizedUserDoc(user.email);
-                  const alreadyVerified = await hasPriorPortalVerification(finalMigrated, authMatch?.data, user.email, user.uid);
+                  const authData = authMatch.status === 'found' ? authMatch.data : undefined;
+                  const alreadyVerified = await hasPriorPortalVerification(finalMigrated, authData, user.email, user.uid);
                   if (alreadyVerified) {
-                    const verifiedAtIso = finalMigrated.accessCodeVerifiedAt || authMatch?.data?.accessCodeVerifiedAt || new Date().toISOString();
+                    const verifiedAtIso = finalMigrated.accessCodeVerifiedAt || authData?.accessCodeVerifiedAt || new Date().toISOString();
                     if (!finalMigrated.accessCodeVerified) {
                       finalMigrated.accessCodeVerified = true;
                       finalMigrated.accessCodeVerifiedAt = verifiedAtIso;
                     }
-                    if (authMatch && !authMatch.data.accessCodeVerified) {
+                    if (authMatch.status === 'found' && !authMatch.data.accessCodeVerified) {
                       setDoc(authMatch.ref, {
                         accessCodeVerified: true,
                         accessCodeVerifiedAt: verifiedAtIso,
@@ -1598,7 +1616,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       const authMatch = await findAuthorizedUserDoc(user.email);
       
-      if (authMatch) {
+      if (authMatch.status === 'found') {
         const authData = authMatch.data;
         if (String(authData.accessCode || '').trim() === cleanCode) {
           const nowIso = new Date().toISOString();
