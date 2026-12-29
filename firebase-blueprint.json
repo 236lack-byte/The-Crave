@@ -588,9 +588,152 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "hqId", "hqEmail", "email", "firstName", "vehicleType", "accessCode", "createdAt"]
+    },
+    "PaymentSecrets": {
+      "title": "Payment Gateway Secret Settings",
+      "description": "Owner-only payment secret keys isolated from public storefront business settings.",
+      "type": "object",
+      "properties": {
+        "paystackLiveSecretKey": { "type": "string", "maxLength": 200 },
+        "paystackTestSecretKey": { "type": "string", "maxLength": 200 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "ErpBridgeConfig": {
+      "title": "ERP Bridge Configuration",
+      "description": "Server and owner-only API credentials and schedule metadata for ERP payouts.",
+      "type": "object",
+      "properties": {
+        "apiKey": { "type": "string", "maxLength": 200 },
+        "apiSecret": { "type": "string", "maxLength": 200 },
+        "erpWebhookUrl": { "type": "string", "maxLength": 500 },
+        "adminEmail": { "type": "string", "maxLength": 200 }
+      }
+    },
+    "AccountingReconciliationSettings": {
+      "title": "Accounting Reconciliation Settings",
+      "description": "Persistent bank reconciliation balances for owners and accountants.",
+      "type": "object",
+      "properties": {
+        "startingCash": { "type": "number" },
+        "actualClosingBalance": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "MenuAddOnGroup": {
+      "title": "Menu Add-On Group",
+      "description": "Free menu add-on option groups managed by a restaurant or franchise.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "restaurantId": { "type": "string" },
+        "name": { "type": "string", "maxLength": 160 }
+      },
+      "required": ["restaurantId", "name"]
+    },
+    "MenuExtraGroup": {
+      "title": "Menu Paid Extra Group",
+      "description": "Paid extra item groups managed by a restaurant or franchise.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "restaurantId": { "type": "string" },
+        "name": { "type": "string", "maxLength": 160 }
+      },
+      "required": ["restaurantId", "name"]
+    },
+    "DriverLocation": {
+      "title": "Driver Live Location",
+      "description": "Real-time driver GPS coordinates, online status, and vehicle capability.",
+      "type": "object",
+      "properties": {
+        "driverId": { "type": "string" },
+        "driverEmail": { "type": "string" },
+        "driverName": { "type": "string" },
+        "status": { "type": "string", "enum": ["online", "offline"] },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "vehicleType": { "type": "string" }
+      },
+      "required": ["driverId"]
+    },
+    "InHouseDriver": {
+      "title": "Restaurant In-House Driver",
+      "description": "In-house delivery courier registered by a restaurant.",
+      "type": "object",
+      "properties": {
+        "restaurantId": { "type": "string" },
+        "email": { "type": "string" },
+        "name": { "type": "string" },
+        "accessCode": { "type": "string" },
+        "status": { "type": "string" }
+      },
+      "required": ["restaurantId", "email"]
+    },
+    "PushTokenRecord": {
+      "title": "Device Push Token",
+      "description": "Expo push notification token mapped to a user account and role.",
+      "type": "object",
+      "properties": {
+        "pushToken": { "type": "string", "maxLength": 256 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "role": { "type": "string", "maxLength": 64 }
+      }
+    },
+    "DuplicatePaymentAlert": {
+      "title": "Duplicate Payment Alert",
+      "description": "Duplicate Paystack charge alert tracked for refund resolution.",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string" },
+        "status": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "LedgerRecord": {
+      "title": "Accounting or ERP Ledger Record",
+      "description": "Financial ledger, expense, payroll, bank statement, or tax rule record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "createdAt": { "type": "string" }
+      }
+    },
+    "AntiAbuseClaim": {
+      "title": "Device or Email Credit Claim",
+      "description": "Welcome credit claim guard keyed by device fingerprint or email.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 200 }
+      }
+    },
+    "SeniorAdminContract": {
+      "title": "Signed Senior Admin Contract",
+      "description": "Executed senior administrator confidentiality agreement archive.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string" },
+        "name": { "type": "string" },
+        "signedAt": { "type": "string" }
+      }
+    },
+    "PendingPaystackCheckout": {
+      "title": "Pending Paystack Checkout",
+      "description": "Checkout snapshot saved prior to Paystack redirect for webhook fulfillment.",
+      "type": "object",
+      "properties": {
+        "reference": { "type": "string" },
+        "customerId": { "type": "string" }
+      }
     }
   },
   "firestore": {
+    "/test/{docId}": {
+      "schema": "LedgerRecord",
+      "description": "Startup Firestore connection check document (test/connection)."
+    },
     "/users/{userId}": {
       "schema": "User",
       "description": "User profiles and settings."
@@ -621,7 +764,23 @@
     },
     "/settings/business": {
       "schema": "BusinessSettings",
-      "description": "Global business configuration."
+      "description": "Global public business storefront configuration (excluding secret keys)."
+    },
+    "/settings/payment_secrets": {
+      "schema": "PaymentSecrets",
+      "description": "Admin and server-only Paystack secret keys."
+    },
+    "/settings/erp_bridge": {
+      "schema": "ErpBridgeConfig",
+      "description": "Admin and server-only ERP credentials."
+    },
+    "/settings/erp_schedule_logs": {
+      "schema": "LedgerRecord",
+      "description": "Automated Thursday ERP schedule dispatch logs."
+    },
+    "/settings/accounting_reconciliation": {
+      "schema": "AccountingReconciliationSettings",
+      "description": "Bank reconciliation starting and closing balances."
     },
     "/support_tickets/{ticketId}": {
       "schema": "SupportTicket",
@@ -630,6 +789,10 @@
     "/cancellation_alerts/{alertId}": {
       "schema": "CancellationAlert",
       "description": "Administrator alerts for cancelled orders requiring refunds."
+    },
+    "/duplicate_payment_alerts/{alertId}": {
+      "schema": "DuplicatePaymentAlert",
+      "description": "Duplicate Paystack charge alerts for admin resolution."
     },
     "/ad_images/{adImageId}": {
       "schema": "AdImage",
@@ -655,9 +818,25 @@
       "schema": "TransportRentalPayment",
       "description": "Monthly rental fee receipts paid by restaurants to contractors."
     },
+    "/menu_add_ons/{addOnGroupId}": {
+      "schema": "MenuAddOnGroup",
+      "description": "Free menu add-on option groups."
+    },
+    "/menu_extras/{extraGroupId}": {
+      "schema": "MenuExtraGroup",
+      "description": "Paid extra groups for dishes."
+    },
     "/menu_pop_up_extras/{popUpExtraId}": {
       "schema": "MenuPopUpExtra",
       "description": "Pop-up paid extra upsell prompts displayed after a customer selects a menu item."
+    },
+    "/driver_locations/{driverId}": {
+      "schema": "DriverLocation",
+      "description": "Real-time GPS coordinates and online availability for platform and in-house drivers."
+    },
+    "/in_house_drivers/{driverDocId}": {
+      "schema": "InHouseDriver",
+      "description": "In-house delivery couriers associated with a restaurant."
     },
     "/driver_hqs/{hqId}": {
       "schema": "DriverHq",
@@ -666,6 +845,78 @@
     "/driver_hq_drivers/{driverDocId}": {
       "schema": "DriverHqDriver",
       "description": "Drivers registered under an HQ Driver Portal."
+    },
+    "/push_tokens/{tokenId}": {
+      "schema": "PushTokenRecord",
+      "description": "Expo push tokens for notification delivery."
+    },
+    "/signedSeniorAdminContracts/{uid}": {
+      "schema": "SeniorAdminContract",
+      "description": "Executed senior admin confidentiality agreements."
+    },
+    "/accounting_expenses/{expenseId}": {
+      "schema": "LedgerRecord",
+      "description": "Operating expense records."
+    },
+    "/accounting_payrolls/{payrollId}": {
+      "schema": "LedgerRecord",
+      "description": "Staff and ERP payroll records."
+    },
+    "/accounting_bank_statements/{txId}": {
+      "schema": "LedgerRecord",
+      "description": "Parsed bank statement transactions."
+    },
+    "/accounting_drive_exports/{exportId}": {
+      "schema": "LedgerRecord",
+      "description": "Monthly accounting Drive export logs."
+    },
+    "/erp_financial_summaries/{summaryId}": {
+      "schema": "LedgerRecord",
+      "description": "Monthly financial summary transmissions to ERP."
+    },
+    "/erp_crave_webhooks/{webhookId}": {
+      "schema": "LedgerRecord",
+      "description": "ERP settlement webhook audit logs."
+    },
+    "/restaurant_refund_ledger/{entryId}": {
+      "schema": "LedgerRecord",
+      "description": "Restaurant refund recovery ledger records."
+    },
+    "/bank_reminder_settings/{settingId}": {
+      "schema": "LedgerRecord",
+      "description": "Month-end statement reminder configuration."
+    },
+    "/bank_statement_reminders/{reminderId}": {
+      "schema": "LedgerRecord",
+      "description": "Month-end statement reminder dispatch logs."
+    },
+    "/sars_tax_rules/{ruleId}": {
+      "schema": "LedgerRecord",
+      "description": "Extracted SARS income tax brackets and rules."
+    },
+    "/sars_compliance_status/{statusId}": {
+      "schema": "LedgerRecord",
+      "description": "SARS compliance monitoring status."
+    },
+    "/devices/{deviceId}": {
+      "schema": "AntiAbuseClaim",
+      "description": "Device fingerprint anti-abuse registry."
+    },
+    "/claimed_devices/{deviceId}": {
+      "schema": "AntiAbuseClaim",
+      "description": "Claimed welcome credit device hashes."
+    },
+    "/claimed_emails/{emailKey}": {
+      "schema": "AntiAbuseClaim",
+      "description": "Claimed welcome credit email keys."
+    },
+    "/pending_paystack_checkouts/{reference}": {
+      "schema": "PendingPaystackCheckout",
+      "description": "Temporary Paystack checkout session payloads."
+    },
+    "/paystack_fulfilled_refs/{reference}": {
+      "schema": "PendingPaystackCheckout",
+      "description": "Idempotency registry for verified Paystack order references."
     }
   }
 }

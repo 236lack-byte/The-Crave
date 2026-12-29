@@ -9,7 +9,8 @@ import {
   updateDoc,
   deleteDoc,
   getDoc,
-  getDocs
+  getDocs,
+  limit
 } from 'firebase/firestore';
 import { db, useAuth, handleFirestoreError, OperationType } from '../firebase';
 import {
@@ -255,6 +256,9 @@ export default function DriverHqPortal() {
   });
   const [toDate, setToDate] = useState<string>(() => new Date().toISOString().split('T')[0]);
   const [expandedDriverKey, setExpandedDriverKey] = useState<string | null>(null);
+  const [hasLoadedOlderHqOrders, setHasLoadedOlderHqOrders] = useState(false);
+  const [loadingOlderHqOrders, setLoadingOlderHqOrders] = useState(false);
+  const [hqArchivedOrders, setHqArchivedOrders] = useState<Order[]>([]);
 
   // Shared HQ Bank Details form state
   const [bankNameInput, setBankNameInput] = useState('');
@@ -338,15 +342,42 @@ export default function DriverHqPortal() {
       (err) => console.warn('Driver locations subscription notice:', err)
     );
 
-    const unsubOrders = onSnapshot(
-      collection(db, 'orders'),
+    let hqRecentList: Order[] = [];
+    let activeQueueList: Order[] = [];
+    const syncCombinedOrders = () => {
+      const map = new Map<string, Order>();
+      hqRecentList.forEach(o => map.set(o.id, o));
+      activeQueueList.forEach(o => map.set(o.id, o));
+      setOrders(Array.from(map.values()));
+    };
+
+    const unsubHqOrders = onSnapshot(
+      query(
+        collection(db, 'orders'),
+        where('driverHqId', '==', effectiveHqId),
+        limit(250)
+      ),
       (snap) => {
-        const list = snap.docs
+        hqRecentList = snap.docs
           .map(d => ({ id: d.id, ...d.data() } as Order))
           .filter(o => !o.isTestOrder);
-        setOrders(list);
+        syncCombinedOrders();
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'orders')
+    );
+
+    const unsubQueueOrders = onSnapshot(
+      query(
+        collection(db, 'orders'),
+        where('status', 'in', ['pending', 'confirmed', 'cooking', 'preparing', 'ready', 'ready_for_collection', 'ready_for_pickup', 'paid'])
+      ),
+      (snap) => {
+        activeQueueList = snap.docs
+          .map(d => ({ id: d.id, ...d.data() } as Order))
+          .filter(o => !o.isTestOrder);
+        syncCombinedOrders();
+      },
+      (err) => console.warn('Active queue orders listener notice:', err)
     );
 
     const unsubRestaurants = onSnapshot(
@@ -369,11 +400,38 @@ export default function DriverHqPortal() {
       unsubRoster();
       unsubUsers();
       unsubLocations();
-      unsubOrders();
+      unsubHqOrders();
+      unsubQueueOrders();
       unsubRestaurants();
       unsubSettings();
     };
   }, [effectiveHqId]);
+
+  const effectiveOrders = useMemo(() => {
+    if (hqArchivedOrders.length === 0) return orders;
+    const map = new Map<string, Order>();
+    hqArchivedOrders.forEach(o => map.set(o.id, o));
+    orders.forEach(o => map.set(o.id, o));
+    return Array.from(map.values());
+  }, [orders, hqArchivedOrders]);
+
+  const handleLoadOlderHqOrders = async () => {
+    if (!effectiveHqId || loadingOlderHqOrders) return;
+    setLoadingOlderHqOrders(true);
+    try {
+      const snap = await getDocs(
+        query(collection(db, 'orders'), where('driverHqId', '==', effectiveHqId), limit(1000))
+      );
+      setHqArchivedOrders(
+        snap.docs.map(d => ({ id: d.id, ...d.data() } as Order)).filter(o => !o.isTestOrder)
+      );
+      setHasLoadedOlderHqOrders(true);
+    } catch (err) {
+      console.warn('Could not load older HQ orders:', err);
+    } finally {
+      setLoadingOlderHqOrders(false);
+    }
+  };
 
   // Unified fleet roster merging driver_hq_drivers + linked users + live driver_locations
   const fleetDrivers = useMemo(() => {
@@ -987,7 +1045,7 @@ export default function DriverHqPortal() {
     const startMs = fromDate ? new Date(`${fromDate}T00:00:00`).getTime() : 0;
     const endMs = toDate ? new Date(`${toDate}T23:59:59.999`).getTime() : Infinity;
 
-    const deliveredOrders = orders.filter(o => {
+    const deliveredOrders = effectiveOrders.filter(o => {
       if (o.status !== 'delivered' || o.driverType === 'in_house') return false;
       const dt = new Date(o.deliveredAt || o.createdAt || 0).getTime();
       if (!Number.isFinite(dt)) return false;
@@ -2133,10 +2191,13 @@ export default function DriverHqPortal() {
                     onClick={() => {
                       setFromDate('2020-01-01');
                       setToDate(new Date().toISOString().split('T')[0]);
+                      if (!hasLoadedOlderHqOrders) {
+                        handleLoadOlderHqOrders();
+                      }
                     }}
                     className="px-3 py-2 bg-white/10 hover:bg-white/15 rounded-xl text-[10px] font-black uppercase cursor-pointer"
                   >
-                    All Time
+                    {loadingOlderHqOrders ? 'Loading...' : 'All Time'}
                   </button>
                 </div>
               </div>

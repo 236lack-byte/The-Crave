@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useLocation } from 'react-router-dom';
 import { compressImage } from '../utils/imageCompressor';
 import { useAuth, db, handleFirestoreError, OperationType, isSystemOwnerEmail } from '../firebase';
+import { appToast } from '../context/DialogContext';
 import { 
   collection, 
   query, 
@@ -18,7 +19,8 @@ import {
   deleteField,
   serverTimestamp,
   arrayUnion,
-  arrayRemove
+  arrayRemove,
+  limit
 } from 'firebase/firestore';
 import { OperatingSchedule, OperatingHours, Order, OrderMessage, Restaurant, RestaurantMenu, FoodProduct, AuthorizedUser, MenuAddOnGroup, MenuExtraGroup, MenuExtraItem, MenuPopUpExtra, InHouseDriver, VehicleType, TransportRentalContractor, TransportRentalPayment } from '../types';
 import {
@@ -255,7 +257,21 @@ export default function RestaurantPortal() {
       });
     }
   }, [restaurant?.id, restaurant?.operatingSchedule, restaurant?.isOpen, restaurant?.manualStatus, scheduleTick]);
-  const [orders, setOrders] = useState<Order[]>([]);
+  const [recentOrders, setRecentOrders] = useState<Order[]>([]);
+  const [olderOrders, setOlderOrders] = useState<Order[]>([]);
+  const [hasLoadedOlderOrders, setHasLoadedOlderOrders] = useState(false);
+  const [loadingOlderOrders, setLoadingOlderOrders] = useState(false);
+  const thirtyDaysCutoffRef = useRef<string>(new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString());
+  const orders = useMemo(() => {
+    const map = new Map<string, Order>();
+    olderOrders.forEach(o => map.set(o.id, o));
+    recentOrders.forEach(o => map.set(o.id, o));
+    return Array.from(map.values()).sort((a, b) => {
+      const ta = new Date((a.createdAt as any) || 0).getTime() || 0;
+      const tb = new Date((b.createdAt as any) || 0).getTime() || 0;
+      return tb - ta;
+    });
+  }, [recentOrders, olderOrders]);
   const [products, setProducts] = useState<FoodProduct[]>([]);
   const [hasLoadedProducts, setHasLoadedProducts] = useState<boolean>(false);
   const [driverLocations, setDriverLocations] = useState<any[]>([]);
@@ -2661,12 +2677,13 @@ export default function RestaurantPortal() {
     const qOrders = query(
       collection(db, 'orders'), 
       where('restaurantId', '==', currentRestaurantId),
+      where('createdAt', '>=', thirtyDaysCutoffRef.current),
       orderBy('createdAt', 'desc')
     );
     
     const unsubOrders = onSnapshot(qOrders, 
       (snapshot) => {
-        setOrders(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Order)));
+        setRecentOrders(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Order)));
       },
       (error) => handleFirestoreError(error, OperationType.LIST, 'orders')
     );
@@ -4317,6 +4334,45 @@ export default function RestaurantPortal() {
                         onChange={(e) => setDateRange(prev => ({ ...prev, to: e.target.value }))}
                         className="px-4 py-2 bg-[#0c0c0c] border border-white/10 text-white rounded-xl text-xs font-bold outline-none"
                       />
+                    </div>
+                    <div className="flex flex-col gap-1 ml-auto">
+                      <span className="text-[10px] font-black uppercase text-white/40 tracking-widest">Live Window: Last 30 Days</span>
+                      {!hasLoadedOlderOrders ? (
+                        <button
+                          type="button"
+                          disabled={loadingOlderOrders}
+                          onClick={async () => {
+                            const currentRestaurantId = restaurant?.id || authUserInfo?.restaurantId;
+                            if (!currentRestaurantId || loadingOlderOrders) return;
+                            setLoadingOlderOrders(true);
+                            try {
+                              const snap = await getDocs(
+                                query(
+                                  collection(db, 'orders'),
+                                  where('restaurantId', '==', currentRestaurantId),
+                                  where('createdAt', '<', thirtyDaysCutoffRef.current),
+                                  orderBy('createdAt', 'desc'),
+                                  limit(400)
+                                )
+                              );
+                              setOlderOrders(snap.docs.map(d => ({ id: d.id, ...d.data() } as Order)));
+                              setHasLoadedOlderOrders(true);
+                            } catch (err) {
+                              console.warn('Could not load older restaurant orders:', err);
+                            } finally {
+                              setLoadingOlderOrders(false);
+                            }
+                          }}
+                          className="px-4 py-2 bg-white/10 hover:bg-white/20 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+                        >
+                          {loadingOlderOrders ? <Loader2 size={13} className="animate-spin" /> : <Clock size={13} />}
+                          {loadingOlderOrders ? 'Loading Older Orders...' : 'Load Older Orders (>30d)'}
+                        </button>
+                      ) : (
+                        <span className="px-3 py-2 bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 rounded-xl text-xs font-bold whitespace-nowrap">
+                          Older Archive Loaded ({olderOrders.length})
+                        </span>
+                      )}
                     </div>
                   </div>
                 )}
@@ -8038,7 +8094,7 @@ export default function RestaurantPortal() {
                               await updateDoc(doc(db, 'restaurants', restaurant.id), { isBatchingDisabled: nextState });
                               setRestaurant({ ...restaurant, isBatchingDisabled: nextState });
                             } catch (err: any) {
-                              alert('Failed to update background batching setting: ' + err.message);
+                              appToast('Failed to update background batching setting: ' + err.message);
                             }
                           }}
                           className={cn(

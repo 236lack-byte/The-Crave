@@ -111,11 +111,15 @@ export async function notifyAdminsForPendingBanner(payload: PendingBannerNotific
       }
     });
 
+    const bannerToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => '') : '';
+    const authHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...(bannerToken ? { Authorization: `Bearer ${bannerToken}`, 'X-Firebase-Auth': bannerToken } : {})
+    };
+
     const response = await fetch('/api/notify-admin-pending-banner', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
+      headers: authHeaders,
       body: postBody
     });
 
@@ -127,7 +131,7 @@ export async function notifyAdminsForPendingBanner(payload: PendingBannerNotific
       // Fallback to /api/send-push-notification
       const fbResp = await fetch('/api/send-push-notification', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders,
         body: postBody
       });
       if (fbResp.ok) {

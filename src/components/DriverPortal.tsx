@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { db, useAuth, handleFirestoreError, OperationType } from '../firebase';
-import { collection, query, onSnapshot, doc, updateDoc, where, orderBy, setDoc, serverTimestamp, getDoc, getDocs, deleteField } from 'firebase/firestore';
+import { collection, query, onSnapshot, doc, updateDoc, where, orderBy, setDoc, serverTimestamp, getDoc, getDocs, deleteField, limit } from 'firebase/firestore';
 import { Order, Restaurant, UserProfile, BusinessSettings, VehicleType, DriverHq } from '../types';
 import { sendOrderReceipt } from '../services/emailService';
 import { dispatchDriverArrivedPush } from '../services/pushNotificationService';
@@ -16,6 +16,7 @@ import { getMapTileConfig, getCurrentDeviceLocation } from '../utils/mapConfig';
 import { MapContainer, TileLayer, Marker, Popup, Polyline, useMap } from 'react-leaflet';
 import { SignedStoreMarkers } from './StoreMapMarkers';
 import L from 'leaflet';
+import { appToast } from '../context/DialogContext';
 
 // Custom Default Icon (SVG)
 const defaultIcon = L.divIcon({
@@ -352,9 +353,20 @@ function MapStabilityController({
 
 export default function DriverPortal() {
   const { user, profile, isAdmin } = useAuth();
-  const [orders, setOrders] = useState<Order[]>([]);
+  const [queueOrders, setQueueOrders] = useState<Order[]>([]);
+  const [driverActiveOrders, setDriverActiveOrders] = useState<Order[]>([]);
+  const orders = useMemo(() => {
+    const map = new Map<string, Order>();
+    queueOrders.forEach(o => map.set(o.id, o));
+    driverActiveOrders.forEach(o => map.set(o.id, o));
+    return Array.from(map.values()).sort((a, b) => {
+      const ta = new Date((a.createdAt as any) || 0).getTime() || 0;
+      const tb = new Date((b.createdAt as any) || 0).getTime() || 0;
+      return tb - ta;
+    });
+  }, [queueOrders, driverActiveOrders]);
   const [restaurants, setRestaurants] = useState<Restaurant[]>([]);
-  const [restaurantProfiles, setRestaurantProfiles] = useState<UserProfile[]>([]);
+  const [restaurantProfiles] = useState<UserProfile[]>([]);
   const [loading, setLoading] = useState(true);
   
   // Online and tracking states persist until manually changed by the driver in the Driver Portal
@@ -390,6 +402,8 @@ export default function DriverPortal() {
   const [isMounted, setIsMounted] = useState(false);
   const [offerRemainingSeconds, setOfferRemainingSeconds] = useState<number | null>(null);
   const [allDriverCompletedOrders, setAllDriverCompletedOrders] = useState<Order[]>([]);
+  const [hasLoadedOlderDeliveries, setHasLoadedOlderDeliveries] = useState(false);
+  const [loadingOlderDeliveries, setLoadingOlderDeliveries] = useState(false);
   const [businessSettings, setBusinessSettings] = useState<BusinessSettings | null>(null);
 
   // Cash on Delivery (COD) Handover PIN State
@@ -399,7 +413,7 @@ export default function DriverPortal() {
   const handleConfirmCashHandover = async (order: Order) => {
     const enteredPin = (codHandoverPins[order.id] || '').trim();
     if (!enteredPin || enteredPin !== order.codHandoverPin) {
-      alert("Invalid Handover PIN! Please ask the restaurant staff for the 4-digit PIN displayed on their portal screen.");
+      appToast("Invalid Handover PIN! Please ask the restaurant staff for the 4-digit PIN displayed on their portal screen.");
       return;
     }
 
@@ -411,10 +425,10 @@ export default function DriverPortal() {
         cashHandoverPinVerifiedByDriverId: user?.uid || profile?.uid || 'driver',
         paymentStatus: 'completed'
       });
-      alert("Cash handover successfully confirmed with restaurant!");
+      appToast("Cash handover successfully confirmed with restaurant!");
     } catch (err) {
       console.error("Error confirming cash handover:", err);
-      alert("Failed to confirm cash handover.");
+      appToast("Failed to confirm cash handover.");
     } finally {
       setVerifyingCodOrderId(null);
     }
@@ -584,15 +598,20 @@ export default function DriverPortal() {
     const cleanCode = inHouseLoginCode.trim();
 
     try {
-      const qInHouse = query(
-        collection(db, 'in_house_drivers'),
-        where('email', '==', cleanEmail),
-        where('accessCode', '==', cleanCode)
-      );
-      const snap = await getDocs(qInHouse);
+      let snap: any = null;
+      try {
+        const qInHouse = query(
+          collection(db, 'in_house_drivers'),
+          where('email', '==', cleanEmail),
+          where('accessCode', '==', cleanCode)
+        );
+        snap = await getDocs(qInHouse);
+      } catch {
+        snap = null;
+      }
 
       let matchData: any = null;
-      if (!snap.empty) {
+      if (snap && !snap.empty) {
         matchData = { id: snap.docs[0].id, ...snap.docs[0].data() };
       } else {
         const qR = query(collection(db, 'restaurants'));
@@ -1107,7 +1126,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
       setTimeout(() => setSaveSuccess(false), 4000);
     } catch (error) {
       console.error('Error saving profile/banking details:', error);
-      alert('Failed to save profile details. Please try again.');
+      appToast('Failed to save profile details. Please try again.');
     } finally {
       setIsSavingProfile(false);
     }
@@ -1758,42 +1777,33 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
   }, [activeLocationDocId, isOnline, trackingActive, profile?.location?.lat, profile?.location?.lng]);
 
   useEffect(() => {
-    const q = query(
-      collection(db, 'orders'), 
-      where('status', 'in', ['preparing', 'ready_for_collection', 'out_for_delivery']),
+    const qQueue = query(
+      collection(db, 'orders'),
+      where('status', 'in', ['preparing', 'ready_for_collection']),
       orderBy('createdAt', 'desc')
     );
-    
-    const unsubscribe = onSnapshot(q, 
+
+    const unsubscribe = onSnapshot(qQueue,
       (snapshot) => {
-        setOrders(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Order)));
+        setQueueOrders(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Order)));
         setLoading(false);
       },
-      (error) => console.error('Orders snapshot error:', error)
+      (error) => {
+        console.error('Orders queue snapshot error:', error);
+        setLoading(false);
+      }
     );
 
     const qRest = query(collection(db, 'restaurants'));
-    const unsubRest = onSnapshot(qRest, 
+    const unsubRest = onSnapshot(qRest,
       (snapshot) => {
         setRestaurants(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Restaurant)));
       },
       (error) => handleFirestoreError(error, OperationType.LIST, 'restaurants')
     );
 
-    const qProfiles = query(collection(db, 'users'), where('restaurantId', '!=', ''));
-    const unsubProfiles = onSnapshot(qProfiles, 
-      (snapshot) => {
-        // Filter out those without a restaurantId just in case '!=' query behavior is tricky
-        setRestaurantProfiles(snapshot.docs
-          .map(doc => ({ uid: doc.id, ...doc.data() } as UserProfile))
-          .filter(p => !!p.restaurantId)
-        );
-      },
-      (error) => handleFirestoreError(error, OperationType.LIST, 'users')
-    );
-
     const settingsPath = 'settings/business';
-    const unsubSettings = onSnapshot(doc(db, settingsPath), 
+    const unsubSettings = onSnapshot(doc(db, settingsPath),
       (snapshot) => {
         if (snapshot.exists()) {
           setBusinessSettings(snapshot.data() as BusinessSettings);
@@ -1805,30 +1815,51 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
     return () => {
       unsubscribe();
       unsubRest();
-      unsubProfiles();
       unsubSettings();
     };
   }, []);
 
   useEffect(() => {
-    if (!user?.uid) return;
+    if (!user?.uid) {
+      setDriverActiveOrders([]);
+      setAllDriverCompletedOrders([]);
+      return;
+    }
+
+    const qMyActive = query(
+      collection(db, 'orders'),
+      where('driverId', '==', user.uid),
+      where('status', 'in', ['preparing', 'ready_for_collection', 'out_for_delivery'])
+    );
+    const unsubActive = onSnapshot(qMyActive,
+      (snapshot) => {
+        setDriverActiveOrders(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Order)));
+      },
+      (error) => console.error('Error fetching driver active orders:', error)
+    );
 
     const qCompleted = query(
       collection(db, 'orders'),
       where('driverId', '==', user.uid),
-      where('status', '==', 'delivered')
+      where('status', '==', 'delivered'),
+      limit(250)
     );
 
     const unsubscribe = onSnapshot(qCompleted,
       (snapshot) => {
         const completedList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Order));
-        setAllDriverCompletedOrders(completedList);
+        if (!hasLoadedOlderDeliveries) {
+          setAllDriverCompletedOrders(completedList);
+        }
       },
       (error) => console.error('Error fetching driver completed orders:', error)
     );
 
-    return () => unsubscribe();
-  }, [user?.uid]);
+    return () => {
+      unsubActive();
+      unsubscribe();
+    };
+  }, [user?.uid, hasLoadedOlderDeliveries]);
 
   // Calculate unique restaurants to visit for pickup
   const pickUpPoints = useMemo(() => {
@@ -3033,7 +3064,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
     const expectedPin = orderToConfirm?.deliveryPin || '1234';
 
     if (confirmInput.trim() !== expectedPin) {
-      alert("Invalid Delivery PIN! Please ask the customer for the correct 4-digit verification PIN.");
+      appToast("Invalid Delivery PIN! Please ask the customer for the correct 4-digit verification PIN.");
       return;
     }
 
@@ -3107,7 +3138,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
       }, 6000);
     } catch (error) {
       console.error('Error notifying arrival:', error);
-      alert('Could not send arrival push notification. Please WhatsApp or call customer directly.');
+      appToast('Could not send arrival push notification. Please WhatsApp or call customer directly.');
     } finally {
       setArrivedNotifyingIds(prev => prev.filter(id => id !== order.id));
     }
@@ -5342,6 +5373,43 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                 </div>
               </div>
             )}
+
+            <div className="flex justify-center pt-2">
+              {!hasLoadedOlderDeliveries ? (
+                <button
+                  type="button"
+                  disabled={loadingOlderDeliveries}
+                  onClick={async () => {
+                    if (!user?.uid || loadingOlderDeliveries) return;
+                    setLoadingOlderDeliveries(true);
+                    try {
+                      const snap = await getDocs(
+                        query(
+                          collection(db, 'orders'),
+                          where('driverId', '==', user.uid),
+                          where('status', '==', 'delivered'),
+                          limit(1000)
+                        )
+                      );
+                      setAllDriverCompletedOrders(snap.docs.map(d => ({ id: d.id, ...d.data() } as Order)));
+                      setHasLoadedOlderDeliveries(true);
+                    } catch (err) {
+                      console.warn('Could not load full delivery history:', err);
+                    } finally {
+                      setLoadingOlderDeliveries(false);
+                    }
+                  }}
+                  className="px-4 py-2 bg-white/10 hover:bg-white/15 border border-white/15 rounded-xl text-xs font-bold text-white transition-all flex items-center gap-2 whitespace-nowrap cursor-pointer disabled:opacity-60"
+                >
+                  {loadingOlderDeliveries ? <Loader2 size={14} className="animate-spin" /> : <Clock size={14} />}
+                  {loadingOlderDeliveries ? 'Loading Full Delivery History...' : 'Load Older Deliveries (>250)'}
+                </button>
+              ) : (
+                <span className="text-xs font-bold text-emerald-400">
+                  Full Delivery Archive Loaded ({allDriverCompletedOrders.length} deliveries)
+                </span>
+              )}
+            </div>
           </motion.div>
         ) : viewMode === 'profile' ? (
           <motion.div
@@ -6019,7 +6087,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                               if (point.lat && point.lng) {
                                 handleFetchAndShowOsrmRoute(point.lat, point.lng, point.name, point.id);
                               } else {
-                                alert("Store GPS coordinates missing for OSRM route calculation.");
+                                appToast("Store GPS coordinates missing for OSRM route calculation.");
                               }
                             }}
                             className="min-h-[44px] py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-[10px] font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 shadow-md shadow-emerald-600/20"

@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useCallback } from 'react';
 import { CartItem } from '../types';
+import { appConfirm } from './DialogContext';
 
 interface CartContextType {
   cart: CartItem[];
@@ -17,15 +18,26 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [cart, setCart] = useState<CartItem[]>([]);
 
   const addToCart = useCallback((item: CartItem) => {
-    setCart(prev => {
-      // Check if item from different restaurant is added
-      if (prev.length > 0 && prev[0].restaurantId !== item.restaurantId) {
-        if (!confirm('You already have items from another restaurant. Clear cart and add this item?')) {
-          return prev;
+    const hasMismatch = cart.length > 0 && cart[0].restaurantId !== item.restaurantId;
+    if (hasMismatch) {
+      appConfirm({
+        title: 'Start a New Cart?',
+        message: 'You already have items from another restaurant. Clear your current cart and add this item?',
+        confirmText: 'Clear Cart & Add',
+        cancelText: 'Keep Current Cart',
+        destructive: true,
+      }).then((confirmed) => {
+        if (confirmed) {
+          setCart([item]);
         }
-        return [item];
-      }
+      });
+      return;
+    }
 
+    setCart(prev => {
+      if (prev.length > 0 && prev[0].restaurantId !== item.restaurantId) {
+        return prev;
+      }
       const itemKey = item.cartItemId || item.productId;
       const existingIndex = prev.findIndex(i => (i.cartItemId || i.productId) === itemKey);
       if (existingIndex > -1) {
@@ -38,7 +50,7 @@ export const CartProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       return [...prev, item];
     });
-  }, []);
+  }, [cart]);
 
   const removeFromCart = useCallback((key: string) => {
     setCart(prev => prev.filter(item => (item.cartItemId || item.productId) !== key));

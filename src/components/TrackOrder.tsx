@@ -3,6 +3,7 @@ import { useAuth, handleFirestoreError, OperationType } from '../firebase';
 import { db } from '../firebase';
 import { collection, query, where, onSnapshot, orderBy, doc, updateDoc, getDoc, getDocs, addDoc } from 'firebase/firestore';
 import { dispatchOrderMessagePush } from '../services/pushNotificationService';
+import { appToast } from '../context/DialogContext';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { 
   ShoppingBag, 
@@ -252,7 +253,7 @@ export default function TrackOrder() {
       }
     } catch (err) {
       console.error("Error submitting rating:", err);
-      alert("Could not submit rating. Please try again.");
+      appToast("Could not submit rating. Please try again.");
     } finally {
       setSubmittingRating(false);
     }
@@ -1278,7 +1279,7 @@ export default function TrackOrder() {
                                     setEditingNotes(false);
                                   } catch (err) {
                                     console.error("Error updating allergy note:", err);
-                                    alert("Failed to update note.");
+                                    appToast("Failed to update note.");
                                   } finally {
                                     setSavingNotes(false);
                                   }

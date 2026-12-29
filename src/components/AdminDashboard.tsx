@@ -1,7 +1,10 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
-import { useAuth, db, handleFirestoreError, OperationType, isSystemOwnerEmail } from '../firebase';
-import { collection, query, onSnapshot, doc, updateDoc, deleteDoc, orderBy, addDoc, setDoc, getDoc, getDocs, where, arrayUnion } from 'firebase/firestore';
+import { useAuth, auth, db, handleFirestoreError, OperationType, isSystemOwnerEmail } from '../firebase';
+import { onIdTokenChanged } from 'firebase/auth';
+import { collection, query, onSnapshot, doc, updateDoc, deleteDoc, deleteField, orderBy, addDoc, setDoc, getDoc, getDocs, where, arrayUnion, limit } from 'firebase/firestore';
+import { authFetch } from '../utils/apiClient';
+import { appToast, appConfirm } from '../context/DialogContext';
 import { Order, UserProfile, UserRole, DriverPayoutMode, FoodProduct, AuthorizedUser, BusinessSettings, BankDetails, SupportTicket, SupportTicketStatus, SupportTicketReply, Restaurant, CancellationAlert, DuplicatePaymentAlert, RestaurantRefundLedgerEntry, CuisineOption, TeamChat, TransportRentalContractor, TransportRentalPayment, TransportRentalVehicleType, MenuExtraGroup, MenuPopUpExtra, DriverHq } from '../types';
 import { sendOrderReceipt } from '../services/emailService';
 import { formatCurrency, cn, getDistance, toDate, toISODate, isRestaurantOpen, calculateCommissionFeeAmount, calculatePriceWithCommission, getEffectiveCommissionPercentage, getExtraPricingWithTenPercentFee } from '../lib/utils';
@@ -1195,7 +1198,45 @@ export default function AdminDashboard() {
   const { user, profile, isOwner, isAdminSenior, isAdminJunior, isAccountant } = useAuth();
   const location = useLocation();
   const { isNativeWrapper, isIOS, isAndroid, paddingPx } = useNativeStatusBarPadding();
-  const [orders, setOrders] = useState<Order[]>([]);
+  const [recentOrders, setRecentOrders] = useState<Order[]>([]);
+  const [activeLiveOrders, setActiveLiveOrders] = useState<Order[]>([]);
+  const [olderOrders, setOlderOrders] = useState<Order[]>([]);
+  const [hasLoadedOlderOrders, setHasLoadedOlderOrders] = useState(false);
+  const [loadingOlderOrders, setLoadingOlderOrders] = useState(false);
+  const thirtyDaysCutoffRef = React.useRef<string>(
+    new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString()
+  );
+  const orders = React.useMemo(() => {
+    const map = new Map<string, Order>();
+    olderOrders.forEach(o => map.set(o.id, o));
+    recentOrders.forEach(o => map.set(o.id, o));
+    activeLiveOrders.forEach(o => map.set(o.id, o));
+    return Array.from(map.values()).sort((a, b) => {
+      const ta = new Date((a.createdAt as any) || 0).getTime() || 0;
+      const tb = new Date((b.createdAt as any) || 0).getTime() || 0;
+      return tb - ta;
+    });
+  }, [recentOrders, activeLiveOrders, olderOrders]);
+  const handleLoadOlderOrders = async () => {
+    if (loadingOlderOrders) return;
+    setLoadingOlderOrders(true);
+    try {
+      const snap = await getDocs(
+        query(
+          collection(db, 'orders'),
+          where('createdAt', '<', thirtyDaysCutoffRef.current),
+          orderBy('createdAt', 'desc'),
+          limit(600)
+        )
+      );
+      setOlderOrders(snap.docs.map(d => ({ id: d.id, ...d.data() } as Order)));
+      setHasLoadedOlderOrders(true);
+    } catch (err) {
+      console.warn('Could not load older archive orders:', err);
+    } finally {
+      setLoadingOlderOrders(false);
+    }
+  };
   const [customers, setCustomers] = useState<UserProfile[]>([]);
   const [driverLocations, setDriverLocations] = useState<DriverLocation[]>([]);
   const [cancellationAlerts, setCancellationAlerts] = useState<CancellationAlert[]>([]);
@@ -1209,6 +1250,8 @@ export default function AdminDashboard() {
   const [inHouseDriversRoster, setInHouseDriversRoster] = useState<any[]>([]);
   const [supportTickets, setSupportTickets] = useState<SupportTicket[]>([]);
   const [businessSettings, setBusinessSettings] = useState<BusinessSettings | null>(null);
+  const [paymentSecrets, setPaymentSecrets] = useState<{ paystackLiveSecretKey?: string; paystackTestSecretKey?: string }>({});
+  const [adminIdToken, setAdminIdToken] = useState<string>('');
   const [adImages, setAdImages] = useState<any[]>([]);
   const [partnerApplications, setPartnerApplications] = useState<any[]>([]);
   const [teamChats, setTeamChats] = useState<TeamChat[]>([]);
@@ -1416,7 +1459,12 @@ export default function AdminDashboard() {
 
   const handleResetDriverPayout = async (driverId: string, driverName: string, cycle?: DriverPayoutCycle) => {
     const scopeText = cycle ? ` for "${cycle.label}"` : '';
-    if (!window.confirm(`Are you sure you want to reset payouts to R0 for ${driverName}${scopeText}? This will mark their unpaid completed deliveries${scopeText} as paid.`)) {
+    const confirmed = await appConfirm({
+      title: 'Reset Driver Payouts',
+      message: `Are you sure you want to reset payouts to R0 for ${driverName}${scopeText}? This will mark their unpaid completed deliveries${scopeText} as paid.`,
+      destructive: true,
+    });
+    if (!confirmed) {
       return;
     }
 
@@ -1430,7 +1478,7 @@ export default function AdminDashboard() {
       );
 
       if (unpaidOrders.length === 0) {
-        alert(`No unpaid orders to reset${scopeText}.`);
+        appToast(`No unpaid orders to reset${scopeText}.`);
         setResettingDriverId(null);
         return;
       }
@@ -1444,10 +1492,10 @@ export default function AdminDashboard() {
       );
 
       await Promise.all(updatePromises);
-      alert(`Successfully paid and reset compensation for ${driverName}${scopeText}!`);
+      appToast(`Successfully paid and reset compensation for ${driverName}${scopeText}!`);
     } catch (error) {
       console.error('Error resetting driver payouts:', error);
-      alert('Failed to reset driver payouts. Please try again.');
+      appToast('Failed to reset driver payouts. Please try again.');
     } finally {
       setResettingDriverId(null);
     }
@@ -1507,13 +1555,28 @@ export default function AdminDashboard() {
   }, []);
 
   useEffect(() => {
-    const qOrders = query(collection(db, 'orders'), orderBy('createdAt', 'desc'));
-    const unsubOrders = onSnapshot(qOrders, 
+    const cutoffIso = thirtyDaysCutoffRef.current;
+    const qRecentOrders = query(
+      collection(db, 'orders'),
+      where('createdAt', '>=', cutoffIso),
+      orderBy('createdAt', 'desc')
+    );
+    const unsubRecentOrders = onSnapshot(qRecentOrders, 
       (snapshot) => {
-        const orderList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Order));
-        setOrders(orderList);
+        setRecentOrders(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Order)));
       },
       (error) => handleFirestoreError(error, OperationType.LIST, 'orders')
+    );
+
+    const qActiveOrders = query(
+      collection(db, 'orders'),
+      where('status', 'in', ['pending', 'paid', 'confirmed', 'preparing', 'cooking', 'ready', 'ready_for_collection', 'ready_for_pickup', 'out_for_delivery'])
+    );
+    const unsubActiveOrders = onSnapshot(qActiveOrders,
+      (snapshot) => {
+        setActiveLiveOrders(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Order)));
+      },
+      (error) => console.warn('Active orders listener notice:', error)
     );
 
     const qUsers = query(collection(db, 'users'));
@@ -1587,6 +1650,20 @@ export default function AdminDashboard() {
         }
       },
       (error) => handleFirestoreError(error, OperationType.GET, settingsPath)
+    );
+
+    const unsubPaymentSecrets = onSnapshot(
+      doc(db, 'settings', 'payment_secrets'),
+      (snapshot) => {
+        if (snapshot.exists()) {
+          const pData = snapshot.data() || {};
+          setPaymentSecrets({
+            paystackLiveSecretKey: String(pData.paystackLiveSecretKey || ''),
+            paystackTestSecretKey: String(pData.paystackTestSecretKey || '')
+          });
+        }
+      },
+      () => {}
     );
 
     const qTickets = query(collection(db, 'support_tickets'), orderBy('createdAt', 'desc'));
@@ -1727,7 +1804,8 @@ export default function AdminDashboard() {
     );
 
     return () => {
-      unsubOrders();
+      unsubRecentOrders();
+      unsubActiveOrders();
       unsubUsers();
       unsubLocations();
       unsubAlerts();
@@ -1737,6 +1815,7 @@ export default function AdminDashboard() {
       unsubRestaurants();
       unsubAuth();
       unsubSettings();
+      unsubPaymentSecrets();
       unsubTickets();
       unsubAdImages();
       unsubApplications();
@@ -1756,14 +1835,19 @@ export default function AdminDashboard() {
       await updateDoc(doc(db, 'partner_applications', appId), { status });
     } catch (err) {
       console.error('Error updating status:', err);
-      alert('Failed to update application status.');
+      appToast('Failed to update application status.');
     } finally {
       setActionProgressId(null);
     }
   };
 
   const handleDeletePartnerApp = async (appId: string, name: string) => {
-    if (!window.confirm(`Are you sure you want to permanently delete the application record for ${name}?`)) {
+    const confirmed = await appConfirm({
+      title: 'Delete Application Record',
+      message: `Are you sure you want to permanently delete the application record for ${name}?`,
+      destructive: true,
+    });
+    if (!confirmed) {
       return;
     }
     try {
@@ -1771,7 +1855,7 @@ export default function AdminDashboard() {
       await deleteDoc(doc(db, 'partner_applications', appId));
     } catch (err) {
       console.error('Error deleting application:', err);
-      alert('Failed to delete application.');
+      appToast('Failed to delete application.');
     } finally {
       setActionProgressId(null);
     }
@@ -1779,7 +1863,7 @@ export default function AdminDashboard() {
 
   const handleSyncApplicationToMasterDrive = async (app: any) => {
     if (!isOwnerArchiveAccount(user?.email)) {
-      alert(`Only ${OWNER_ARCHIVE_EMAIL} can authorize syncing files into the owner Google Drive.`);
+      appToast(`Only ${OWNER_ARCHIVE_EMAIL} can authorize syncing files into the owner Google Drive.`);
       return;
     }
     setSyncingAppId(app.id);
@@ -1789,7 +1873,7 @@ export default function AdminDashboard() {
         const authRes = await authorizeOwnerGoogleDrive();
         token = authRes.token;
         if (!token) {
-          alert(authRes.error || `Please authorize ${OWNER_ARCHIVE_EMAIL} to save files to Google Drive.`);
+          appToast(authRes.error || `Please authorize ${OWNER_ARCHIVE_EMAIL} to save files to Google Drive.`);
           return;
         }
       }
@@ -1887,7 +1971,7 @@ export default function AdminDashboard() {
 
               if (!base64Payload && docUrl) {
                 try {
-                  const fileFetch = await fetch(docUrl);
+                  const fileFetch = docUrl.startsWith('/api/') ? await authFetch(docUrl) : await fetch(docUrl);
                   if (fileFetch.ok) {
                     const blob = await fileFetch.blob();
                     mimeType = blob.type || mimeType;
@@ -1961,10 +2045,10 @@ export default function AdminDashboard() {
         updatedAt: new Date().toISOString()
       });
 
-      alert(`✅ Successfully created folder "${subfolderName}" and archived supporting documents into your Master Google Drive!`);
+      appToast(`✅ Successfully created folder "${subfolderName}" and archived supporting documents into your Master Google Drive!`);
     } catch (err: any) {
       console.error('Sync error:', err);
-      alert('Google Drive Sync Note: ' + (err?.message || 'Failed to sync documents'));
+      appToast('Google Drive Sync Note: ' + (err?.message || 'Failed to sync documents'));
     } finally {
       setSyncingAppId(null);
     }
@@ -2134,17 +2218,17 @@ export default function AdminDashboard() {
       setIsAddingProduct(false);
     } catch (error) {
       console.error('Error saving product:', error);
-      alert('Failed to save product.');
+      appToast('Failed to save product.');
     }
   };
 
   const handleDeleteProduct = async (productId: string) => {
-    if (!confirm('Are you sure you want to delete this product?')) return;
+    if (!(await appConfirm('Are you sure you want to delete this product?'))) return;
     try {
       await deleteDoc(doc(db, 'products', productId));
     } catch (error) {
       console.error('Error deleting product:', error);
-      alert('Failed to delete product.');
+      appToast('Failed to delete product.');
     }
   };
 
@@ -2305,7 +2389,7 @@ export default function AdminDashboard() {
       setEditingOutlet(null);
     } catch (err: any) {
       console.error("Failed to save franchise outlet:", err);
-      alert("Failed to save franchise outlet: " + err.message);
+      appToast("Failed to save franchise outlet: " + err.message);
     }
   };
 
@@ -2662,7 +2746,7 @@ export default function AdminDashboard() {
       if (entityType === 'contractor') {
         setContractorFeedback({ type: 'error', text: err?.message || 'Failed to verify subaccount on Paystack.' });
       } else {
-        alert(err?.message || 'Failed to verify subaccount on Paystack.');
+        appToast(err?.message || 'Failed to verify subaccount on Paystack.');
       }
     } finally {
       setVerifyingSubaccountKey(null);
@@ -2924,7 +3008,7 @@ export default function AdminDashboard() {
   const handleDeleteAuthorizedUser = async () => {
     if (!deleteAuthEmail) return;
     if (isSystemOwnerEmail(deleteAuthEmail) && !isOwner) {
-      alert('Cannot remove the primary owner.');
+      appToast('Cannot remove the primary owner.');
       setDeleteAuthEmail(null);
       return;
     }
@@ -2985,13 +3069,86 @@ export default function AdminDashboard() {
     }
   };
 
+  useEffect(() => {
+    const unsubToken = onIdTokenChanged(auth, async (u) => {
+      if (!u) {
+        setAdminIdToken('');
+        return;
+      }
+      try {
+        const tok = await u.getIdToken();
+        setAdminIdToken(tok);
+      } catch {
+        setAdminIdToken('');
+      }
+    });
+    return () => unsubToken();
+  }, []);
+
+  const withAdminAuthToken = (rawUrl?: string) => {
+    if (!rawUrl || !rawUrl.startsWith('/api/') || !adminIdToken) return rawUrl || '';
+    const sep = rawUrl.includes('?') ? '&' : '?';
+    return `${rawUrl}${sep}token=${encodeURIComponent(adminIdToken)}`;
+  };
+
+  const buildSanitizedBusinessPayload = (raw: any) => {
+    const {
+      paystackLiveSecretKey: _topLive,
+      paystackTestSecretKey: _topTest,
+      paystackSecretKey: _topLegacy,
+      ...restTop
+    } = raw || {};
+    if (restTop.bankDetails && typeof restTop.bankDetails === 'object') {
+      const {
+        paystackLiveSecretKey: _bLive,
+        paystackTestSecretKey: _bTest,
+        paystackSecretKey: _bLegacy,
+        ...restBank
+      } = restTop.bankDetails;
+      restTop.bankDetails = {
+        ...restBank,
+        paystackLiveSecretKey: deleteField(),
+        paystackTestSecretKey: deleteField(),
+        paystackSecretKey: deleteField(),
+      };
+    }
+    return {
+      ...restTop,
+      paystackLiveSecretKey: deleteField(),
+      paystackTestSecretKey: deleteField(),
+      paystackSecretKey: deleteField(),
+    };
+  };
+
   const handleSaveSettings = async (settings: BusinessSettings) => {
     try {
-      await setDoc(doc(db, 'settings', 'business'), settings, { merge: true });
-      alert('Settings saved successfully!');
+      const rawBank: any = (settings as any)?.bankDetails || {};
+      const hasSecretInput =
+        'paystackLiveSecretKey' in rawBank ||
+        'paystackTestSecretKey' in rawBank ||
+        'paystackLiveSecretKey' in (settings as any) ||
+        'paystackTestSecretKey' in (settings as any);
+
+      if (hasSecretInput) {
+        const liveSecret = String(rawBank.paystackLiveSecretKey ?? (settings as any).paystackLiveSecretKey ?? '').trim();
+        const testSecret = String(rawBank.paystackTestSecretKey ?? (settings as any).paystackTestSecretKey ?? '').trim();
+        await setDoc(
+          doc(db, 'settings', 'payment_secrets'),
+          {
+            paystackLiveSecretKey: liveSecret,
+            paystackTestSecretKey: testSecret,
+            updatedAt: new Date().toISOString(),
+          },
+          { merge: true }
+        );
+      }
+
+      const sanitizedSettings = buildSanitizedBusinessPayload(settings);
+      await setDoc(doc(db, 'settings', 'business'), sanitizedSettings, { merge: true });
+      appToast('Settings saved successfully!');
     } catch (error) {
       console.error('Error saving settings:', error);
-      alert('Failed to save settings.');
+      appToast('Failed to save settings.');
     }
   };
 
@@ -3009,7 +3166,7 @@ export default function AdminDashboard() {
     if (summaryPeriod === 'weekly') periodLabel = "this Week's";
     if (summaryPeriod === 'daily') periodLabel = "Today's";
     
-    if (!confirm(`Are you sure you want to clear ${periodLabel} ${labels[statKey] || statKey}? This will reset the value to zero starting from now. This does not delete order history.`)) return;
+    if (!(await appConfirm(`Are you sure you want to clear ${periodLabel} ${labels[statKey] || statKey}? This will reset the value to zero starting from now. This does not delete order history.`))) return;
     
     setIsResettingStats(true);
     try {
@@ -3036,10 +3193,10 @@ export default function AdminDashboard() {
         updatedAt: new Date().toISOString()
       }, { merge: true });
 
-      alert(`${labels[statKey] || statKey} reset successfully!`);
+      appToast(`${labels[statKey] || statKey} reset successfully!`);
     } catch (error) {
       console.error('Error resetting stat:', error);
-      alert('Failed to reset stat. Please check your connection.');
+      appToast('Failed to reset stat. Please check your connection.');
     } finally {
       setIsResettingStats(false);
     }
@@ -3049,7 +3206,7 @@ export default function AdminDashboard() {
     if (!isAdminSenior) return;
     
     const periodLabel = summaryPeriod === 'monthly' ? "this Month's" : "this Year's";
-    if (!confirm(`CAUTION: Are you sure you want to PURGE ALL financial metrics for ${periodLabel}? This will reset all revenue and volume counters to zero starting from now. This is a display reset and does not delete order history.`)) return;
+    if (!(await appConfirm(`CAUTION: Are you sure you want to PURGE ALL financial metrics for ${periodLabel}? This will reset all revenue and volume counters to zero starting from now. This is a display reset and does not delete order history.`))) return;
     
     setIsResettingStats(true);
     try {
@@ -3079,10 +3236,10 @@ export default function AdminDashboard() {
         updatedAt: new Date().toISOString()
       }, { merge: true });
 
-      alert(`All financial metrics for ${periodLabel} have been reset successfully.`);
+      appToast(`All financial metrics for ${periodLabel} have been reset successfully.`);
     } catch (error) {
       console.error('Error purging financial data:', error);
-      alert('Failed to reset financial metrics.');
+      appToast('Failed to reset financial metrics.');
     } finally {
       setIsResettingStats(false);
     }
@@ -3090,9 +3247,17 @@ export default function AdminDashboard() {
 
   const handleMasterPurge = async () => {
     if (!isOwner) return;
-    const confirm1 = confirm("CRITICAL ACTION: This will PERMANENTLY DELETE ALL ORDER HISTORY. This cannot be undone. Are you sure?");
+    const confirm1 = await appConfirm({
+      title: 'Permanent Order History Purge',
+      message: "CRITICAL ACTION: This will PERMANENTLY DELETE ALL ORDER HISTORY. This cannot be undone. Are you sure?",
+      destructive: true,
+    });
     if (!confirm1) return;
-    const confirm2 = confirm("ARE YOU ABSOLUTELY SURE? All database transaction records and financial history will be erased.");
+    const confirm2 = await appConfirm({
+      title: 'Final Confirmation Required',
+      message: "ARE YOU ABSOLUTELY SURE? All database transaction records and financial history will be erased.",
+      destructive: true,
+    });
     if (!confirm2) return;
 
     setIsResettingStats(true);
@@ -3111,10 +3276,10 @@ export default function AdminDashboard() {
         updatedAt: new Date().toISOString()
       }, { merge: true });
 
-      alert("System purged successfully. All order history has been removed.");
+      appToast("System purged successfully. All order history has been removed.");
     } catch (error) {
       console.error("Purge failed:", error);
-      alert("Failed to complete system purge. Please try again.");
+      appToast("Failed to complete system purge. Please try again.");
     } finally {
       setIsResettingStats(false);
     }
@@ -3131,14 +3296,14 @@ export default function AdminDashboard() {
         setCompressionStatusMsg(status);
       });
       if (result.success) {
-        alert(`🎉 Database Images Optimized!\n\nCompressed ${result.count} image(s) and saved ~${result.savedKB} KB of storage.\nYour app will now load much faster!`);
+        appToast(`🎉 Database Images Optimized!\n\nCompressed ${result.count} image(s) and saved ~${result.savedKB} KB of storage.\nYour app will now load much faster!`);
         setCompressionStatusMsg(`Done! Optimized ${result.count} image(s) (~${result.savedKB} KB saved).`);
       } else {
-        alert(`Finished image compression with partial updates (${result.count} images optimized).`);
+        appToast(`Finished image compression with partial updates (${result.count} images optimized).`);
       }
     } catch (err: any) {
       console.error('Failed to compress database images:', err);
-      alert(`Error compressing images: ${err.message || 'Unknown error'}`);
+      appToast(`Error compressing images: ${err.message || 'Unknown error'}`);
     } finally {
       setIsCompressingDbImages(false);
     }
@@ -4113,6 +4278,22 @@ export default function AdminDashboard() {
                       History
                     </button>
                   </div>
+                  {!hasLoadedOlderOrders ? (
+                    <button
+                      type="button"
+                      onClick={handleLoadOlderOrders}
+                      disabled={loadingOlderOrders}
+                      className="px-3 py-1.5 rounded-lg text-xs font-bold bg-stone-100 hover:bg-stone-200 text-stone-700 border border-stone-200 transition-all whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                      title="Load orders older than 30 days on demand"
+                    >
+                      {loadingOlderOrders ? <Loader2 size={12} className="animate-spin" /> : <Clock size={12} />}
+                      {loadingOlderOrders ? 'Loading Archive...' : 'Load Older (>30d)'}
+                    </button>
+                  ) : (
+                    <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-lg whitespace-nowrap shrink-0">
+                      Archive Loaded ({olderOrders.length})
+                    </span>
+                  )}
                 </div>
                 <div className="flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto">
                   <div className="relative w-full sm:w-64">
@@ -5441,7 +5622,7 @@ export default function AdminDashboard() {
                 <button 
                   onClick={async () => {
                     if (!cuisineForm.name.trim()) {
-                      alert('Cuisine name is required.');
+                      appToast('Cuisine name is required.');
                       return;
                     }
                     const generatedId = editingCuisine?.id || cuisineForm.name.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || `cus-${Date.now()}`;
@@ -5465,7 +5646,7 @@ export default function AdminDashboard() {
                       }
                     } else {
                       if (updatedCuisines.some(c => c.id === generatedId)) {
-                        alert('A cuisine with this name or ID already exists.');
+                        appToast('A cuisine with this name or ID already exists.');
                         return;
                       }
                       updatedCuisines.push(newCuisine);
@@ -5474,16 +5655,16 @@ export default function AdminDashboard() {
                     setIsSavingCuisine(true);
                     try {
                       await setDoc(doc(db, 'settings', 'business'), {
-                        ...businessSettings,
+                        ...buildSanitizedBusinessPayload(businessSettings || {}),
                         cuisines: updatedCuisines,
                         updatedAt: new Date().toISOString()
                       }, { merge: true });
-                      alert('Cuisine category saved successfully.');
+                      appToast('Cuisine category saved successfully.');
                       setIsAddingCuisine(false);
                       setEditingCuisine(null);
                     } catch (error) {
                       console.error('Error saving cuisine:', error);
-                      alert('Could not save cuisine. Please try again.');
+                      appToast('Could not save cuisine. Please try again.');
                     } finally {
                       setIsSavingCuisine(false);
                     }
@@ -5570,11 +5751,11 @@ export default function AdminDashboard() {
                                 }
                               });
                             }
-                            await setDoc(doc(db, 'settings', 'business'), dataToSave, { merge: true });
+                            await setDoc(doc(db, 'settings', 'business'), buildSanitizedBusinessPayload(dataToSave), { merge: true });
                             setCuisineIdToDelete(null);
                           } catch (error) {
                             console.error('Error removing cuisine:', error);
-                            alert('Could not remove cuisine category.');
+                            appToast('Could not remove cuisine category.');
                           } finally {
                             setIsSavingCuisine(false);
                           }
@@ -5630,11 +5811,11 @@ export default function AdminDashboard() {
                             }
                           });
                         }
-                        await setDoc(doc(db, 'settings', 'business'), dataToSave, { merge: true });
+                        await setDoc(doc(db, 'settings', 'business'), buildSanitizedBusinessPayload(dataToSave), { merge: true });
                         setIsResetConfirming(false);
                       } catch (error) {
                         console.error('Error resetting cuisines:', error);
-                        alert('Could not reset cuisines list.');
+                        appToast('Could not reset cuisines list.');
                       }
                     }}
                     className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-black transition-colors cursor-pointer"
@@ -6120,7 +6301,7 @@ export default function AdminDashboard() {
                     <button
                       onClick={() => {
                         navigator.clipboard.writeText(successAccessCode.code);
-                        alert('Access Code copied to clipboard!');
+                        appToast('Access Code copied to clipboard!');
                       }}
                       className="flex-1 py-2.5 rounded-xl border border-stone-200 hover:bg-stone-50 font-bold text-xs transition-colors"
                     >
@@ -6262,153 +6443,153 @@ export default function AdminDashboard() {
                                       await updateDoc(doc(db, 'restaurants', restaurant.id), updateData);
                                       setRestaurants(prev => prev.map(r => r.id === restaurant.id ? { ...r, ...updateData } : r));
                                       await recalculateRestaurantProductPrices(restaurant.id, targetComm);
+                                      } catch (err: any) {
+                                        appToast('Failed to update in-house drivers status: ' + err.message);
+                                      }
+                                    }}
+                                    className={cn(
+                                      "flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider transition-all border cursor-pointer shadow-sm",
+                                      restaurant.hasInHouseDrivers
+                                        ? "bg-blue-600 text-white border-blue-700 shadow-blue-500/20 hover:bg-blue-700"
+                                        : "bg-stone-100 text-stone-600 border-stone-300 hover:bg-stone-200"
+                                    )}
+                                    title={restaurant.hasInHouseDrivers 
+                                      ? "In-house drivers active: Self-assigned drivers, custom delivery fee (5% platform fee if > R10)" 
+                                      : "Click to toggle ON In-House Drivers mode for this independent restaurant"}
+                                  >
+                                    <Bike size={12} className={restaurant.hasInHouseDrivers ? "text-white" : "text-stone-400"} />
+                                    <span>{restaurant.hasInHouseDrivers ? "ON (7%-9%)" : "OFF"}</span>
+                                  </button>
+                                  {restaurant.hasInHouseDrivers && (
+                                    <span className="text-[9px] font-bold text-stone-500">
+                                      {restaurant.inHouseDeliveryFeeMode === 'bicycle_vehicle'
+                                        ? `🚲 R${restaurant.inHouseBicycleDeliveryFee ?? 10} (≤3km) • 🚗 R${restaurant.inHouseDeliveryBaseFee ?? 15}+R${restaurant.inHouseDeliveryPerKmRate ?? 6}/km`
+                                        : restaurant.inHouseDeliveryFeeMode === 'formula'
+                                          ? `Formula: R${restaurant.inHouseDeliveryBaseFee ?? 15} + R${restaurant.inHouseDeliveryPerKmRate ?? 6}/km`
+                                          : `Fee: R${(restaurant.customDeliveryFee ?? 20).toFixed(0)}`}
+                                    </span>
+                                  )}
+                                </div>
+                              ) : (restaurant.isInformalSpot || restaurant.spotType === 'kota_spot') ? (
+                                <button
+                                  type="button"
+                                  onClick={async (e) => {
+                                    e.stopPropagation();
+                                    const nextVal = !restaurant.hasInHouseDrivers;
+                                    const targetComm = getEffectiveCommissionPercentage(restaurant);
+                                    const updateData: any = {
+                                      hasInHouseDrivers: nextVal,
+                                      commissionPercentage: targetComm,
+                                    };
+                                    try {
+                                      await updateDoc(doc(db, 'restaurants', restaurant.id), updateData);
+                                      setRestaurants(prev => prev.map(r => r.id === restaurant.id ? { ...r, ...updateData } : r));
                                     } catch (err: any) {
-                                      alert('Failed to update in-house drivers status: ' + err.message);
+                                      appToast('Failed to update in-house drivers status: ' + err.message);
                                     }
                                   }}
                                   className={cn(
-                                    "flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider transition-all border cursor-pointer shadow-sm",
+                                    "flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider transition-all border cursor-pointer shadow-sm",
                                     restaurant.hasInHouseDrivers
-                                      ? "bg-blue-600 text-white border-blue-700 shadow-blue-500/20 hover:bg-blue-700"
-                                      : "bg-stone-100 text-stone-600 border-stone-300 hover:bg-stone-200"
+                                      ? "bg-amber-500 text-stone-950 border-amber-600 hover:bg-amber-600"
+                                      : "bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100"
                                   )}
-                                  title={restaurant.hasInHouseDrivers 
-                                    ? "In-house drivers active: Self-assigned drivers, custom delivery fee (5% platform fee if > R10)" 
-                                    : "Click to toggle ON In-House Drivers mode for this independent restaurant"}
+                                  title={`Informal spot commission: 7%-9% (${isOwner ? 'Owner can set 5%-9%' : '5%-6.9% Owner only'})`}
                                 >
-                                  <Bike size={12} className={restaurant.hasInHouseDrivers ? "text-white" : "text-stone-400"} />
-                                  <span>{restaurant.hasInHouseDrivers ? "ON (7%-9%)" : "OFF"}</span>
+                                  <Bike size={11} />
+                                  <span>{restaurant.hasInHouseDrivers ? "In-House ON" : "In-House OFF"}</span>
                                 </button>
-                                {restaurant.hasInHouseDrivers && (
-                                  <span className="text-[9px] font-bold text-stone-500">
-                                    {restaurant.inHouseDeliveryFeeMode === 'bicycle_vehicle'
-                                      ? `🚲 R${restaurant.inHouseBicycleDeliveryFee ?? 10} (≤3km) • 🚗 R${restaurant.inHouseDeliveryBaseFee ?? 15}+R${restaurant.inHouseDeliveryPerKmRate ?? 6}/km`
-                                      : restaurant.inHouseDeliveryFeeMode === 'formula'
-                                        ? `Formula: R${restaurant.inHouseDeliveryBaseFee ?? 15} + R${restaurant.inHouseDeliveryPerKmRate ?? 6}/km`
-                                        : `Fee: R${(restaurant.customDeliveryFee ?? 20).toFixed(0)}`}
-                                  </span>
-                                )}
-                              </div>
-                            ) : (restaurant.isInformalSpot || restaurant.spotType === 'kota_spot') ? (
+                              ) : (
+                                <span className="text-[10px] font-bold text-stone-500 bg-stone-100 px-2 py-0.5 rounded border border-stone-200">
+                                  Couriers
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-right">
+                              <div className="text-[10px] font-bold text-text-dim uppercase mb-0.5">Visibility Radius</div>
+                              <select
+                                value={normalizeVisibilityPerimeterSelectValue(restaurant.visibilityPerimeter)}
+                                onChange={async (e) => {
+                                  const val = Number(e.target.value);
+                                  try {
+                                    await updateDoc(doc(db, 'restaurants', restaurant.id), { visibilityPerimeter: val });
+                                    setRestaurants(prev => prev.map(r => r.id === restaurant.id ? { ...r, visibilityPerimeter: val } : r));
+                                  } catch (err: any) {
+                                    appToast('Failed to update visibility: ' + err.message);
+                                  }
+                                }}
+                                className="text-xs font-bold text-stone-700 bg-stone-50 border border-stone-200 rounded px-1.5 py-0.5 outline-none cursor-pointer hover:border-primary focus:ring-1 focus:ring-primary"
+                              >
+                                {VISIBILITY_PERIMETER_OPTIONS.map((opt) => (
+                                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                                ))}
+                              </select>
+                            </div>
+                            <div className="text-right">
+                              <div className="text-[10px] font-bold text-text-dim uppercase mb-0.5">Batch Window</div>
                               <button
                                 type="button"
-                                onClick={async (e) => {
-                                  e.stopPropagation();
-                                  const nextVal = !restaurant.hasInHouseDrivers;
-                                  const targetComm = getEffectiveCommissionPercentage(restaurant);
-                                  const updateData: any = {
-                                    hasInHouseDrivers: nextVal,
-                                    commissionPercentage: targetComm,
-                                  };
+                                onClick={async () => {
+                                  const nextVal = !restaurant.isBatchingDisabled;
                                   try {
-                                    await updateDoc(doc(db, 'restaurants', restaurant.id), updateData);
-                                    setRestaurants(prev => prev.map(r => r.id === restaurant.id ? { ...r, ...updateData } : r));
+                                    await updateDoc(doc(db, 'restaurants', restaurant.id), { isBatchingDisabled: nextVal });
+                                    setRestaurants(prev => prev.map(r => r.id === restaurant.id ? { ...r, isBatchingDisabled: nextVal } : r));
                                   } catch (err: any) {
-                                    alert('Failed to update in-house drivers status: ' + err.message);
+                                    appToast('Failed to update batching status: ' + err.message);
                                   }
                                 }}
                                 className={cn(
-                                  "flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider transition-all border cursor-pointer shadow-sm",
-                                  restaurant.hasInHouseDrivers
-                                    ? "bg-amber-500 text-stone-950 border-amber-600 hover:bg-amber-600"
-                                    : "bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100"
+                                  "text-[10px] font-black px-2 py-0.5 rounded border transition-all cursor-pointer",
+                                  restaurant.isBatchingDisabled
+                                    ? "bg-red-50 text-red-600 border-red-200 hover:bg-red-100"
+                                    : "bg-emerald-50 text-emerald-700 border-emerald-300 hover:bg-emerald-100"
                                 )}
-                                title={`Informal spot commission: 7%-9% (${isOwner ? 'Owner can set 5%-9%' : '5%-6.9% Owner only'})`}
+                                title={restaurant.isBatchingDisabled ? "Background 5-min batching OFF" : "Background 5-min batching ON (hidden from customers)"}
                               >
-                                <Bike size={11} />
-                                <span>{restaurant.hasInHouseDrivers ? "In-House ON" : "In-House OFF"}</span>
+                                {restaurant.isBatchingDisabled ? "OFF" : "ON"}
                               </button>
-                            ) : (
-                              <span className="text-[10px] font-bold text-stone-500 bg-stone-100 px-2 py-0.5 rounded border border-stone-200">
-                                Couriers
-                              </span>
+                            </div>
+                            {restaurant.pendingTakebackAmount !== undefined && restaurant.pendingTakebackAmount > 0 && (
+                              <div className="text-right bg-amber-50 px-2.5 py-1 rounded-xl border border-amber-200">
+                                <div className="text-[10px] font-bold text-amber-800 uppercase">Takeback</div>
+                                <div className="text-xs font-bold text-amber-900 font-mono font-bold">R{(restaurant.pendingTakebackAmount ?? 0).toFixed(2)}</div>
+                              </div>
                             )}
-                          </div>
-                          <div className="text-right">
-                            <div className="text-[10px] font-bold text-text-dim uppercase mb-0.5">Visibility Radius</div>
-                            <select
-                              value={normalizeVisibilityPerimeterSelectValue(restaurant.visibilityPerimeter)}
-                              onChange={async (e) => {
-                                const val = Number(e.target.value);
-                                try {
-                                  await updateDoc(doc(db, 'restaurants', restaurant.id), { visibilityPerimeter: val });
-                                  setRestaurants(prev => prev.map(r => r.id === restaurant.id ? { ...r, visibilityPerimeter: val } : r));
-                                } catch (err: any) {
-                                  alert('Failed to update visibility: ' + err.message);
-                                }
-                              }}
-                              className="text-xs font-bold text-stone-700 bg-stone-50 border border-stone-200 rounded px-1.5 py-0.5 outline-none cursor-pointer hover:border-primary focus:ring-1 focus:ring-primary"
-                            >
-                              {VISIBILITY_PERIMETER_OPTIONS.map((opt) => (
-                                <option key={opt.value} value={opt.value}>{opt.label}</option>
-                              ))}
-                            </select>
-                          </div>
-                          <div className="text-right">
-                            <div className="text-[10px] font-bold text-text-dim uppercase mb-0.5">Batch Window</div>
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                const nextVal = !restaurant.isBatchingDisabled;
-                                try {
-                                  await updateDoc(doc(db, 'restaurants', restaurant.id), { isBatchingDisabled: nextVal });
-                                  setRestaurants(prev => prev.map(r => r.id === restaurant.id ? { ...r, isBatchingDisabled: nextVal } : r));
-                                } catch (err: any) {
-                                  alert('Failed to update batching status: ' + err.message);
-                                }
-                              }}
-                              className={cn(
-                                "text-[10px] font-black px-2 py-0.5 rounded border transition-all cursor-pointer",
-                                restaurant.isBatchingDisabled
-                                  ? "bg-red-50 text-red-600 border-red-200 hover:bg-red-100"
-                                  : "bg-emerald-50 text-emerald-700 border-emerald-300 hover:bg-emerald-100"
-                              )}
-                              title={restaurant.isBatchingDisabled ? "Background 5-min batching OFF" : "Background 5-min batching ON (hidden from customers)"}
-                            >
-                              {restaurant.isBatchingDisabled ? "OFF" : "ON"}
-                            </button>
-                          </div>
-                          {restaurant.pendingTakebackAmount !== undefined && restaurant.pendingTakebackAmount > 0 && (
-                            <div className="text-right bg-amber-50 px-2.5 py-1 rounded-xl border border-amber-200">
-                              <div className="text-[10px] font-bold text-amber-800 uppercase">Takeback</div>
-                              <div className="text-xs font-bold text-amber-900 font-mono font-bold">R{(restaurant.pendingTakebackAmount ?? 0).toFixed(2)}</div>
-                            </div>
-                          )}
-                          {restaurant.penaltyDebt !== undefined && restaurant.penaltyDebt > 0 && (
-                            <div className="text-right bg-red-50 px-2.5 py-1 rounded-xl border border-red-200 flex flex-col items-end gap-1">
-                              <div className="text-[10px] font-bold text-red-800 uppercase">Penalty Debt</div>
-                              <div className="text-xs font-bold text-red-900 font-mono">R{(restaurant.penaltyDebt ?? 0).toFixed(2)}</div>
-                              <button
-                                onClick={async (e) => {
-                                  e.stopPropagation();
-                                  try {
-                                    await updateDoc(doc(db, 'restaurants', restaurant.id), { penaltyDebt: 0 });
-                                    setRestaurants(prev => prev.map(r => r.id === restaurant.id ? { ...r, penaltyDebt: 0 } : r));
-                                    alert('Outstanding penalty cleared!');
-                                  } catch (error: any) {
-                                    alert('Failed to clear penalty: ' + error.message);
-                                  }
-                                }}
-                                className="px-1.5 py-0.5 bg-red-600 hover:bg-red-700 text-white text-[8px] font-black uppercase rounded cursor-pointer transition-colors"
-                              >
-                                Clear
-                              </button>
-                            </div>
-                          )}
-                          {restaurant.pendingRefundDebt !== undefined && restaurant.pendingRefundDebt > 0 && (
-                            <div className="text-right bg-indigo-50 px-2.5 py-1 rounded-xl border border-indigo-200 flex flex-col items-end gap-1">
-                              <div className="text-[10px] font-bold text-indigo-800 uppercase">Refund Recovery Debt</div>
-                              <div className="text-xs font-bold text-indigo-900 font-mono">R{(restaurant.pendingRefundDebt ?? 0).toFixed(2)}</div>
-                              <button
-                                onClick={async (e) => {
-                                  e.stopPropagation();
-                                  try {
-                                    await updateDoc(doc(db, 'restaurants', restaurant.id), { pendingRefundDebt: 0 });
-                                    setRestaurants(prev => prev.map(r => r.id === restaurant.id ? { ...r, pendingRefundDebt: 0 } : r));
-                                  } catch (error: any) {
-                                    alert('Failed to clear refund recovery debt: ' + error.message);
-                                  }
-                                }}
+                            {restaurant.penaltyDebt !== undefined && restaurant.penaltyDebt > 0 && (
+                              <div className="text-right bg-red-50 px-2.5 py-1 rounded-xl border border-red-200 flex flex-col items-end gap-1">
+                                <div className="text-[10px] font-bold text-red-800 uppercase">Penalty Debt</div>
+                                <div className="text-xs font-bold text-red-900 font-mono">R{(restaurant.penaltyDebt ?? 0).toFixed(2)}</div>
+                                <button
+                                  onClick={async (e) => {
+                                    e.stopPropagation();
+                                    try {
+                                      await updateDoc(doc(db, 'restaurants', restaurant.id), { penaltyDebt: 0 });
+                                      setRestaurants(prev => prev.map(r => r.id === restaurant.id ? { ...r, penaltyDebt: 0 } : r));
+                                      appToast('Outstanding penalty cleared!');
+                                    } catch (error: any) {
+                                      appToast('Failed to clear penalty: ' + error.message);
+                                    }
+                                  }}
+                                  className="px-1.5 py-0.5 bg-red-600 hover:bg-red-700 text-white text-[8px] font-black uppercase rounded cursor-pointer transition-colors"
+                                >
+                                  Clear
+                                </button>
+                              </div>
+                            )}
+                            {restaurant.pendingRefundDebt !== undefined && restaurant.pendingRefundDebt > 0 && (
+                              <div className="text-right bg-indigo-50 px-2.5 py-1 rounded-xl border border-indigo-200 flex flex-col items-end gap-1">
+                                <div className="text-[10px] font-bold text-indigo-800 uppercase">Refund Recovery Debt</div>
+                                <div className="text-xs font-bold text-indigo-900 font-mono">R{(restaurant.pendingRefundDebt ?? 0).toFixed(2)}</div>
+                                <button
+                                  onClick={async (e) => {
+                                    e.stopPropagation();
+                                    try {
+                                      await updateDoc(doc(db, 'restaurants', restaurant.id), { pendingRefundDebt: 0 });
+                                      setRestaurants(prev => prev.map(r => r.id === restaurant.id ? { ...r, pendingRefundDebt: 0 } : r));
+                                    } catch (error: any) {
+                                      appToast('Failed to clear refund recovery debt: ' + error.message);
+                                    }
+                                  }}
                                 className="px-1.5 py-0.5 bg-indigo-600 hover:bg-indigo-700 text-white text-[8px] font-black uppercase rounded cursor-pointer transition-colors"
                               >
                                 Clear
@@ -6629,7 +6810,7 @@ export default function AdminDashboard() {
                                                 await updateDoc(doc(db, 'restaurants', outlet.id), { isBatchingDisabled: nextVal });
                                                 setRestaurants(prev => prev.map(r => r.id === outlet.id ? { ...r, isBatchingDisabled: nextVal } : r));
                                               } catch (err: any) {
-                                                alert('Failed to update batching status: ' + err.message);
+                                                appToast('Failed to update batching status: ' + err.message);
                                               }
                                             }}
                                             className={cn(
@@ -6653,7 +6834,7 @@ export default function AdminDashboard() {
                                                 await updateDoc(doc(db, 'restaurants', outlet.id), { visibilityPerimeter: val });
                                                 setRestaurants(prev => prev.map(r => r.id === outlet.id ? { ...r, visibilityPerimeter: val } : r));
                                               } catch (err: any) {
-                                                alert('Failed to update visibility: ' + err.message);
+                                                appToast('Failed to update visibility: ' + err.message);
                                               }
                                             }}
                                             className="text-[10px] font-bold text-stone-700 bg-stone-50 border border-stone-200 rounded px-1.5 py-0.5 outline-none cursor-pointer hover:border-primary focus:ring-1 focus:ring-primary"
@@ -7138,7 +7319,11 @@ export default function AdminDashboard() {
           </div>
 
           <BankDetailsEditor 
-            initialData={businessSettings?.bankDetails}
+            initialData={{
+              ...(businessSettings?.bankDetails || {}),
+              paystackLiveSecretKey: paymentSecrets.paystackLiveSecretKey ?? businessSettings?.bankDetails?.paystackLiveSecretKey ?? '',
+              paystackTestSecretKey: paymentSecrets.paystackTestSecretKey ?? businessSettings?.bankDetails?.paystackTestSecretKey ?? '',
+            } as BankDetails}
             initialWhatsapp={businessSettings?.whatsappNumber}
             initialDeliveryFee={businessSettings?.deliveryFee}
             initialDeliveryBaseFee={businessSettings?.deliveryBaseFee}
@@ -8388,7 +8573,7 @@ export default function AdminDashboard() {
                                       } catch (error) {
                                         console.error('Error marking as refunded:', error);
                                         handleFirestoreError(error, OperationType.UPDATE, `cancellation_alerts/${alert.id}`);
-                                        window.alert('Failed to mark as refunded. Please check console for details.');
+                                        appToast('Failed to mark as refunded. Please check console for details.');
                                       } finally {
                                         setLoadingAlertId(null);
                                       }
@@ -8498,7 +8683,7 @@ export default function AdminDashboard() {
                                         setRefundHistoryTab('resolved');
                                       } catch (error) {
                                         console.error('Error marking ad as refunded:', error);
-                                        alert('Failed to mark as refunded.');
+                                        appToast('Failed to mark as refunded.');
                                       } finally {
                                         setLoadingAlertId(null);
                                       }
@@ -8851,7 +9036,7 @@ export default function AdminDashboard() {
                      <button 
                        onClick={() => {
                          navigator.clipboard.writeText(`${window.location.origin}/api/webhooks/pabbly`);
-                         alert('Copied to clipboard!');
+                         appToast('Copied to clipboard!');
                        }}
                        className="px-4 py-2 bg-stone-100 rounded-xl font-bold text-[10px] uppercase hover:bg-stone-200"
                      >
@@ -9102,7 +9287,7 @@ export default function AdminDashboard() {
                       onClick={async () => {
                         const folderId = businessSettings?.adminDriveFolderId || '';
                         if (!folderId) {
-                          alert('Please enter a valid Google Drive Folder ID');
+                          appToast('Please enter a valid Google Drive Folder ID');
                           return;
                         }
                         const folderUrl = `https://drive.google.com/drive/folders/${folderId}`;
@@ -9112,7 +9297,7 @@ export default function AdminDashboard() {
                           adminDriveFolderUrl: folderUrl,
                           updatedAt: new Date().toISOString()
                         } as BusinessSettings);
-                        alert('Google Drive backup folder saved and connected successfully!');
+                        appToast('Google Drive backup folder saved and connected successfully!');
                       }}
                       className="px-6 py-3 bg-teal-600 hover:bg-teal-700 text-white rounded-xl font-extrabold text-xs transition-all cursor-pointer shadow-md flex items-center justify-center gap-1.5"
                     >
@@ -9413,7 +9598,7 @@ export default function AdminDashboard() {
                       type="button"
                       onClick={async () => {
                         const invalidDocs = signedSeniorContracts.filter(c => (c.name === 'Senior Admin' && (!c.signedAt || !c.contractText)) || !c.email || c.status === 'EMPTY');
-                        if (confirm(`Purge ${invalidDocs.length} empty placeholder "Senior Admin" record(s) from Firestore?`)) {
+                        if (await appConfirm(`Purge ${invalidDocs.length} empty placeholder "Senior Admin" record(s) from Firestore?`)) {
                           for (const docToDel of invalidDocs) {
                             try {
                               await deleteDoc(doc(db, 'signedSeniorAdminContracts', docToDel.id));
@@ -9421,7 +9606,7 @@ export default function AdminDashboard() {
                               console.warn('Purge error:', err);
                             }
                           }
-                          alert('Empty placeholder records successfully purged!');
+                          appToast('Empty placeholder records successfully purged!');
                         }
                       }}
                       className="px-3 py-2 bg-red-500/20 hover:bg-red-500/30 text-red-300 border border-red-500/40 rounded-xl font-bold text-xs transition-all flex items-center gap-1.5 cursor-pointer"
@@ -9497,12 +9682,12 @@ export default function AdminDashboard() {
                               <button
                                 type="button"
                                 onClick={async () => {
-                                  if (confirm(`Remove contract record for ${cardDisplayName} from Firestore?`)) {
+                                  if (await appConfirm(`Remove contract record for ${cardDisplayName} from Firestore?`)) {
                                     try {
                                       await deleteDoc(doc(db, 'signedSeniorAdminContracts', contract.id));
-                                      alert('Contract record removed.');
+                                      appToast('Contract record removed.');
                                     } catch (err: any) {
-                                      alert('Delete failed: ' + (err?.message || err));
+                                      appToast('Delete failed: ' + (err?.message || err));
                                     }
                                   }
                                 }}
@@ -9745,9 +9930,9 @@ export default function AdminDashboard() {
                                     }, idToken);
 
                                     if (pushResult.success) {
-                                      alert(`Promotional ad approved. Expo accepted the announcement for ${pushResult.recipientCount} customer devices inside the restaurant’s visibility radius.`);
+                                      appToast(`Promotional ad approved. Expo accepted the announcement for ${pushResult.recipientCount} customer devices inside the restaurant’s visibility radius.`);
                                     } else {
-                                      alert(`Promotional ad was approved, but its nearby customer push could not be sent: ${pushResult.error || 'No push-enabled customers inside the restaurant’s visibility radius were found.'}`);
+                                      appToast(`Promotional ad was approved, but its nearby customer push could not be sent: ${pushResult.error || 'No push-enabled customers inside the restaurant’s visibility radius were found.'}`);
                                     }
                                   } catch (error) {
                                     console.error('Error approving ad:', error);
@@ -9766,7 +9951,7 @@ export default function AdminDashboard() {
                                       rejectedAt: new Date().toISOString(),
                                       updatedAt: new Date().toISOString() 
                                     });
-                                    alert('Promotional ad disapproved. It has been sent to Support & Refunds for payout/refund processing.');
+                                    appToast('Promotional ad disapproved. It has been sent to Support & Refunds for payout/refund processing.');
                                   } catch (error) {
                                     console.error('Error rejecting ad:', error);
                                   }
@@ -9794,9 +9979,9 @@ export default function AdminDashboard() {
                                         restaurantId: ad.restaurantId
                                       }, idToken);
                                       if (pushResult.success) {
-                                        alert(`Expo accepted the announcement for ${pushResult.recipientCount} customer devices inside the restaurant’s visibility radius.`);
+                                        appToast(`Expo accepted the announcement for ${pushResult.recipientCount} customer devices inside the restaurant’s visibility radius.`);
                                       } else {
-                                        alert(`The nearby customer push could not be sent: ${pushResult.error || 'No push-enabled customers inside the restaurant’s visibility radius were found.'}`);
+                                        appToast(`The nearby customer push could not be sent: ${pushResult.error || 'No push-enabled customers inside the restaurant’s visibility radius were found.'}`);
                                       }
                                     } catch (error) {
                                       console.error('Error retrying approved banner push:', error);
@@ -9812,7 +9997,7 @@ export default function AdminDashboard() {
                           {ad.status !== 'pending' && (
                             <button
                               onClick={async () => {
-                                if (confirm('Are you sure you want to reset this ad status to pending? This will remove its refund ticket.')) {
+                                if (await appConfirm('Are you sure you want to reset this ad status to pending? This will remove its refund ticket.')) {
                                   try {
                                     await updateDoc(doc(db, 'ad_images', ad.id), { 
                                       status: 'pending', 
@@ -9904,9 +10089,9 @@ export default function AdminDashboard() {
                     onClick={async () => {
                       const authRes = await authorizeOwnerGoogleDrive();
                       if (authRes.token) {
-                        alert(`✅ Google Drive successfully authorized for ${OWNER_ARCHIVE_EMAIL}!`);
+                        appToast(`✅ Google Drive successfully authorized for ${OWNER_ARCHIVE_EMAIL}!`);
                       } else if (authRes.error) {
-                        alert(authRes.error);
+                        appToast(authRes.error);
                       }
                     }}
                     className="px-3.5 py-2.5 bg-stone-800 hover:bg-stone-700 text-stone-300 hover:text-white border border-white/10 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
@@ -10234,14 +10419,14 @@ export default function AdminDashboard() {
                                             <span>Review / Preview</span>
                                           </button>
 
-                                          {/* Direct Google Drive link */}
+                                          {/* Direct Google Drive / Protected API File link */}
                                           {docUrl && (
                                             <a
-                                              href={docUrl}
+                                              href={withAdminAuthToken(docUrl)}
                                               target="_blank"
                                               rel="noopener noreferrer"
                                               className="px-2.5 py-1.5 bg-white/10 hover:bg-white/20 text-white font-bold text-xs rounded-lg transition-all flex items-center gap-1"
-                                              title="Open directly in Google Drive"
+                                              title="Open Document"
                                             >
                                               <ExternalLink size={12} />
                                             </a>
@@ -10877,12 +11062,12 @@ export default function AdminDashboard() {
                 </div>
                 {previewDocModal.url && (
                   <a
-                    href={previewDocModal.url}
+                    href={withAdminAuthToken(previewDocModal.url)}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="text-xs text-teal-400 hover:underline flex items-center gap-1 font-bold shrink-0"
                   >
-                    <ExternalLink size={12} /> Open in Google Drive
+                    <ExternalLink size={12} /> Open Original
                   </a>
                 )}
               </div>
@@ -10898,13 +11083,13 @@ export default function AdminDashboard() {
                 ) : previewDocModal.url ? (
                   (previewDocModal.url.match(/\.(jpg|jpeg|png|webp)($|\?)/i) || previewDocModal.url.startsWith('data:image/')) ? (
                     <img
-                      src={previewDocModal.url}
+                      src={withAdminAuthToken(previewDocModal.url)}
                       alt={previewDocModal.title}
                       className="max-h-[58vh] max-w-full object-contain rounded-xl mx-auto shadow-lg"
                     />
                   ) : (
                     <iframe
-                      src={previewDocModal.url}
+                      src={withAdminAuthToken(previewDocModal.url)}
                       className="w-full h-[58vh] rounded-xl border-0 bg-stone-900"
                       title={previewDocModal.title}
                     />
@@ -10923,12 +11108,12 @@ export default function AdminDashboard() {
                 <div className="flex gap-2 w-full sm:w-auto">
                   {previewDocModal.url && (
                     <a
-                      href={previewDocModal.url}
+                      href={withAdminAuthToken(previewDocModal.url)}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="px-4 py-2 bg-teal-600 hover:bg-teal-700 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-all"
                     >
-                      <ExternalLink size={14} /> View in Google Drive
+                      <ExternalLink size={14} /> Open Original
                     </a>
                   )}
                   <button
@@ -12810,6 +12995,15 @@ function BankDetailsEditor({
   });
   const [showLiveSecret, setShowLiveSecret] = useState(false);
   const [showTestSecret, setShowTestSecret] = useState(false);
+  useEffect(() => {
+    if (initialData?.paystackLiveSecretKey || initialData?.paystackTestSecretKey) {
+      setFormData(prev => ({
+        ...prev,
+        paystackLiveSecretKey: prev.paystackLiveSecretKey || initialData?.paystackLiveSecretKey || '',
+        paystackTestSecretKey: prev.paystackTestSecretKey || initialData?.paystackTestSecretKey || '',
+      }));
+    }
+  }, [initialData?.paystackLiveSecretKey, initialData?.paystackTestSecretKey]);
   const [whatsapp, setWhatsapp] = useState(initialWhatsapp || '');
   const [deliveryFee, setDeliveryFee] = useState(initialDeliveryFee || 0);
   const [deliveryBaseFee, setDeliveryBaseFee] = useState(initialDeliveryBaseFee || 0);

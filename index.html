@@ -175,9 +175,13 @@
               })
             }).catch(function() {});
 
-            alert("📱 Captured Expo Push Token:\n\n" + clean + "\n\n🚀 Test push notification sent to this device! Check your iPhone lock screen / notification banner.");
+            if (window.__craveToast) {
+              window.__craveToast("📱 Captured Expo Push Token:\n" + clean + "\n🚀 Test push notification sent to this device!", "success");
+            }
           } else {
-            alert("⚠️ No Expo push token captured yet on this screen.\n\nMake sure notification permissions are enabled in iOS Settings > Notifications > The Crave, then restart the app.");
+            if (window.__craveToast) {
+              window.__craveToast("⚠️ No Expo push token captured yet. Ensure notification permissions are enabled in device settings.", "warning");
+            }
           }
         };
       })();

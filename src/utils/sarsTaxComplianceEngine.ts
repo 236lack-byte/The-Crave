@@ -8,6 +8,7 @@ import {
   BankTransactionRecord,
   calculateAccountingData,
 } from './accountingEngine';
+import { authFetch } from './apiClient';
 
 export interface IncomeTaxBracket {
   bracket_id: string | number;
@@ -108,7 +109,7 @@ export const DEFAULT_SARS_RULES: SarsTaxRules = {
  */
 export async function extractSarsTaxRulesFromDoc(documentText: string): Promise<{ success: boolean; data?: SarsTaxRules; error?: string }> {
   try {
-    const res = await fetch('/api/sars/extract-tax-rules', {
+    const res = await authFetch('/api/sars/extract-tax-rules', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ documentText })

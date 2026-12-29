@@ -8,6 +8,7 @@ import {
   CLARIFICATION_REASON_PRESETS, 
   ClarificationReasonPreset 
 } from '../utils/accountingEngine';
+import { authFetch } from '../utils/apiClient';
 
 interface TransactionClarificationModalProps {
   isOpen: boolean;
@@ -90,7 +91,7 @@ export default function TransactionClarificationModal({
     setIsAiLoading(true);
     setStatusMessage(null);
     try {
-      const res = await fetch('/api/accounting/bank-statements/suggest-reason', {
+      const res = await authFetch('/api/accounting/bank-statements/suggest-reason', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -142,7 +143,7 @@ export default function TransactionClarificationModal({
       // Also persist to server if ID exists
       if (currentTx.id) {
         try {
-          await fetch(`/api/accounting/bank-statements/${currentTx.id}/clarify`, {
+          await authFetch(`/api/accounting/bank-statements/${currentTx.id}/clarify`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({

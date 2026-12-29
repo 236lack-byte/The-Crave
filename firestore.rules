@@ -1,10 +1,905 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+
+    // =========================================================================
+    // GLOBAL AUTHENTICATION, ROLE & VALIDATION HELPERS
+    // =========================================================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwnerSelf(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[A-Za-z0-9_@.+\\-:]+$');
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isOptionalString(val, maxLen) {
+      return val == null || (val is string && val.size() <= maxLen);
+    }
+
+    function isNonNegativeNumber(val) {
+      return (val is int || val is float) && val >= 0;
+    }
+
+    function hasAuthEmail() {
+      return isSignedIn() && request.auth.token.email is string && request.auth.token.email.size() > 0;
+    }
+
+    function authEmailLower() {
+      return request.auth.token.email.lower();
+    }
+
+    function isSystemOwner() {
+      return hasAuthEmail()
+        && request.auth.token.email_verified == true
+        && (authEmailLower() == '236lack@gmail.com' || authEmailLower().matches('.*thewu.*'));
+    }
+
+    function userDocExists() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userDocData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function authInviteExists() {
+      return hasAuthEmail() && exists(/databases/$(database)/documents/authorized_users/$(authEmailLower()));
+    }
+
+    function authInviteData() {
+      return get(/databases/$(database)/documents/authorized_users/$(authEmailLower())).data;
+    }
+
+    function effectiveRole() {
+      return isSystemOwner()
+        ? 'owner'
+        : (userDocExists() && userDocData().role is string
+            ? userDocData().role
+            : (authInviteExists() && authInviteData().role is string
+                ? authInviteData().role
+                : 'customer'));
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        isSystemOwner()
+        || effectiveRole() in ['owner', 'admin', 'admin_senior', 'admin_junior']
+      );
+    }
+
+    function isAdminOrAccountant() {
+      return isSignedIn() && (
+        isSystemOwner()
+        || effectiveRole() in ['owner', 'admin', 'admin_senior', 'admin_junior', 'accountant']
+      );
+    }
+
+    function isRestaurantUser() {
+      return isSignedIn() && effectiveRole() in ['restaurant', 'franchise'];
+    }
+
+    function userRestaurantId() {
+      return userDocExists() && userDocData().restaurantId is string
+        ? userDocData().restaurantId
+        : (authInviteExists() && authInviteData().restaurantId is string
+            ? authInviteData().restaurantId
+            : '');
+    }
+
+    function isDriverUser() {
+      return isSignedIn() && (
+        effectiveRole() == 'driver'
+        || (userDocExists() && userDocData().isInHouseDriver == true)
+      );
+    }
+
+    function isDriverHqUser() {
+      return isSignedIn() && effectiveRole() == 'driver' && (
+        (userDocExists() && userDocData().isDriverHq == true)
+        || (authInviteExists() && authInviteData().isDriverHq == true)
+      );
+    }
+
+    function userDriverHqId() {
+      return userDocExists() && userDocData().driverHqId is string
+        ? userDocData().driverHqId
+        : (authInviteExists() && authInviteData().driverHqId is string
+            ? authInviteData().driverHqId
+            : '');
+    }
+
+    function userContractorId() {
+      return userDocExists() && userDocData().contractorId is string
+        ? userDocData().contractorId
+        : (authInviteExists() && authInviteData().contractorId is string
+            ? authInviteData().contractorId
+            : '');
+    }
+
+    function isRentalContractorUser() {
+      return isSignedIn() && effectiveRole() == 'rental_contractor';
+    }
+
+    function canClaimInvitedRole(roleVal) {
+      return roleVal == 'customer'
+        || isSystemOwner()
+        || (authInviteExists() && authInviteData().role == roleVal);
+    }
+
+    function managesRestaurant(restId) {
+      return isAdmin() || (
+        isRestaurantUser() && restId is string && restId.size() > 0 && (
+          userRestaurantId() == restId
+          || (exists(/databases/$(database)/documents/restaurants/$(restId))
+              && get(/databases/$(database)/documents/restaurants/$(restId)).data.franchiseId == userRestaurantId())
+        )
+      );
+    }
+
+    // =========================================================================
+    // ENTITY SCHEMA VALIDATORS
+    // =========================================================================
+
+    function isValidUserCreate(data) {
+      return data.keys().hasAll(['uid', 'role', 'email'])
+        && data.uid == request.auth.uid
+        && isNonEmptyString(data.email, 200)
+        && isOptionalString(data.firstName, 120)
+        && isOptionalString(data.lastName, 120)
+        && isOptionalString(data.phone, 40)
+        && data.role in ['customer', 'admin', 'admin_junior', 'admin_senior', 'driver', 'owner', 'accountant', 'restaurant', 'franchise', 'rental_contractor']
+        && canClaimInvitedRole(data.role)
+        && (!('craveCredits' in data) || (isNonNegativeNumber(data.craveCredits) && data.craveCredits <= 1000))
+        && (!('isAdmin' in data) && !('permissions' in data));
+    }
+
+    function isValidUserSelfUpdate(data, existing) {
+      let allowedKeys = [
+        'uid', 'firstName', 'lastName', 'phone', 'email', 'location',
+        'role', 'restaurantId', 'contractorId', 'accessCodeVerified',
+        'accessCodeVerifiedAt', 'driverAgreementAccepted', 'driverAgreementAcceptedAt',
+        'seniorAdminContractSigned', 'seniorAdminContractSignedAt',
+        'isDriverHq', 'driverHqId', 'driverHqName', 'driverHqEmail',
+        'isInHouseDriver', 'inHouseRestaurantId', 'inHouseRestaurantName',
+        'inHouseDriverEmail', 'driverPayoutMode', 'driverOnline',
+        'driverLat', 'driverLng', 'vehicleType', 'bankName', 'accountHolder',
+        'accountNumber', 'branchCode', 'paystackSubaccountCode',
+        'paystackSubaccountVerified', 'paystackSubaccountActive',
+        'paystackSubaccountSettlementBank', 'paystackSubaccountAccountNumberMask',
+        'paystackSubaccountAccountName', 'paystackSubaccountCheckedAt',
+        'lastOrderDate', 'isUnpaid', 'updatedAt', 'craveCredits',
+        'hasClaimedWelcomeCredits', 'deviceFingerprint',
+        'dismissedAdNotificationIds', 'expoPushToken', 'fcmToken', 'pushTokens',
+        'parentalControls', 'driverHqSuspended'
+      ];
+      return request.resource.data.diff(existing).affectedKeys().hasOnly(allowedKeys)
+        && (!('uid' in existing) || data.uid == existing.uid)
+        && (data.role == existing.role || canClaimInvitedRole(data.role))
+        && (
+          !('restaurantId' in data)
+          || data.restaurantId == existing.restaurantId
+          || (authInviteExists() && data.restaurantId == authInviteData().restaurantId)
+          || isSystemOwner()
+        )
+        && (
+          !('contractorId' in data)
+          || data.contractorId == existing.contractorId
+          || (authInviteExists() && data.contractorId == authInviteData().contractorId)
+          || isSystemOwner()
+        )
+        && (
+          !('driverHqId' in data)
+          || data.driverHqId == existing.driverHqId
+          || (authInviteExists() && data.driverHqId == authInviteData().driverHqId)
+          || isSystemOwner()
+        )
+        && (
+          !('craveCredits' in data)
+          || (
+            isNonNegativeNumber(data.craveCredits)
+            && data.craveCredits <= 1000
+            && (
+              !('craveCredits' in existing)
+              || existing.craveCredits == null
+              || data.craveCredits <= existing.craveCredits
+            )
+          )
+        )
+        && (!('isAdmin' in data) && !('permissions' in data));
+    }
+
+    function isValidOrderCreate(data) {
+      return data.keys().hasAll(['customerId', 'items', 'totalAmount', 'paymentMethod', 'status', 'location', 'createdAt', 'restaurantId'])
+        && isNonEmptyString(data.customerId, 128)
+        && data.customerId == request.auth.uid
+        && isNonEmptyString(data.restaurantId, 128)
+        && data.items is list && data.items.size() >= 1 && data.items.size() <= 100
+        && isNonNegativeNumber(data.totalAmount)
+        && data.paymentMethod == 'online'
+        && data.status in ['pending', 'paid']
+        && data.location is map
+        && isOptionalString(data.customerName, 160)
+        && isOptionalString(data.customerEmail, 200)
+        && isOptionalString(data.customerPhone, 40)
+        && isOptionalString(data.specialInstructions, 1000);
+    }
+
+    function isValidProduct(data) {
+      return data.keys().hasAll(['name', 'price', 'restaurantId'])
+        && isNonEmptyString(data.name, 200)
+        && isNonNegativeNumber(data.price)
+        && isNonEmptyString(data.restaurantId, 128)
+        && isOptionalString(data.description, 2000)
+        && isOptionalString(data.category, 120)
+        && isOptionalString(data.imageUrl, 2048);
+    }
+
+    function isValidOrderMessage(data) {
+      return data.keys().hasAll(['orderId', 'restaurantId', 'customerId', 'senderRole', 'senderUid', 'senderName', 'text', 'createdAt'])
+        && isNonEmptyString(data.text, 2000)
+        && isNonEmptyString(data.senderName, 160)
+        && data.senderUid == request.auth.uid
+        && data.senderRole in ['restaurant', 'customer'];
+    }
+
+    function isValidSupportTicketCreate(data) {
+      return data.keys().hasAll(['customerId', 'customerName', 'type', 'subject', 'message', 'status', 'createdAt'])
+        && data.customerId == request.auth.uid
+        && data.type in ['enquiry', 'refund']
+        && data.status == 'open'
+        && isNonEmptyString(data.customerName, 160)
+        && isNonEmptyString(data.subject, 200)
+        && isNonEmptyString(data.message, 4000);
+    }
+
+    function isValidTeamChatMessage(data) {
+      return data.keys().hasAll(['chatId', 'senderUid', 'senderEmail', 'senderName', 'text', 'createdAt'])
+        && data.senderUid == request.auth.uid
+        && isNonEmptyString(data.senderEmail, 200)
+        && isNonEmptyString(data.senderName, 160)
+        && isNonEmptyString(data.text, 4000);
+    }
+
+    // =========================================================================
+    // STARTUP CHECK & PUBLIC STOREFRONT CATALOG
+    // =========================================================================
+
+    match /test/{docId} {
+      allow get: if isValidId(docId) && docId == 'connection';
+      allow list, write: if isAdmin();
+    }
+
+    match /settings/business {
+      allow get: if true;
+      allow list: if isAdmin();
+      allow create, update: if isAdmin()
+        && !('paystackLiveSecretKey' in request.resource.data)
+        && !('paystackTestSecretKey' in request.resource.data)
+        && !('paystackSecretKey' in request.resource.data)
+        && (!(request.resource.data.bankDetails is map)
+            || (!('paystackLiveSecretKey' in request.resource.data.bankDetails)
+                && !('paystackTestSecretKey' in request.resource.data.bankDetails)
+                && !('paystackSecretKey' in request.resource.data.bankDetails)));
+      allow delete: if isAdmin();
+    }
+
+    match /settings/payment_secrets {
+      allow read, write: if isAdmin();
+    }
+
+    match /settings/erp_bridge {
+      allow read, write: if isAdmin();
+    }
+
+    match /settings/erp_schedule_logs {
+      allow read, write: if isAdminOrAccountant();
+    }
+
+    match /settings/accounting_reconciliation {
+      allow read, write: if isAdminOrAccountant();
+    }
+
+    match /restaurants/{restaurantId} {
+      allow get: if isValidId(restaurantId);
+      allow list: if true;
+      allow create: if isValidId(restaurantId) && isAdmin()
+        && isNonEmptyString(request.resource.data.name, 200);
+      allow update: if isValidId(restaurantId) && (
+        isAdmin()
+        || (managesRestaurant(restaurantId)
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['commissionPercentage', 'isSuspended', 'adminNotes']))
+        || (isDriverUser()
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['penaltyDebt'])
+            && isNonNegativeNumber(request.resource.data.penaltyDebt))
+        || (isSignedIn()
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['rating', 'ratingCount', 'totalRatings', 'updatedAt'])
+            && (!('rating' in request.resource.data) || (isNonNegativeNumber(request.resource.data.rating) && request.resource.data.rating <= 5)))
+      );
+      allow delete: if isValidId(restaurantId) && isAdmin();
+    }
+
+    match /products/{productId} {
+      allow get: if isValidId(productId);
+      allow list: if true;
+      allow create: if isValidId(productId)
+        && isValidProduct(request.resource.data)
+        && managesRestaurant(request.resource.data.restaurantId);
+      allow update: if isValidId(productId)
+        && isValidProduct(request.resource.data)
+        && managesRestaurant(resource.data.restaurantId)
+        && request.resource.data.restaurantId == resource.data.restaurantId;
+      allow delete: if isValidId(productId) && managesRestaurant(resource.data.restaurantId);
+    }
+
+    match /menu_add_ons/{addOnGroupId} {
+      allow get: if isValidId(addOnGroupId);
+      allow list: if true;
+      allow create: if isValidId(addOnGroupId)
+        && isNonEmptyString(request.resource.data.restaurantId, 128)
+        && managesRestaurant(request.resource.data.restaurantId);
+      allow update: if isValidId(addOnGroupId)
+        && managesRestaurant(resource.data.restaurantId)
+        && request.resource.data.restaurantId == resource.data.restaurantId;
+      allow delete: if isValidId(addOnGroupId) && managesRestaurant(resource.data.restaurantId);
+    }
+
+    match /menu_extras/{extraGroupId} {
+      allow get: if isValidId(extraGroupId);
+      allow list: if true;
+      allow create: if isValidId(extraGroupId)
+        && isNonEmptyString(request.resource.data.restaurantId, 128)
+        && managesRestaurant(request.resource.data.restaurantId);
+      allow update: if isValidId(extraGroupId)
+        && managesRestaurant(resource.data.restaurantId)
+        && request.resource.data.restaurantId == resource.data.restaurantId;
+      allow delete: if isValidId(extraGroupId) && managesRestaurant(resource.data.restaurantId);
+    }
+
+    match /menu_pop_up_extras/{popUpExtraId} {
+      allow get: if isValidId(popUpExtraId);
+      allow list: if true;
+      allow create: if isValidId(popUpExtraId)
+        && isNonEmptyString(request.resource.data.restaurantId, 128)
+        && isNonEmptyString(request.resource.data.productName, 200)
+        && isNonNegativeNumber(request.resource.data.price)
+        && managesRestaurant(request.resource.data.restaurantId);
+      allow update: if isValidId(popUpExtraId)
+        && managesRestaurant(resource.data.restaurantId)
+        && request.resource.data.restaurantId == resource.data.restaurantId;
+      allow delete: if isValidId(popUpExtraId) && managesRestaurant(resource.data.restaurantId);
+    }
+
+    match /ad_images/{adImageId} {
+      allow get: if isValidId(adImageId)
+        && (resource.data.status == 'approved' || isAdmin() || managesRestaurant(resource.data.restaurantId));
+      allow list: if resource.data.status == 'approved' || isAdmin() || managesRestaurant(resource.data.restaurantId);
+      allow create: if isValidId(adImageId)
+        && isNonEmptyString(request.resource.data.restaurantId, 128)
+        && isNonEmptyString(request.resource.data.imageUrl, 2048)
+        && (
+          isAdmin()
+          || (managesRestaurant(request.resource.data.restaurantId) && request.resource.data.status == 'pending')
+        );
+      allow update: if isValidId(adImageId) && (
+        isAdmin()
+        || (managesRestaurant(resource.data.restaurantId)
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status', 'restaurantId']))
+      );
+      allow delete: if isValidId(adImageId) && (isAdmin() || managesRestaurant(resource.data.restaurantId));
+    }
+
+    // =========================================================================
+    // USERS, INVITES, AGREEMENTS & CONTRACTS
+    // =========================================================================
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (
+        isOwnerSelf(userId)
+        || isAdminOrAccountant()
+        || (isRestaurantUser() && (resource.data.restaurantId == userRestaurantId() || resource.data.role == 'driver'))
+        || (isDriverHqUser() && resource.data.driverHqId == userDriverHqId())
+      );
+      allow list: if isAdminOrAccountant()
+        || (hasAuthEmail() && resource.data.email is string && resource.data.email.lower() == authEmailLower())
+        || (isRestaurantUser() && (resource.data.restaurantId == userRestaurantId() || resource.data.role == 'driver'))
+        || (isDriverHqUser() && resource.data.driverHqId == userDriverHqId());
+      allow create: if isValidId(userId)
+        && isOwnerSelf(userId)
+        && isValidUserCreate(request.resource.data);
+      allow update: if isValidId(userId) && (
+        isAdmin()
+        || (isOwnerSelf(userId) && isValidUserSelfUpdate(request.resource.data, resource.data))
+        || (isDriverHqUser()
+            && resource.data.driverHqId == userDriverHqId()
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['bankName', 'accountHolder', 'accountNumber', 'branchCode', 'driverHqSuspended', 'driverHqId', 'driverHqName', 'driverHqEmail', 'isDriverHq', 'updatedAt']))
+      );
+      allow delete: if isValidId(userId) && (isOwnerSelf(userId) || isAdmin());
+    }
+
+    match /authorized_users/{authId} {
+      allow get: if isValidId(authId) && (
+        isAdminOrAccountant()
+        || (hasAuthEmail() && (
+          authId.lower() == authEmailLower()
+          || (resource.data.email is string && resource.data.email.lower() == authEmailLower())
+        ))
+        || (isRestaurantUser() && resource.data.restaurantId == userRestaurantId())
+        || (isDriverHqUser() && resource.data.driverHqId == userDriverHqId())
+      );
+      allow list: if isAdminOrAccountant()
+        || (hasAuthEmail() && resource.data.email is string && resource.data.email.lower() == authEmailLower())
+        || (isRestaurantUser() && resource.data.restaurantId == userRestaurantId())
+        || (isDriverHqUser() && resource.data.driverHqId == userDriverHqId());
+      allow create: if isValidId(authId) && (
+        isAdmin()
+        || (isRestaurantUser()
+            && request.resource.data.role == 'driver'
+            && request.resource.data.restaurantId == userRestaurantId())
+        || (isDriverHqUser()
+            && request.resource.data.role == 'driver'
+            && request.resource.data.isDriverHq == false
+            && request.resource.data.driverHqId == userDriverHqId())
+      );
+      allow update: if isValidId(authId) && (
+        isAdmin()
+        || (hasAuthEmail()
+            && (authId.lower() == authEmailLower() || (resource.data.email is string && resource.data.email.lower() == authEmailLower()))
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['accessCodeVerified', 'accessCodeVerifiedAt', 'accessCodeVerifiedUid']))
+        || (isRestaurantUser()
+            && resource.data.restaurantId == userRestaurantId()
+            && resource.data.role == 'driver'
+            && request.resource.data.role == 'driver'
+            && request.resource.data.restaurantId == userRestaurantId())
+        || (isDriverHqUser()
+            && resource.data.driverHqId == userDriverHqId()
+            && resource.data.role == 'driver'
+            && request.resource.data.role == 'driver'
+            && request.resource.data.isDriverHq == false
+            && request.resource.data.driverHqId == userDriverHqId())
+      );
+      allow delete: if isValidId(authId) && (
+        isAdmin()
+        || (isRestaurantUser() && resource.data.restaurantId == userRestaurantId() && resource.data.role == 'driver')
+        || (isDriverHqUser() && resource.data.driverHqId == userDriverHqId() && resource.data.role == 'driver' && resource.data.isDriverHq != true)
+      );
+    }
+
+    match /driver_agreements/{driverId} {
+      allow get: if isValidId(driverId) && (isOwnerSelf(driverId) || isAdminOrAccountant());
+      allow list: if isAdminOrAccountant() || (isSignedIn() && resource.data.driverId == request.auth.uid);
+      allow create, update: if isValidId(driverId) && (isOwnerSelf(driverId) || isAdmin())
+        && request.resource.data.keys().hasAll(['driverId', 'fullName', 'saIdNumber', 'phone', 'acceptedAt'])
+        && request.resource.data.driverId == driverId
+        && isNonEmptyString(request.resource.data.fullName, 200)
+        && isNonEmptyString(request.resource.data.saIdNumber, 40)
+        && isNonEmptyString(request.resource.data.phone, 40);
+      allow delete: if isValidId(driverId) && isAdmin();
+    }
+
+    match /signedSeniorAdminContracts/{uid} {
+      allow get: if isValidId(uid) && (isOwnerSelf(uid) || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+      allow create, update: if isValidId(uid) && (isOwnerSelf(uid) || isAdmin())
+        && effectiveRole() in ['owner', 'admin', 'admin_senior'];
+      allow delete: if isValidId(uid) && isAdmin();
+    }
+
+    // =========================================================================
+    // ORDERS & ORDER SUBCOLLECTION MESSAGES
+    // =========================================================================
+
+    match /orders/{orderId} {
+      allow get: if isValidId(orderId) && (
+        isAdminOrAccountant()
+        || (isSignedIn() && resource.data.customerId == request.auth.uid)
+        || (isDriverUser() && (
+             resource.data.driverId == request.auth.uid
+             || resource.data.assignmentCandidateId == request.auth.uid
+             || resource.data.status in ['pending', 'confirmed', 'cooking', 'preparing', 'ready', 'ready_for_collection', 'ready_for_pickup', 'paid']
+           ))
+        || managesRestaurant(resource.data.restaurantId)
+        || (isDriverHqUser() && (
+             resource.data.driverHqId == userDriverHqId()
+             || resource.data.assignmentCandidateHqId == userDriverHqId()
+             || resource.data.status in ['pending', 'confirmed', 'cooking', 'preparing', 'ready', 'ready_for_collection', 'ready_for_pickup', 'paid']
+           ))
+      );
+      allow list: if isAdminOrAccountant()
+        || (isSignedIn() && resource.data.customerId == request.auth.uid)
+        || (isDriverUser() && (
+             resource.data.driverId == request.auth.uid
+             || resource.data.assignmentCandidateId == request.auth.uid
+             || resource.data.status in ['pending', 'confirmed', 'cooking', 'preparing', 'ready', 'ready_for_collection', 'ready_for_pickup', 'paid']
+           ))
+        || managesRestaurant(resource.data.restaurantId)
+        || (isDriverHqUser() && (
+             resource.data.driverHqId == userDriverHqId()
+             || resource.data.assignmentCandidateHqId == userDriverHqId()
+             || resource.data.status in ['pending', 'confirmed', 'cooking', 'preparing', 'ready', 'ready_for_collection', 'ready_for_pickup', 'paid']
+           ));
+      allow create: if isValidId(orderId) && isSignedIn() && isValidOrderCreate(request.resource.data);
+      allow update: if isValidId(orderId) && (
+        isAdminOrAccountant()
+        || (isSignedIn() && resource.data.customerId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'specialInstructions', 'allergiesAndSpecialRequests',
+              'customerDismissedMessageAt', 'unreadForCustomerCount',
+              'unreadForRestaurantCount', 'customerReplyCount',
+              'lastOrderMessageText', 'lastOrderMessageSender',
+              'lastOrderMessageSenderName', 'lastOrderMessageAt',
+              'rating', 'restaurantRated', 'driverRating',
+              'duplicateAlertDismissed', 'status'
+            ])
+            && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['status'])
+                || request.resource.data.status == 'cancelled'))
+        || (managesRestaurant(resource.data.restaurantId)
+            && request.resource.data.customerId == resource.data.customerId
+            && request.resource.data.restaurantId == resource.data.restaurantId
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['paystackReference', 'totalAmount']))
+        || (isDriverUser()
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['customerId', 'restaurantId', 'totalAmount', 'items', 'paystackReference']))
+        || (isDriverHqUser()
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['customerId', 'restaurantId', 'totalAmount', 'items', 'paystackReference']))
+      );
+      allow delete: if isValidId(orderId) && isAdmin();
+
+      match /messages/{messageId} {
+        allow get: if isValidId(orderId) && isValidId(messageId) && (
+          isAdminOrAccountant()
+          || (isSignedIn() && get(/databases/$(database)/documents/orders/$(orderId)).data.customerId == request.auth.uid)
+          || managesRestaurant(get(/databases/$(database)/documents/orders/$(orderId)).data.restaurantId)
+        );
+        allow list: if isValidId(orderId) && (
+          isAdminOrAccountant()
+          || (isSignedIn() && get(/databases/$(database)/documents/orders/$(orderId)).data.customerId == request.auth.uid)
+          || managesRestaurant(get(/databases/$(database)/documents/orders/$(orderId)).data.restaurantId)
+        );
+        allow create: if isValidId(orderId) && isValidId(messageId)
+          && isValidOrderMessage(request.resource.data)
+          && request.resource.data.orderId == orderId
+          && (
+            (request.resource.data.senderRole == 'customer'
+             && isSignedIn()
+             && get(/databases/$(database)/documents/orders/$(orderId)).data.customerId == request.auth.uid
+             && get(/databases/$(database)/documents/orders/$(orderId)).data.hasRestaurantMessage == true)
+            || (request.resource.data.senderRole == 'restaurant'
+                && managesRestaurant(get(/databases/$(database)/documents/orders/$(orderId)).data.restaurantId))
+          );
+        allow update, delete: if isValidId(orderId) && isValidId(messageId) && isAdmin();
+      }
+    }
+
+    match /pending_paystack_checkouts/{reference} {
+      allow get: if isValidId(reference) && (
+        isAdmin()
+        || (isSignedIn() && resource.data.customerId == request.auth.uid)
+      );
+      allow list: if isAdmin() || (isSignedIn() && resource.data.customerId == request.auth.uid);
+      allow create, update: if isValidId(reference) && (
+        isAdmin()
+        || (isSignedIn() && request.resource.data.customerId == request.auth.uid)
+      );
+      allow delete: if isValidId(reference) && isAdmin();
+    }
+
+    match /paystack_fulfilled_refs/{reference} {
+      allow get: if isValidId(reference) && (
+        isAdminOrAccountant()
+        || (isSignedIn() && (resource == null || resource.data.customerId == request.auth.uid))
+      );
+      allow list: if isAdminOrAccountant() || (isSignedIn() && resource.data.customerId == request.auth.uid);
+      allow create: if isValidId(reference) && isSignedIn()
+        && request.resource.data.customerId == request.auth.uid;
+      allow update, delete: if isValidId(reference) && isAdmin();
+    }
+
+    // =========================================================================
+    // SUPPORT, CANCELLATION ALERTS, DUPLICATE PAYMENT ALERTS, APPLICATIONS
+    // =========================================================================
+
+    match /support_tickets/{ticketId} {
+      allow get: if isValidId(ticketId) && (
+        isAdminOrAccountant()
+        || (isSignedIn() && resource.data.customerId == request.auth.uid)
+      );
+      allow list: if isAdminOrAccountant() || (isSignedIn() && resource.data.customerId == request.auth.uid);
+      allow create: if isValidId(ticketId) && isSignedIn() && isValidSupportTicketCreate(request.resource.data);
+      allow update: if isValidId(ticketId) && (
+        isAdmin()
+        || (isSignedIn()
+            && resource.data.customerId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['replies', 'lastActivityAt', 'updatedAt']))
+      );
+      allow delete: if isValidId(ticketId) && isAdmin();
+    }
+
+    match /cancellation_alerts/{alertId} {
+      allow get: if isValidId(alertId) && (isAdminOrAccountant() || managesRestaurant(resource.data.restaurantId));
+      allow list: if isAdminOrAccountant() || managesRestaurant(resource.data.restaurantId);
+      allow create: if isValidId(alertId)
+        && isNonEmptyString(request.resource.data.orderId, 128)
+        && isNonEmptyString(request.resource.data.restaurantId, 128)
+        && request.resource.data.status == 'pending'
+        && (isAdmin() || managesRestaurant(request.resource.data.restaurantId));
+      allow update, delete: if isValidId(alertId) && isAdmin();
+    }
+
+    match /duplicate_payment_alerts/{alertId} {
+      allow get: if isValidId(alertId) && (
+        isAdminOrAccountant()
+        || (isSignedIn() && resource.data.customerId == request.auth.uid)
+      );
+      allow list: if isAdminOrAccountant() || (isSignedIn() && resource.data.customerId == request.auth.uid);
+      allow create: if isValidId(alertId) && isSignedIn();
+      allow update: if isValidId(alertId) && (
+        isAdmin()
+        || (isSignedIn()
+            && resource.data.customerId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['customerDismissed', 'dismissedAt', 'updatedAt']))
+      );
+      allow delete: if isValidId(alertId) && isAdmin();
+    }
+
+    match /partner_applications/{applicationId} {
+      allow get, update, delete: if isValidId(applicationId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(applicationId)
+        && request.resource.data.keys().hasAll(['type', 'name', 'email', 'phone', 'status', 'createdAt'])
+        && request.resource.data.type in ['driver', 'merchant']
+        && request.resource.data.status == 'pending'
+        && isNonEmptyString(request.resource.data.name, 200)
+        && isNonEmptyString(request.resource.data.email, 200)
+        && isNonEmptyString(request.resource.data.phone, 40);
+    }
+
+    // =========================================================================
+    // TEAM CHATS (OWNER / ADMIN / ACCOUNTANT ONLY)
+    // =========================================================================
+
+    match /team_chats/{chatId} {
+      allow get: if isValidId(chatId) && isAdminOrAccountant()
+        && hasAuthEmail()
+        && (resource.data.participantEmails is list && authEmailLower() in resource.data.participantEmails);
+      allow list: if isAdminOrAccountant()
+        && hasAuthEmail()
+        && (resource.data.participantEmails is list && authEmailLower() in resource.data.participantEmails);
+      allow create: if isValidId(chatId) && isAdminOrAccountant()
+        && request.resource.data.createdByUid == request.auth.uid
+        && request.resource.data.type in ['direct', 'group']
+        && isNonEmptyString(request.resource.data.name, 200)
+        && request.resource.data.participantEmails is list;
+      allow update: if isValidId(chatId) && isAdminOrAccountant()
+        && hasAuthEmail()
+        && (resource.data.participantEmails is list && authEmailLower() in resource.data.participantEmails);
+      allow delete: if isValidId(chatId) && isAdmin();
+
+      match /messages/{messageId} {
+        allow get: if isValidId(chatId) && isValidId(messageId) && isAdminOrAccountant()
+          && hasAuthEmail()
+          && (get(/databases/$(database)/documents/team_chats/$(chatId)).data.participantEmails is list
+              && authEmailLower() in get(/databases/$(database)/documents/team_chats/$(chatId)).data.participantEmails);
+        allow list: if isValidId(chatId) && isAdminOrAccountant()
+          && hasAuthEmail()
+          && (get(/databases/$(database)/documents/team_chats/$(chatId)).data.participantEmails is list
+              && authEmailLower() in get(/databases/$(database)/documents/team_chats/$(chatId)).data.participantEmails);
+        allow create: if isValidId(chatId) && isValidId(messageId) && isAdminOrAccountant()
+          && isValidTeamChatMessage(request.resource.data)
+          && request.resource.data.chatId == chatId
+          && hasAuthEmail()
+          && (get(/databases/$(database)/documents/team_chats/$(chatId)).data.participantEmails is list
+              && authEmailLower() in get(/databases/$(database)/documents/team_chats/$(chatId)).data.participantEmails);
+        allow update: if isValidId(chatId) && isValidId(messageId) && isAdminOrAccountant()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['readByEmails', 'text', 'editedAt']);
+        allow delete: if isValidId(chatId) && isValidId(messageId) && isAdmin();
+      }
+    }
+
+    // =========================================================================
+    // FLEET, DRIVER HQS, IN-HOUSE DRIVERS, LOCATIONS, RENTALS & PUSH TOKENS
+    // =========================================================================
+
+    match /driver_locations/{driverId} {
+      allow get: if isValidId(driverId) && isSignedIn();
+      allow list: if isSignedIn();
+      allow create, update: if isValidId(driverId) && (isOwnerSelf(driverId) || isAdmin());
+      allow delete: if isValidId(driverId) && (isOwnerSelf(driverId) || isAdmin());
+    }
+
+    match /in_house_drivers/{driverDocId} {
+      allow get: if isValidId(driverDocId) && isSignedIn();
+      allow list: if isSignedIn() && (
+        isAdminOrAccountant()
+        || managesRestaurant(resource.data.restaurantId)
+        || (hasAuthEmail() && resource.data.email is string && resource.data.email.lower() == authEmailLower())
+      );
+      allow create, update: if isValidId(driverDocId)
+        && isNonEmptyString(request.resource.data.restaurantId, 128)
+        && managesRestaurant(request.resource.data.restaurantId);
+      allow delete: if isValidId(driverDocId) && managesRestaurant(resource.data.restaurantId);
+    }
+
+    match /driver_hqs/{hqId} {
+      allow get: if isValidId(hqId) && (
+        isAdminOrAccountant()
+        || (isDriverHqUser() && userDriverHqId() == hqId)
+        || (isDriverUser() && userDriverHqId() == hqId)
+      );
+      allow list: if isAdminOrAccountant()
+        || (isDriverHqUser() && resource.data.id == userDriverHqId())
+        || (isDriverUser() && resource.data.id == userDriverHqId());
+      allow create, update: if isValidId(hqId) && (
+        isAdmin()
+        || (isDriverHqUser() && userDriverHqId() == hqId)
+      );
+      allow delete: if isValidId(hqId) && isAdmin();
+    }
+
+    match /driver_hq_drivers/{driverDocId} {
+      allow get: if isValidId(driverDocId) && (
+        isAdminOrAccountant()
+        || (isDriverHqUser() && resource.data.hqId == userDriverHqId())
+        || (hasAuthEmail() && resource.data.email is string && resource.data.email.lower() == authEmailLower())
+      );
+      allow list: if isAdminOrAccountant()
+        || (isDriverHqUser() && resource.data.hqId == userDriverHqId())
+        || (hasAuthEmail() && resource.data.email is string && resource.data.email.lower() == authEmailLower());
+      allow create, update: if isValidId(driverDocId) && (
+        isAdmin()
+        || (isDriverHqUser() && request.resource.data.hqId == userDriverHqId())
+      );
+      allow delete: if isValidId(driverDocId) && (
+        isAdmin()
+        || (isDriverHqUser() && resource.data.hqId == userDriverHqId())
+      );
+    }
+
+    match /transport_contractors/{contractorId} {
+      allow get: if isValidId(contractorId) && isSignedIn() && (
+        isAdminOrAccountant()
+        || isRestaurantUser()
+        || (isRentalContractorUser() && userContractorId() == contractorId)
+      );
+      allow list: if isSignedIn() && (
+        isAdminOrAccountant()
+        || isRestaurantUser()
+        || (isRentalContractorUser() && resource.data.id == userContractorId())
+      );
+      allow create, delete: if isValidId(contractorId) && isAdmin();
+      allow update: if isValidId(contractorId) && (
+        isAdmin()
+        || (isRentalContractorUser() && userContractorId() == contractorId
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['id', 'paystackSubaccountCode', 'isActive']))
+      );
+    }
+
+    match /transport_rental_payments/{paymentId} {
+      allow get: if isValidId(paymentId) && isSignedIn() && (
+        isAdminOrAccountant()
+        || managesRestaurant(resource.data.restaurantId)
+        || (isRentalContractorUser() && resource.data.contractorId == userContractorId())
+      );
+      allow list: if isSignedIn() && (
+        isAdminOrAccountant()
+        || managesRestaurant(resource.data.restaurantId)
+        || (isRentalContractorUser() && resource.data.contractorId == userContractorId())
+      );
+      allow create: if isValidId(paymentId) && (
+        isAdmin()
+        || managesRestaurant(request.resource.data.restaurantId)
+      );
+      allow update, delete: if isValidId(paymentId) && isAdmin();
+    }
+
+    match /push_tokens/{tokenId} {
+      allow get: if isValidId(tokenId) && (isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid));
+      allow list: if isAdmin();
+      allow create, update: if isValidId(tokenId) && isSignedIn()
+        && (!('userId' in request.resource.data) || request.resource.data.userId == request.auth.uid);
+      allow delete: if isValidId(tokenId) && (isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid));
+    }
+
+    // =========================================================================
+    // ACCOUNTING, ERP BRIDGE, SARS, LEDGERS & ANTI-ABUSE CLAIMS
+    // =========================================================================
+
+    match /accounting_expenses/{expenseId} {
+      allow get, create, update, delete: if isValidId(expenseId) && isAdminOrAccountant();
+      allow list: if isAdminOrAccountant();
+    }
+
+    match /accounting_payrolls/{payrollId} {
+      allow get, create, update, delete: if isValidId(payrollId) && isAdminOrAccountant();
+      allow list: if isAdminOrAccountant();
+    }
+
+    match /accounting_bank_statements/{txId} {
+      allow get, create, update, delete: if isValidId(txId) && isAdminOrAccountant();
+      allow list: if isAdminOrAccountant();
+    }
+
+    match /accounting_drive_exports/{exportId} {
+      allow get, create, update, delete: if isValidId(exportId) && isAdminOrAccountant();
+      allow list: if isAdminOrAccountant();
+    }
+
+    match /erp_financial_summaries/{summaryId} {
+      allow get, create, update, delete: if isValidId(summaryId) && isAdminOrAccountant();
+      allow list: if isAdminOrAccountant();
+    }
+
+    match /erp_crave_webhooks/{webhookId} {
+      allow get, create, update, delete: if isValidId(webhookId) && isAdminOrAccountant();
+      allow list: if isAdminOrAccountant();
+    }
+
+    match /restaurant_refund_ledger/{entryId} {
+      allow get: if isValidId(entryId) && (isAdminOrAccountant() || managesRestaurant(resource.data.restaurantId));
+      allow list: if isAdminOrAccountant() || managesRestaurant(resource.data.restaurantId);
+      allow create, update, delete: if isValidId(entryId) && isAdminOrAccountant();
+    }
+
+    match /bank_reminder_settings/{settingId} {
+      allow get, create, update, delete: if isValidId(settingId) && isAdminOrAccountant();
+      allow list: if isAdminOrAccountant();
+    }
+
+    match /bank_statement_reminders/{reminderId} {
+      allow get, create, update, delete: if isValidId(reminderId) && isAdminOrAccountant();
+      allow list: if isAdminOrAccountant();
+    }
+
+    match /sars_tax_rules/{ruleId} {
+      allow get: if isValidId(ruleId) && isAdminOrAccountant();
+      allow list: if isAdminOrAccountant();
+      allow create, update, delete: if isValidId(ruleId) && isAdmin();
+    }
+
+    match /sars_compliance_status/{statusId} {
+      allow get: if isValidId(statusId) && isAdminOrAccountant();
+      allow list: if isAdminOrAccountant();
+      allow create, update, delete: if isValidId(statusId) && isAdmin();
+    }
+
+    match /devices/{deviceId} {
+      allow get: if isValidId(deviceId) && isSignedIn();
+      allow list: if isAdmin();
+      allow create: if isValidId(deviceId) && isSignedIn()
+        && (!('userId' in request.resource.data) || request.resource.data.userId == request.auth.uid);
+      allow update, delete: if isValidId(deviceId) && isAdmin();
+    }
+
+    match /claimed_devices/{deviceId} {
+      allow get: if isValidId(deviceId) && isSignedIn();
+      allow list: if isAdmin();
+      allow create: if isValidId(deviceId) && isSignedIn()
+        && (!('userId' in request.resource.data) || request.resource.data.userId == request.auth.uid);
+      allow update, delete: if isValidId(deviceId) && isAdmin();
+    }
+
+    match /claimed_emails/{emailKey} {
+      allow get: if isValidId(emailKey) && isSignedIn();
+      allow list: if isAdmin();
+      allow create: if isValidId(emailKey) && isSignedIn()
+        && (!('userId' in request.resource.data) || request.resource.data.userId == request.auth.uid);
+      allow update, delete: if isValidId(emailKey) && isAdmin();
+    }
+
+    // =========================================================================
+    // DEFAULT DENY
+    // =========================================================================
+
     match /{document=**} {
-      allow read, write: if true;
+      allow read, write: if false;
     }
   }
 }
-
-

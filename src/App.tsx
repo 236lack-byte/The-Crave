@@ -8,6 +8,7 @@ import { BrowserRouter as Router, Routes, Route, Navigate, useLocation, useNavig
 import { AuthProvider, useAuth, handleFirestoreError, OperationType, hasPreviousLoginSession, getRoleLandingRoute } from './firebase';
 import { CartProvider } from './context/CartContext';
 import { ParentalControlProvider } from './context/ParentalControlContext';
+import { DialogProvider } from './context/DialogContext';
 import Navbar from './components/Navbar';
 import Login from './components/Login';
 import Profile from './components/Profile';
@@ -23,6 +24,7 @@ import OfflineIndicator from './components/OfflineIndicator';
 import FloatingTeamChatWidget from './components/FloatingTeamChatWidget';
 import OwnerContractArchiveBanner from './components/OwnerContractArchiveBanner';
 import craveLogo from './assets/images/the_crave_logo_1779111721398.png';
+import heroBannerImg from './assets/images/hero_crave_delivery_1798502465469.jpg';
 import { AUTO_LOGOUT_REASON_KEY, PENDING_AUTO_LOGOUT_KEY } from './services/pushNotificationService';
 
 /**
@@ -116,20 +118,20 @@ function ActiveRouteTracker() {
   return null;
 }
 
-// Direct static imports to eliminate WebView dynamic chunk fetching delays
+// Storefront and primary landing remain eagerly loaded; secondary portals are code-split for fast initial boot
 import Order from './components/Order';
-import AdminDashboard from './components/AdminDashboard';
-import DriverPortal from './components/DriverPortal';
-import DriverHqPortal from './components/DriverHqPortal';
-import RestaurantPortal from './components/RestaurantPortal';
-import FranchisePortal from './components/FranchisePortal';
-import TransportRentalPortal from './components/TransportRentalPortal';
-import FormulaCalculator from './components/FormulaCalculator';
-import SupportPortal from './components/SupportPortal';
-import Policies from './components/Policies';
-import TrackOrder from './components/TrackOrder';
-import JoinUsPortal from './components/JoinUsPortal';
-import SeniorAdminContractModal from './components/SeniorAdminContractModal';
+const AdminDashboard = lazy(() => import('./components/AdminDashboard'));
+const DriverPortal = lazy(() => import('./components/DriverPortal'));
+const DriverHqPortal = lazy(() => import('./components/DriverHqPortal'));
+const RestaurantPortal = lazy(() => import('./components/RestaurantPortal'));
+const FranchisePortal = lazy(() => import('./components/FranchisePortal'));
+const TransportRentalPortal = lazy(() => import('./components/TransportRentalPortal'));
+const FormulaCalculator = lazy(() => import('./components/FormulaCalculator'));
+const SupportPortal = lazy(() => import('./components/SupportPortal'));
+const Policies = lazy(() => import('./components/Policies'));
+const TrackOrder = lazy(() => import('./components/TrackOrder'));
+const JoinUsPortal = lazy(() => import('./components/JoinUsPortal'));
+const SeniorAdminContractModal = lazy(() => import('./components/SeniorAdminContractModal'));
 
 import { collection, query, onSnapshot, doc, setDoc, getDoc } from 'firebase/firestore';
 import { db } from './firebase';
@@ -442,7 +444,7 @@ const Landing = () => {
       <div 
         className="absolute inset-0 z-0 bg-cover bg-center bg-no-repeat"
         style={{ 
-          backgroundImage: `url('https://images.unsplash.com/photo-1544025162-d76694265947?auto=format&fit=crop&q=80&w=2069')`,
+          backgroundImage: `url('${heroBannerImg}')`,
         }}
       >
         <div className="absolute inset-0 bg-black/60 backdrop-blur-[1px]"></div>
@@ -583,22 +585,24 @@ const AppShell = () => {
 export default function App() {
   return (
     <Router>
-      <AuthProvider>
-        <CartProvider>
-          <ParentalControlProvider>
-            <ActiveRouteTracker />
-            <GlobalExpoBridgeListener />
-            <GlobalDriverListener />
-            <GlobalRestaurantListener />
-            <GlobalCustomerArrivalListener />
-            <Suspense fallback={null}>
-              <SeniorAdminContractModal />
-            </Suspense>
-            <OwnerContractArchiveBanner />
-            <AppShell />
-          </ParentalControlProvider>
-        </CartProvider>
-      </AuthProvider>
+      <DialogProvider>
+        <AuthProvider>
+          <CartProvider>
+            <ParentalControlProvider>
+              <ActiveRouteTracker />
+              <GlobalExpoBridgeListener />
+              <GlobalDriverListener />
+              <GlobalRestaurantListener />
+              <GlobalCustomerArrivalListener />
+              <Suspense fallback={null}>
+                <SeniorAdminContractModal />
+              </Suspense>
+              <OwnerContractArchiveBanner />
+              <AppShell />
+            </ParentalControlProvider>
+          </CartProvider>
+        </AuthProvider>
+      </DialogProvider>
     </Router>
   );
 }

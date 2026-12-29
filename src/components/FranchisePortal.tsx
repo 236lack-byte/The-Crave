@@ -17,6 +17,7 @@ import {
 import { Order, FoodProduct, Restaurant, RestaurantMenu, BusinessSettings, CuisineOption, MenuAddOnGroup, MenuExtraGroup, MenuExtraItem, MenuPopUpExtra } from '../types';
 import { formatCurrency, cn, isRestaurantOpen, formatRestaurantRating, calculateCommissionFeeAmount, calculatePriceWithCommission, getEffectiveCommissionPercentage, getMenuPageAvailability, MENU_WEEKDAYS, normalizeAvailableDays, formatMenuDaysSummary, EXTRAS_COMMISSION_PERCENTAGE, getExtraPricingWithTenPercentFee } from '../lib/utils';
 import { notifyAdminsForPendingBanner } from '../services/adminNotificationService';
+import { appToast, appConfirm } from '../context/DialogContext';
 import { 
   Store, 
   Utensils, 
@@ -354,7 +355,7 @@ export default function FranchisePortal() {
 
   const handleDeleteMenu = async (menuId: string) => {
     if (!franchiseId) return;
-    if (!window.confirm('Delete this menu page? Shared products inside it will remain as unassigned.')) return;
+    if (!(await appConfirm('Delete this menu page? Shared products inside it will remain as unassigned.'))) return;
     const updatedMenus = (franchise?.menus || []).filter(m => m.id !== menuId);
     try {
       await updateDoc(doc(db, 'restaurants', franchiseId), {
@@ -426,12 +427,12 @@ export default function FranchisePortal() {
   };
 
   const handleDeleteProduct = async (productId: string) => {
-    if (!window.confirm('Are you sure you want to delete this menu product? This will remove it from ALL restaurants in this franchise.')) return;
+    if (!(await appConfirm('Are you sure you want to delete this menu product? This will remove it from ALL restaurants in this franchise.'))) return;
     try {
       await deleteDoc(doc(db, 'products', productId));
     } catch (error) {
       console.error('Error deleting product:', error);
-      alert('Failed to delete product.');
+      appToast('Failed to delete product.');
     }
   };
 
@@ -459,12 +460,12 @@ export default function FranchisePortal() {
       setIsAddingAddOnGroup(false);
     } catch (error) {
       console.error('Error saving add-on group:', error);
-      alert('Failed to save add-on group. Please try again.');
+      appToast('Failed to save add-on group. Please try again.');
     }
   };
 
   const handleDeleteAddOnGroup = async (groupId: string) => {
-    if (!window.confirm('Are you sure you want to delete this Add-On group?')) return;
+    if (!(await appConfirm('Are you sure you want to delete this Add-On group?'))) return;
     try {
       await deleteDoc(doc(db, 'menu_add_ons', groupId));
     } catch (error) {
@@ -511,12 +512,12 @@ export default function FranchisePortal() {
       setIsAddingExtraGroup(false);
     } catch (error) {
       console.error('Error saving extra group:', error);
-      alert('Failed to save extra group. Please try again.');
+      appToast('Failed to save extra group. Please try again.');
     }
   };
 
   const handleDeleteExtraGroup = async (groupId: string) => {
-    if (!window.confirm('Are you sure you want to delete this Extra group?')) return;
+    if (!(await appConfirm('Are you sure you want to delete this Extra group?'))) return;
     try {
       await deleteDoc(doc(db, 'menu_extras', groupId));
     } catch (error) {
@@ -761,7 +762,7 @@ export default function FranchisePortal() {
   };
 
   const handleDeleteAdImage = async (adId: string) => {
-    if (!window.confirm('Are you sure you want to delete this promotional ad image?')) return;
+    if (!(await appConfirm('Are you sure you want to delete this promotional ad image?'))) return;
     try {
       await deleteDoc(doc(db, 'ad_images', adId));
       setAdUploadSuccess('Promotional ad deleted successfully.');

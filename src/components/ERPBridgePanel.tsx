@@ -22,6 +22,8 @@ import {
   isLivePaystackInvoiceOrder,
   isLiveCourierCodOrder
 } from '../utils/accountingEngine';
+import { authFetch, downloadAuthenticatedFile } from '../utils/apiClient';
+import { appToast, appConfirm } from '../context/DialogContext';
 
 interface ERPBridgePanelProps {
   orders: Order[];
@@ -223,7 +225,7 @@ export default function ERPBridgePanel({ orders, customers, driverHqs = [], auth
       reader.onload = async (event) => {
         const base64Data = event.target?.result as string;
         try {
-          const res = await fetch('/api/accounting/parse-statement-file', {
+          const res = await authFetch('/api/accounting/parse-statement-file', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -267,7 +269,7 @@ export default function ERPBridgePanel({ orders, customers, driverHqs = [], auth
     if (parsedBankTxs.length === 0) return;
     setIsCommitingToBooks(true);
     try {
-      const res = await fetch('/api/erp/bank-statements', {
+      const res = await authFetch('/api/erp/bank-statements', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ transactions: parsedBankTxs })
@@ -284,10 +286,10 @@ export default function ERPBridgePanel({ orders, customers, driverHqs = [], auth
           text: `✅ ${data.count || parsedBankTxs.length} transactions committed to General Ledger (#1010 Capitec Operating Account)!`
         });
       } else {
-        alert(`Error committing to books: ${data.error || 'Unknown error'}`);
+        appToast(`Error committing to books: ${data.error || 'Unknown error'}`);
       }
     } catch (err: any) {
-      alert(`Error committing to books: ${err.message}`);
+      appToast(`Error committing to books: ${err.message}`);
     } finally {
       setIsCommitingToBooks(false);
     }
@@ -348,7 +350,7 @@ export default function ERPBridgePanel({ orders, customers, driverHqs = [], auth
         }
       ];
 
-      const res = await fetch('/api/erp/bank-statements', {
+      const res = await authFetch('/api/erp/bank-statements', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ transactions: sampleTxs })
@@ -366,7 +368,7 @@ export default function ERPBridgePanel({ orders, customers, driverHqs = [], auth
         });
       }
     } catch (err: any) {
-      alert(`Simulation failed: ${err.message}`);
+      appToast(`Simulation failed: ${err.message}`);
     } finally {
       setIsSimulatingErpPush(false);
     }
@@ -377,13 +379,11 @@ export default function ERPBridgePanel({ orders, customers, driverHqs = [], auth
     setIsLoading(true);
     try {
       const [resCred, resSched, resExp, resPay, resBank] = await Promise.all([
-        fetch('/api/erp/credentials', {
-          headers: { 'x-admin-email': user?.email || '' }
-        }),
-        fetch('/api/erp/schedule-status'),
-        fetch('/api/accounting/expenses'),
-        fetch('/api/accounting/payrolls'),
-        fetch('/api/accounting/bank-statements')
+        authFetch('/api/erp/credentials'),
+        authFetch('/api/erp/schedule-status'),
+        authFetch('/api/accounting/expenses'),
+        authFetch('/api/accounting/payrolls'),
+        authFetch('/api/accounting/bank-statements')
       ]);
 
       if (resCred.ok) {
@@ -413,16 +413,20 @@ export default function ERPBridgePanel({ orders, customers, driverHqs = [], auth
   }, [user?.email]);
 
   const handleRotateCredentials = async () => {
-    if (!window.confirm('Are you sure you want to rotate the API Key and Secret? Existing API integrations in The Crave ERP will need to be updated with the new credentials.')) {
+    const confirmed = await appConfirm({
+      title: 'Rotate API Credentials',
+      message: 'Are you sure you want to rotate the API Key and Secret? Existing API integrations in The Crave ERP will need to be updated with the new credentials.',
+      destructive: true,
+    });
+    if (!confirmed) {
       return;
     }
     setIsRotating(true);
     try {
-      const res = await fetch('/api/erp/credentials/rotate', {
+      const res = await authFetch('/api/erp/credentials/rotate', {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
-          'x-admin-email': user?.email || ''
+          'Content-Type': 'application/json'
         }
       });
       if (res.ok) {
@@ -442,11 +446,10 @@ export default function ERPBridgePanel({ orders, customers, driverHqs = [], auth
   const handleSaveWebhookUrl = async () => {
     setIsSavingUrl(true);
     try {
-      const res = await fetch('/api/erp/settings', {
+      const res = await authFetch('/api/erp/settings', {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
-          'x-admin-email': user?.email || ''
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({ erpWebhookUrl })
       });
@@ -465,11 +468,10 @@ export default function ERPBridgePanel({ orders, customers, driverHqs = [], auth
     addLog('Executing simulated Thursday 23:59 automated dispatch to The Crave ERP...', 'info');
 
     try {
-      const res = await fetch('/api/erp/trigger-schedule-test', {
+      const res = await authFetch('/api/erp/trigger-schedule-test', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-admin-email': user?.email || '',
           'x-crave-api-key': apiKey,
           'x-crave-api-secret': apiSecret
         },
@@ -665,7 +667,7 @@ export default function ERPBridgePanel({ orders, customers, driverHqs = [], auth
   // Trigger Outbound ERP Sync
   const handleDispatchToERP = async () => {
     if (unpaidInvoices.length === 0) {
-      alert('There are currently no unpaid driver invoices to send to The Crave ERP.');
+      appToast('There are currently no unpaid driver invoices to send to The Crave ERP.');
       return;
     }
 
@@ -673,11 +675,10 @@ export default function ERPBridgePanel({ orders, customers, driverHqs = [], auth
     addLog('Initiating bulk driver invoice dispatch with complete banking details to The Crave ERP...', 'info');
 
     try {
-      const res = await fetch('/api/erp/sync-to-erp', {
+      const res = await authFetch('/api/erp/sync-to-erp', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-admin-email': user?.email || '',
           'x-crave-api-key': apiKey,
           'x-crave-api-secret': apiSecret
         },
@@ -705,7 +706,12 @@ export default function ERPBridgePanel({ orders, customers, driverHqs = [], auth
 
   // Mark all invoices as settled from ERP
   const handleMarkSettledInERP = async () => {
-    if (!window.confirm('Are you sure you want to mark all outstanding driver invoices as settled by The Crave ERP? This will record the bulk payment settlement and set driver balances to R0.')) {
+    const confirmed = await appConfirm({
+      title: 'Settle All Driver Invoices',
+      message: 'Are you sure you want to mark all outstanding driver invoices as settled by The Crave ERP? This will record the bulk payment settlement and set driver balances to R0.',
+      destructive: true,
+    });
+    if (!confirmed) {
       return;
     }
 
@@ -713,11 +719,10 @@ export default function ERPBridgePanel({ orders, customers, driverHqs = [], auth
     addLog('Processing bulk settlement confirmation from The Crave ERP...', 'info');
 
     try {
-      const res = await fetch('/api/erp/mark-settled', {
+      const res = await authFetch('/api/erp/mark-settled', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-admin-email': user?.email || '',
           'x-crave-api-key': apiKey,
           'x-crave-api-secret': apiSecret
         },
@@ -813,14 +818,18 @@ export default function ERPBridgePanel({ orders, customers, driverHqs = [], auth
             </div>
 
             <div className="flex flex-col sm:flex-row items-center gap-2 w-full">
-              <a
-                href="/api/accounting/export-eft-pasa"
-                download="crave_eft_batch_pasa_za.csv"
-                className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-purple-900/80 hover:bg-purple-800 text-purple-200 font-bold text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 border border-purple-500/40 shadow-lg shrink-0"
+              <button
+                type="button"
+                onClick={() => {
+                  downloadAuthenticatedFile('/api/accounting/export-eft-pasa', 'crave_eft_batch_pasa_za.csv').catch((err) => {
+                    addLog(`Failed to export PASA EFT file: ${err?.message || err}`, 'error');
+                  });
+                }}
+                className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-purple-900/80 hover:bg-purple-800 text-purple-200 font-bold text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 border border-purple-500/40 shadow-lg shrink-0 whitespace-nowrap cursor-pointer"
               >
                 <CreditCard size={14} className="text-purple-300" />
                 Download PASA EFT File (CSV)
-              </a>
+              </button>
 
               <button
                 onClick={handleTriggerScheduleTest}
@@ -1631,7 +1640,7 @@ export default function ERPBridgePanel({ orders, customers, driverHqs = [], auth
               else textToCopy = JSON.stringify({ status: "success", weeklySchedule: "Every Thursday at 23:59 CAT", invoices: unpaidInvoices }, null, 2);
               
               navigator.clipboard.writeText(textToCopy);
-              alert('Code snippet copied to clipboard!');
+              appToast('Code snippet copied to clipboard!');
             }}
             className="absolute top-3 right-3 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[11px] font-bold transition-all flex items-center gap-1.5"
           >

@@ -13,6 +13,8 @@ import { usePaystackPayment } from 'react-paystack';
 import { useCart } from '../context/CartContext';
 import { useParentalControl, isProductAdultOnly } from '../context/ParentalControlContext';
 import CustomerOnboardingTutorial from './CustomerOnboardingTutorial';
+import { authFetch } from '../utils/apiClient';
+import { appToast } from '../context/DialogContext';
 import { 
   getMapTileConfig, 
   DEFAULT_OPERATIONAL_LOCATION, 
@@ -832,7 +834,7 @@ export default function Order() {
   const handleSaveProfileAndProceed = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!profileForm.firstName.trim() || !profileForm.lastName.trim() || !profileForm.phone.trim()) {
-      alert("Please enter your First Name, Last Name, and Phone Number.");
+      appToast("Please enter your First Name, Last Name, and Phone Number.");
       return;
     }
 
@@ -876,7 +878,7 @@ export default function Order() {
       setShowProfileRequiredModal(false);
     } catch (err) {
       console.error("Error saving customer profile before payment:", err);
-      alert("Failed to save profile. Please try again.");
+      appToast("Failed to save profile. Please try again.");
     } finally {
       setIsSavingProfileBeforePayment(false);
     }
@@ -1441,90 +1443,48 @@ export default function Order() {
       return;
     }
 
-    // Subscribe to real orders from same restaurant and area
-    const q = query(
-      collection(db, 'orders'),
-      where('restaurantId', '==', selectedRestaurant.id),
-      where('status', 'in', ['pending', 'confirmed', 'cooking', 'ready', 'paid'])
-    );
-
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      let foundCandidate: any = null;
-      let minTimeDiff = Infinity;
-
-      snapshot.forEach((docSnap) => {
-        const data = docSnap.data();
-        const orderTime = data.createdAt?.toDate 
-          ? data.createdAt.toDate().getTime() 
-          : (typeof data.createdAt === 'number' ? data.createdAt : new Date(data.createdAt).getTime());
-        
-        if (isNaN(orderTime)) return;
-
-        const now = Date.now();
-        const diffMs = now - orderTime;
-        const diffMins = diffMs / 1000 / 60;
-
-        if (diffMins < 5 && diffMins >= 0) {
-          const isOwn = !!(user?.uid && (data.userId === user.uid || data.customerId === user.uid));
-          // Batch countdown only appears if the order was placed by someone else
-          if (isOwn) return;
-
-          const orderLat = data.location?.lat;
-          const orderLng = data.location?.lng;
-          const userLat = effectiveDeliveryLocation?.lat || profile?.location?.lat;
-          const userLng = effectiveDeliveryLocation?.lng || profile?.location?.lng;
-          const restLat = selectedRestaurant?.lat;
-          const restLng = selectedRestaurant?.lng;
-
-          let isMatch = false;
-          if (orderLat && orderLng && userLat && userLng) {
-            const dist = getDistance(userLat, userLng, orderLat, orderLng);
-            // 2.5km or less away from delivery location
-            if (dist <= 2.5) {
-              isMatch = true;
-            } else if (restLat && restLng) {
-              // Or heading in the same general direction from the restaurant
-              const v1x = orderLat - restLat;
-              const v1y = orderLng - restLng;
-              const v2x = userLat - restLat;
-              const v2y = userLng - restLng;
-              const mag1 = Math.sqrt(v1x * v1x + v1y * v1y);
-              const mag2 = Math.sqrt(v2x * v2x + v2y * v2y);
-              if (mag1 > 0 && mag2 > 0) {
-                const cosAngle = (v1x * v2x + v1y * v2y) / (mag1 * mag2);
-                if (cosAngle >= 0.5 && dist <= 5.0) {
-                  isMatch = true;
-                }
-              }
-            }
-          }
-
-          if (isMatch) {
-            if (diffMs < minTimeDiff) {
-              minTimeDiff = diffMs;
-              foundCandidate = { ...data, id: docSnap.id, orderTimestamp: orderTime, isOwnOrder: false };
-            }
-          }
-        }
-      });
-
-      if (foundCandidate) {
-        setCandidateOrder(prev => {
-          if (prev?.id === foundCandidate.id && prev?.orderTimestamp === foundCandidate.orderTimestamp) {
-            return prev;
-          }
-          return foundCandidate;
+    let cancelled = false;
+    const pollBatchCandidate = async () => {
+      try {
+        const userLat = effectiveDeliveryLocation?.lat || profile?.location?.lat || 0;
+        const userLng = effectiveDeliveryLocation?.lng || profile?.location?.lng || 0;
+        const restLat = selectedRestaurant?.lat || 0;
+        const restLng = selectedRestaurant?.lng || 0;
+        const params = new URLSearchParams({
+          restaurantId: selectedRestaurant.id,
+          lat: String(userLat),
+          lng: String(userLng),
+          restLat: String(restLat),
+          restLng: String(restLng),
         });
-        setIsSimulated(false);
-      } else {
-        setCandidateOrder(prev => (prev === null ? null : null));
-        setIsSimulated(false);
+        const res = await authFetch(`/api/orders/batch-candidate?${params.toString()}`);
+        if (!res.ok || cancelled) return;
+        const data = await res.json().catch(() => ({ candidate: null }));
+        if (cancelled) return;
+        const foundCandidate = data?.candidate || null;
+        if (foundCandidate) {
+          setCandidateOrder((prev: any) => {
+            if (prev?.id === foundCandidate.id && prev?.orderTimestamp === foundCandidate.orderTimestamp) {
+              return prev;
+            }
+            return foundCandidate;
+          });
+          setIsSimulated(false);
+        } else {
+          setCandidateOrder((prev: any) => (prev === null ? null : null));
+          setIsSimulated(false);
+        }
+      } catch {
+        // Ignore transient batch poll failures
       }
-    }, (err) => {
-      console.warn("Error subscribing to active orders:", err);
-    });
+    };
 
-    return () => unsubscribe();
+    pollBatchCandidate();
+    const interval = setInterval(pollBatchCandidate, 20000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
   }, [view, selectedRestaurant, effectiveDeliveryLocation?.lat, effectiveDeliveryLocation?.lng, profile?.location?.lat, profile?.location?.lng, user?.uid]);
 
   // Simulated fallback candidate trigger so developers/reviewers can test easily
@@ -2265,9 +2225,9 @@ export default function Order() {
     return filteredProducts.reduce((acc, p) => acc + (getSaleInfo(p).isOnSale ? 1 : 0), 0);
   }, [filteredProducts]);
 
-  const sortedMenuProducts = useMemo(() => {
-    if (filteredProducts.length <= 1) return filteredProducts;
-    const list = [...filteredProducts];
+  const sortMenuProductList = (items: FoodProduct[], sortMode: typeof menuSortOption): FoodProduct[] => {
+    if (items.length <= 1) return items;
+    const list = [...items];
 
     const compareFeatured = (a: FoodProduct, b: FoodProduct) => {
       const orderDiff = (a.order ?? 0) - (b.order ?? 0);
@@ -2275,11 +2235,11 @@ export default function Order() {
       return (a.name || '').localeCompare(b.name || '');
     };
 
-    if (menuSortOption === 'featured') {
+    if (sortMode === 'featured') {
       return list.sort(compareFeatured);
     }
 
-    if (menuSortOption === 'price_desc') {
+    if (sortMode === 'price_desc') {
       return list.sort((a, b) => {
         const diff = getEffectiveMenuSortPrice(b) - getEffectiveMenuSortPrice(a);
         if (Math.abs(diff) > 0.001) return diff;
@@ -2287,7 +2247,7 @@ export default function Order() {
       });
     }
 
-    if (menuSortOption === 'deals_first') {
+    if (sortMode === 'deals_first') {
       return list.sort((a, b) => {
         const aOnSale = getSaleInfo(a).isOnSale ? 1 : 0;
         const bOnSale = getSaleInfo(b).isOnSale ? 1 : 0;
@@ -2298,12 +2258,15 @@ export default function Order() {
       });
     }
 
-    // Default: 'price_asc' (cheapest to most expensive using effective checkout price)
     return list.sort((a, b) => {
       const diff = getEffectiveMenuSortPrice(a) - getEffectiveMenuSortPrice(b);
       if (Math.abs(diff) > 0.001) return diff;
       return compareFeatured(a, b);
     });
+  };
+
+  const sortedMenuProducts = useMemo(() => {
+    return sortMenuProductList(filteredProducts, menuSortOption);
   }, [filteredProducts, menuSortOption]);
 
   const isSelectedRestaurantProductsLoaded = useMemo(() => {
@@ -2406,6 +2369,10 @@ export default function Order() {
     }, []);
   }, [products, restaurants, selectedCuisine, searchQuery, activeCuisines, isAdultLocked]);
 
+  const searchDealsCount = useMemo(() => {
+    return filteredAllProducts.reduce((acc, p) => acc + (getSaleInfo(p).isOnSale ? 1 : 0), 0);
+  }, [filteredAllProducts]);
+
   const groupedProducts = useMemo(() => {
     const groups: { mains: FoodProduct[]; sides: FoodProduct[]; drinks: FoodProduct[]; desserts: FoodProduct[] } = {
       mains: [],
@@ -2427,8 +2394,13 @@ export default function Order() {
       }
     });
 
-    return groups;
-  }, [filteredAllProducts]);
+    return {
+      mains: sortMenuProductList(groups.mains, menuSortOption),
+      sides: sortMenuProductList(groups.sides, menuSortOption),
+      drinks: sortMenuProductList(groups.drinks, menuSortOption),
+      desserts: sortMenuProductList(groups.desserts, menuSortOption),
+    };
+  }, [filteredAllProducts, menuSortOption]);
 
   const filteredRestaurants = useMemo(() => {
     const userEmail = (user?.email || profile?.email || '').trim().toLowerCase();
@@ -3313,13 +3285,13 @@ export default function Order() {
 
       const docRef = await addDoc(collection(db, 'orders'), orderData);
       if (isOrderBatchedNow && candidateOrder?.id && !String(candidateOrder.id).startsWith('sim-') && (!candidateOrder.batchId || candidateOrder.is_batched !== true)) {
-        updateDoc(doc(db, 'orders', candidateOrder.id), {
-          batchId: resolvedBatchId,
-          is_batched: true,
-          isFirstInBatch: true,
-          batchAddedOrder: false,
-          batchStatus: candidateOrder.batchStatus || 'pending',
-          batchCreatedAt: candidateOrder.batchCreatedAt || candidateOrder.createdAt || now,
+        authFetch('/api/orders/link-batch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            anchorOrderId: candidateOrder.id,
+            resolvedBatchId,
+          }),
         }).catch(() => {});
       }
       // Await push dispatch (with keepalive + retries) so the WebView/navigation doesn't abort it
@@ -3349,7 +3321,7 @@ export default function Order() {
         throw error;
       }
       console.error('Order failed:', error);
-      alert('Failed to place order.');
+      appToast('Failed to place order.');
     } finally {
       setLoading(false);
     }
@@ -3723,13 +3695,13 @@ export default function Order() {
       if (!isPickupValue && isBatchActiveValue && candidateOrderValue?.id && !String(candidateOrderValue.id).startsWith('sim-')) {
         const resolvedAnchorBatchId = candidateOrderValue.batchId || candidateOrderValue.id;
         if (!candidateOrderValue.batchId || candidateOrderValue.is_batched !== true) {
-          updateDoc(doc(db, 'orders', candidateOrderValue.id), {
-            batchId: resolvedAnchorBatchId,
-            is_batched: true,
-            isFirstInBatch: true,
-            batchAddedOrder: false,
-            batchStatus: candidateOrderValue.batchStatus || 'pending',
-            batchCreatedAt: candidateOrderValue.batchCreatedAt || candidateOrderValue.createdAt || now,
+          authFetch('/api/orders/link-batch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              anchorOrderId: candidateOrderValue.id,
+              resolvedBatchId: resolvedAnchorBatchId,
+            }),
           }).catch(() => {});
         }
       }
@@ -5606,6 +5578,94 @@ export default function Order() {
                               <h4 className="text-xs font-black text-primary uppercase tracking-widest flex items-center gap-2">
                                 <Utensils size={14} className="animate-pulse" /> Matching Dishes for "{searchQuery || selectedCuisine}"
                               </h4>
+                            </div>
+                          )}
+                          {filteredAllProducts.length > 0 && (
+                            <div
+                              className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white/5 border border-white/10 rounded-2xl p-3 sm:px-4 sm:py-2.5"
+                              aria-label="Global dish search price sort options"
+                            >
+                              <div className="flex items-center gap-2 text-xs text-white/60 font-medium whitespace-nowrap">
+                                <Sliders size={14} className="text-primary shrink-0" />
+                                <span className="font-mono tabular-nums text-white/85 font-semibold">
+                                  {filteredAllProducts.length} {filteredAllProducts.length === 1 ? 'Dish' : 'Dishes'}
+                                </span>
+                                <span aria-hidden="true" className="text-white/25">·</span>
+                                <span className="truncate">
+                                  {menuSortOption === 'price_asc'
+                                    ? 'Cheapest to most expensive'
+                                    : menuSortOption === 'price_desc'
+                                    ? 'Most expensive to cheapest'
+                                    : menuSortOption === 'deals_first'
+                                    ? searchDealsCount > 0
+                                      ? `${searchDealsCount} on sale first`
+                                      : '0 on sale · sorted low to high'
+                                    : 'Featured kitchen order'}
+                                </span>
+                              </div>
+                              <div
+                                role="group"
+                                aria-label="Sort search dishes"
+                                className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5 sm:pb-0"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => setMenuSortOption('price_asc')}
+                                  className={cn(
+                                    "min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-bold transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
+                                    menuSortOption === 'price_asc'
+                                      ? "bg-primary text-white shadow-sm"
+                                      : "text-white/70 hover:text-white hover:bg-white/10"
+                                  )}
+                                >
+                                  <ArrowUp size={13} className="shrink-0" />
+                                  <span>Price: Low to High</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setMenuSortOption('price_desc')}
+                                  className={cn(
+                                    "min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-bold transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
+                                    menuSortOption === 'price_desc'
+                                      ? "bg-primary text-white shadow-sm"
+                                      : "text-white/70 hover:text-white hover:bg-white/10"
+                                  )}
+                                >
+                                  <ArrowDown size={13} className="shrink-0" />
+                                  <span>Price: High to Low</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setMenuSortOption('featured')}
+                                  className={cn(
+                                    "min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-bold transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
+                                    menuSortOption === 'featured'
+                                      ? "bg-primary text-white shadow-sm"
+                                      : "text-white/70 hover:text-white hover:bg-white/10"
+                                  )}
+                                >
+                                  <Star size={13} className="shrink-0" />
+                                  <span>Featured</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setMenuSortOption('deals_first')}
+                                  className={cn(
+                                    "min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-bold transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
+                                    menuSortOption === 'deals_first'
+                                      ? "bg-primary text-white shadow-sm"
+                                      : "text-white/70 hover:text-white hover:bg-white/10"
+                                  )}
+                                >
+                                  <Tag size={13} className="shrink-0" />
+                                  <span>
+                                    On Sale First
+                                    {searchDealsCount > 0 ? (
+                                      <span className="ml-1 font-mono tabular-nums opacity-85">({searchDealsCount})</span>
+                                    ) : null}
+                                  </span>
+                                </button>
+                              </div>
                             </div>
                           )}
                           {/* Mains category */}
@@ -8768,7 +8828,7 @@ export default function Order() {
                     navigate(`/track?orderId=${postOrderModal.id}`);
                   } catch (err) {
                     console.error("Error saving special instructions:", err);
-                    alert("Failed to update special instructions.");
+                    appToast("Failed to update special instructions.");
                   } finally {
                     setIsSavingPostOrderNotes(false);
                   }

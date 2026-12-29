@@ -19,6 +19,8 @@ import imageCompression from 'browser-image-compression';
 import SarsTaxCompliancePanel from './SarsTaxCompliancePanel';
 import TransactionClarificationModal from './TransactionClarificationModal';
 import { DEFAULT_ADMIN_DRIVE_FOLDER_ID, DEFAULT_ADMIN_DRIVE_FOLDER_URL } from '../constants';
+import { authFetch } from '../utils/apiClient';
+import { appToast, appConfirm } from '../context/DialogContext';
 import { 
   FileSpreadsheet, Landmark, ExternalLink, RefreshCw, Plus, CheckCircle2, 
   AlertCircle, Upload, ShieldCheck, FileText, Calendar, DollarSign, Image, 
@@ -101,9 +103,9 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
   const fetchReminderData = async () => {
     try {
       const [resStatus, resSet, resLogs] = await Promise.all([
-        fetch('/api/accounting/month-end-status'),
-        fetch('/api/accounting/reminder-settings'),
-        fetch('/api/accounting/reminder-logs')
+        authFetch('/api/accounting/month-end-status'),
+        authFetch('/api/accounting/reminder-settings'),
+        authFetch('/api/accounting/reminder-logs')
       ]);
 
       if (resStatus.ok) {
@@ -126,7 +128,7 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
   const handleTriggerReminderEmail = async () => {
     setIsTriggeringReminder(true);
     try {
-      const res = await fetch('/api/accounting/trigger-statement-reminder', {
+      const res = await authFetch('/api/accounting/trigger-statement-reminder', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -139,11 +141,11 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
       if (res.ok) {
         const data = await res.json();
         playReminderAudioRing();
-        alert(`🚨 Bank Statement Reminder Email dispatched successfully to ${reminderSettings.recipientEmail || '236lack@gmail.com'}! Audio alert triggered.`);
+        appToast(`🚨 Bank Statement Reminder Email dispatched successfully to ${reminderSettings.recipientEmail || '236lack@gmail.com'}! Audio alert triggered.`);
         fetchReminderData();
       }
     } catch (err: any) {
-      alert(`Failed to trigger reminder email: ${err?.message || err}`);
+      appToast(`Failed to trigger reminder email: ${err?.message || err}`);
     } finally {
       setIsTriggeringReminder(false);
     }
@@ -153,18 +155,18 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
   const handleSaveReminderSettings = async () => {
     setIsSavingReminderSettings(true);
     try {
-      const res = await fetch('/api/accounting/reminder-settings', {
+      const res = await authFetch('/api/accounting/reminder-settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(reminderSettings)
       });
 
       if (res.ok) {
-        alert('Month-end reminder configuration saved successfully!');
+        appToast('Month-end reminder configuration saved successfully!');
         fetchReminderData();
       }
     } catch (err: any) {
-      alert(`Failed to update reminder settings: ${err?.message || err}`);
+      appToast(`Failed to update reminder settings: ${err?.message || err}`);
     } finally {
       setIsSavingReminderSettings(false);
     }
@@ -241,7 +243,7 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
 
   const refreshDriveExportRegistry = async () => {
     try {
-      const res = await fetch('/api/accounting/drive-exports');
+      const res = await authFetch('/api/accounting/drive-exports');
       const data = await res.json();
       const exportList = data && Array.isArray(data.exports) ? data.exports : [];
       setFiscalMonths(prev => prev.map(m => {
@@ -370,9 +372,9 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
     setIsLoadingRecords(true);
     try {
       const [resExp, resPay, resBank] = await Promise.all([
-        fetch('/api/accounting/expenses'),
-        fetch('/api/accounting/payrolls'),
-        fetch('/api/accounting/bank-statements')
+        authFetch('/api/accounting/expenses'),
+        authFetch('/api/accounting/payrolls'),
+        authFetch('/api/accounting/bank-statements')
       ]);
 
       if (resExp.ok) setExpenses(await resExp.json());
@@ -540,7 +542,7 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
       );
 
       // 2. Transmit to server to log export and register in Drive exports registry
-      await fetch('/api/accounting/month-end-drive-export', {
+      await authFetch('/api/accounting/month-end-drive-export', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -583,7 +585,7 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
   const handleConfirmResetDriveExports = async () => {
     setIsResettingExports(true);
     try {
-      const res = await fetch('/api/accounting/reset-drive-exports', { method: 'POST' });
+      const res = await authFetch('/api/accounting/reset-drive-exports', { method: 'POST' });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         throw new Error(err.error || 'Failed to reset Drive export registry');
@@ -645,7 +647,7 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
 
     setIsSubmittingExpense(true);
     try {
-      const res = await fetch('/api/accounting/expenses', {
+      const res = await authFetch('/api/accounting/expenses', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -657,7 +659,7 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
       });
 
       if (res.ok) {
-        alert('Expense recorded successfully in accounting books!');
+        appToast('Expense recorded successfully in accounting books!');
         setExpenseForm({
           category: 'cloud_run',
           vendor: 'Google Cloud Run / GCP',
@@ -672,7 +674,7 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
         fetchRecords();
       }
     } catch (err) {
-      alert('Failed to log expense.');
+      appToast('Failed to log expense.');
     } finally {
       setIsSubmittingExpense(false);
     }
@@ -855,7 +857,7 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
       reader.onload = async (event) => {
         const base64Data = event.target?.result as string;
         try {
-          const res = await fetch('/api/accounting/parse-statement-file', {
+          const res = await authFetch('/api/accounting/parse-statement-file', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -931,7 +933,7 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
     if (parsedBankTxs.length === 0) return;
     setIsSavingBankScan(true);
     try {
-      const res = await fetch('/api/accounting/bank-statements', {
+      const res = await authFetch('/api/accounting/bank-statements', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ 
@@ -959,16 +961,16 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
           message += `✅ RECONCILIATION VERIFIED: Exactly 0.00 ZAR discrepancy threshold met!`;
         }
 
-        alert(message);
+        appToast(message);
         setRawBankStatementText('');
         setParsedBankTxs([]);
         fetchRecords();
       } else {
         const err = await res.json();
-        alert(`Error importing statements: ${err.error || 'Server error'}`);
+        appToast(`Error importing statements: ${err.error || 'Server error'}`);
       }
     } catch (err) {
-      alert('Failed to save bank statement transactions.');
+      appToast('Failed to save bank statement transactions.');
     } finally {
       setIsSavingBankScan(false);
     }
@@ -976,9 +978,14 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
 
   // Reset & Clear Accounting Section & Financial Overview (Past 5 Days)
   const handleResetBankLedger = async () => {
-    if (!window.confirm("Are you sure you want to clear EVERYTHING in the accounting section and financial overview recorded in the past 5 days? This will wipe expenses, payrolls, bank statement ledgers, and recent orders to give you a 100% clean slate.")) return;
+    const confirmed = await appConfirm({
+      title: 'Clear 5-Day Accounting Records',
+      message: "Are you sure you want to clear EVERYTHING in the accounting section and financial overview recorded in the past 5 days? This will wipe expenses, payrolls, bank statement ledgers, and recent orders to give you a 100% clean slate.",
+      destructive: true,
+    });
+    if (!confirmed) return;
     try {
-      const res = await fetch('/api/accounting/reset-bank-ledger', { method: 'POST' });
+      const res = await authFetch('/api/accounting/reset-bank-ledger', { method: 'POST' });
       if (res.ok) {
         setExpenses([]);
         setPayrolls([]);
@@ -988,18 +995,18 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
         setStartingCashInput('0.00');
         setActualClosingBalanceInput('0.00');
         fetchRecords();
-        alert('All financial overview records, expenses, payrolls, and bank statement ledger entries from the past 5 days have been cleared completely! You now have a pristine slate.');
+        appToast('All financial overview records, expenses, payrolls, and bank statement ledger entries from the past 5 days have been cleared completely! You now have a pristine slate.');
       } else {
-        alert('Failed to clear accounting records.');
+        appToast('Failed to clear accounting records.');
       }
     } catch (e) {
-      alert('Error clearing accounting records.');
+      appToast('Error clearing accounting records.');
     }
   };
   const handleSendErpTest = async () => {
     setIsSendingErpTest(true);
     try {
-      const res = await fetch('/api/erp/payroll', {
+      const res = await authFetch('/api/erp/payroll', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1019,11 +1026,11 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
       });
 
       if (res.ok) {
-        alert(`ERP Payroll Payment received and logged! Staff salary for ${erpTestForm.employeeName} recorded into General Ledger and PAYE/UIF tax registers.`);
+        appToast(`ERP Payroll Payment received and logged! Staff salary for ${erpTestForm.employeeName} recorded into General Ledger and PAYE/UIF tax registers.`);
         fetchRecords();
       }
     } catch (err) {
-      alert('ERP simulation failed.');
+      appToast('ERP simulation failed.');
     } finally {
       setIsSendingErpTest(false);
     }
@@ -1049,7 +1056,7 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
         notes: "Bookkeeping verified and reconciled via Capitec H2H statement match (Live Paystack Gateway only)."
       };
 
-      const res = await fetch('/api/erp/financial-summary', {
+      const res = await authFetch('/api/erp/financial-summary', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
@@ -1058,10 +1065,10 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
       if (res.ok) {
         const data = await res.json();
         setFinancialSummaryRes(data);
-        alert('Monthly Financial Summary transmitted to ERP Engine successfully!');
+        appToast('Monthly Financial Summary transmitted to ERP Engine successfully!');
       }
     } catch (err: any) {
-      alert(`Transmission failed: ${err?.message || err}`);
+      appToast(`Transmission failed: ${err?.message || err}`);
     } finally {
       setIsSendingFinancialSummary(false);
     }
@@ -1097,7 +1104,7 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
         ]
       };
 
-      const res = await fetch('/api/erp/crave-webhook', {
+      const res = await authFetch('/api/erp/crave-webhook', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
@@ -1106,10 +1113,10 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
       if (res.ok) {
         const data = await res.json();
         setDriverWebhookRes(data);
-        alert('Driver Settlement Webhook transmitted to ERP Engine successfully!');
+        appToast('Driver Settlement Webhook transmitted to ERP Engine successfully!');
       }
     } catch (err: any) {
-      alert(`Transmission failed: ${err?.message || err}`);
+      appToast(`Transmission failed: ${err?.message || err}`);
     } finally {
       setIsSendingDriverWebhook(false);
     }
@@ -1203,7 +1210,7 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
         };
       });
 
-      const res = await fetch('/api/erp/accounting-sync', {
+      const res = await authFetch('/api/erp/accounting-sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1217,10 +1224,10 @@ export default function AccountingDashboard({ orders, customers = [], driverHqs 
         setErpSyncNotice('Accounting ledger and Paystack pipeline synced to ERP successfully!');
         setTimeout(() => setErpSyncNotice(null), 5000);
       } else {
-        alert('ERP Sync returned an error.');
+        appToast('ERP Sync returned an error.');
       }
     } catch (e: any) {
-      alert(`ERP Sync error: ${e?.message || e}`);
+      appToast(`ERP Sync error: ${e?.message || e}`);
     } finally {
       setIsSyncingErp(false);
     }
