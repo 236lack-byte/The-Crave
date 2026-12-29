@@ -1,5 +1,7 @@
 // Service Worker for The Crave PWA & Expo Wrapper
 const CACHE_NAME = 'the-crave-v3';
+const IMAGE_CACHE_NAME = 'the-crave-images-v1';
+const MAX_CACHED_IMAGES = 180;
 const STATIC_ASSETS = [
   '/manifest.json',
   '/pwa-192x192.png',
@@ -21,7 +23,7 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) => {
       return Promise.all(
-        keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))
+        keys.filter((key) => key !== CACHE_NAME && key !== IMAGE_CACHE_NAME).map((key) => caches.delete(key))
       );
     }).then(() => self.clients.claim())
   );
@@ -30,6 +32,40 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
+
+  // Cache Firebase Storage photos locally on the device. Image URLs are immutable
+  // after upload, so a cache-first response avoids repeat Storage downloads.
+  const firebaseImageHost = [
+    'firebasestorage.googleapis.com',
+    'storage.googleapis.com',
+    'firebasestorage.app',
+  ].includes(url.hostname);
+  if (event.request.destination === 'image' && firebaseImageHost) {
+    event.respondWith((async () => {
+      const cache = await caches.open(IMAGE_CACHE_NAME);
+      const cachedResponse = await cache.match(event.request);
+      if (cachedResponse) return cachedResponse;
+
+      const response = await fetch(event.request);
+      if (response.ok || response.type === 'opaque') {
+        event.waitUntil((async () => {
+          try {
+            await cache.put(event.request, response.clone());
+            const requests = await cache.keys();
+            const excess = requests.length - MAX_CACHED_IMAGES;
+            if (excess > 0) {
+              await Promise.all(requests.slice(0, excess).map((request) => cache.delete(request)));
+            }
+          } catch {
+            // A full or unavailable device cache must not block image display.
+          }
+        })());
+      }
+      return response;
+    })());
+    return;
+  }
+
 
   // Skip API, Firebase, dev server, and third-party origins
   if (
