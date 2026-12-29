@@ -77,20 +77,9 @@ if (typeof window !== 'undefined') {
     }
   });
 
-  // Clean up any corrupted or stale Firestore IndexedDB persistence databases from previous sessions
-  try {
-    if (window.indexedDB && typeof window.indexedDB.databases === 'function') {
-      window.indexedDB.databases().then((dbs) => {
-        dbs.forEach((dbInfo) => {
-          if (dbInfo.name && dbInfo.name.includes('firestore')) {
-            try {
-              window.indexedDB.deleteDatabase(dbInfo.name);
-            } catch {}
-          }
-        });
-      }).catch(() => {});
-    }
-  } catch {}
+  // Do not delete Firestore's IndexedDB databases during startup.
+  // Firestore owns these databases; clearing them on every launch defeats caching
+  // and can cause avoidable full catalogue reloads.
 }
 
 const app = initializeApp(firebaseConfig);
