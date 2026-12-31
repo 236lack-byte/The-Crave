@@ -94,6 +94,7 @@ const isPublicGetDoc = (colPathSegments: string[], docId: string): boolean => {
   if (colPathSegments.length !== 1) return false;
   const col = colPathSegments[0];
   if (PUBLIC_CATALOG_COLLECTIONS.has(col)) return true;
+  if (col === "push_routes") return true;
   if (col === "settings" && docId === "business") return true;
   if (col === "test" && docId === "connection") return true;
   return false;
@@ -570,13 +571,21 @@ export const verifySignedInCaller = async (
           isInHouseDriver = Boolean(uData.isInHouseDriver);
         }
         if (!isOwnerEmail && role === "customer" && email) {
+          let authData: Record<string, any> | null = null;
           const authSnap = await dbInstance.collection("authorized_users").doc(email).get();
           if (authSnap && authSnap.exists) {
-            const aData = authSnap.data() || {};
-            if (aData.role) role = String(aData.role).toLowerCase();
-            if (!restaurantId && aData.restaurantId) restaurantId = String(aData.restaurantId);
-            if (!driverHqId && aData.driverHqId) driverHqId = String(aData.driverHqId);
-            if (!contractorId && aData.contractorId) contractorId = String(aData.contractorId);
+            authData = authSnap.data() || {};
+          } else {
+            const qAuth = await dbInstance.collection("authorized_users").where("email", "==", email).limit(1).get();
+            if (qAuth && !qAuth.empty) {
+              authData = qAuth.docs[0].data() || {};
+            }
+          }
+          if (authData) {
+            if (authData.role) role = String(authData.role).toLowerCase();
+            if (!restaurantId && authData.restaurantId) restaurantId = String(authData.restaurantId);
+            if (!driverHqId && authData.driverHqId) driverHqId = String(authData.driverHqId);
+            if (!contractorId && authData.contractorId) contractorId = String(authData.contractorId);
           }
         }
       } catch (err) {

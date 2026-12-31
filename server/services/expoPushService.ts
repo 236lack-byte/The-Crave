@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import { getDb, getFieldValue } from "../firebaseBackend.js";
 
 export const EXPO_TOKEN_REGEX = /^(ExponentPushToken|ExpoPushToken)\[[^\]]+\]$/;
@@ -7,6 +8,286 @@ export const isValidExpoPushToken = (token: unknown): token is string => {
 };
 
 export const ADMIN_PUSH_ROLES = ["admin", "admin_senior", "admin_junior", "owner"] as const;
+export const STAFF_ROUTE_ROLES = ["admin", "admin_senior", "admin_junior", "owner", "accountant"] as const;
+
+export const hashPushEmail = (email?: unknown): string => {
+  if (typeof email !== "string") return "";
+  const normalized = email.trim().toLowerCase();
+  if (!normalized || !normalized.includes("@")) return "";
+  return crypto.createHash("sha256").update(normalized).digest("hex");
+};
+
+export const pushRouteTokenKey = (token: string): string => {
+  return `t_${crypto.createHash("sha256").update(token.trim()).digest("hex").slice(0, 24)}`;
+};
+
+export type PushRouteType = "user" | "email_hash" | "restaurant" | "role" | "driver_live";
+
+export const buildPushRouteDocId = (
+  routeType: PushRouteType,
+  key: string
+): string => {
+  const cleanKey = key.trim();
+  if (routeType === "user") return `uid_${cleanKey}`;
+  if (routeType === "email_hash") return `em_${cleanKey}`;
+  if (routeType === "restaurant") return `rest_${cleanKey}`;
+  if (routeType === "driver_live") return `drv_${cleanKey}`;
+  return `role_${cleanKey}`;
+};
+
+const memoryPushRoutes = new Map<string, Set<string>>();
+// Tracks live GPS-active token for drv_<driverId>: string = active token, null = explicitly offline/cleared
+const memoryDriverLiveState = new Map<string, string | null>();
+
+const addMemoryRouteToken = (routeId: string, token: string) => {
+  const clean = token.trim();
+  if (!routeId || !isValidExpoPushToken(clean)) return;
+  const existing = memoryPushRoutes.get(routeId) || new Set<string>();
+  existing.add(clean);
+  memoryPushRoutes.set(routeId, existing);
+};
+
+const removeMemoryRouteToken = (routeId: string, token: string) => {
+  const clean = token.trim();
+  const existing = memoryPushRoutes.get(routeId);
+  if (!existing) return;
+  existing.delete(clean);
+  if (existing.size === 0) {
+    memoryPushRoutes.delete(routeId);
+  }
+};
+
+export async function upsertPushRouteToken(params: {
+  routeType: PushRouteType;
+  key: string;
+  token: string;
+  ownerUid?: string | null;
+  emailHash?: string | null;
+  restaurantId?: string | null;
+  role?: string | null;
+  driverId?: string | null;
+  experienceId?: string | null;
+  exclusive?: boolean;
+}): Promise<boolean> {
+  const db = getDb();
+  const cleanKey = params.key.trim();
+  const cleanToken = params.token.trim();
+  if (!cleanKey || !isValidExpoPushToken(cleanToken)) return false;
+
+  const routeId = buildPushRouteDocId(params.routeType, cleanKey);
+  if (params.experienceId) {
+    expoTokenProjectCache.set(cleanToken, params.experienceId);
+  }
+  if (params.routeType === "driver_live" || params.exclusive) {
+    memoryPushRoutes.set(routeId, new Set([cleanToken]));
+    if (params.routeType === "driver_live") {
+      memoryDriverLiveState.set(routeId, cleanToken);
+    }
+  } else {
+    addMemoryRouteToken(routeId, cleanToken);
+  }
+
+  if (!db) return false;
+
+  const nowIso = new Date().toISOString();
+  const tokenMapKey = pushRouteTokenKey(cleanToken);
+
+  try {
+    const docRef = db.collection("push_routes").doc(routeId);
+    let prevMap: Record<string, any> = {};
+    if (!params.exclusive) {
+      const snap = await docRef.get();
+      const existing = snap.exists ? snap.data() || {} : {};
+      if (existing.tokensByKey && typeof existing.tokensByKey === "object" && !Array.isArray(existing.tokensByKey)) {
+        prevMap = { ...existing.tokensByKey };
+      }
+    }
+
+    prevMap[tokenMapKey] = {
+      token: cleanToken,
+      ...(params.ownerUid ? { uid: params.ownerUid } : {}),
+      ...(params.emailHash ? { emailHash: params.emailHash } : {}),
+      ...(params.experienceId ? { experienceId: params.experienceId } : {}),
+      updatedAt: nowIso
+    };
+
+    const sortedEntries = Object.entries(prevMap)
+      .filter(([, entry]: [string, any]) => isValidExpoPushToken(entry?.token))
+      .sort((a: [string, any], b: [string, any]) =>
+        String(b[1]?.updatedAt || "").localeCompare(String(a[1]?.updatedAt || ""))
+      )
+      .slice(0, 45);
+
+    const nextMap: Record<string, any> = {};
+    const nextTokensSet = new Set<string>();
+    for (const [k, entry] of sortedEntries) {
+      nextMap[k] = entry;
+      nextTokensSet.add(String((entry as any).token).trim());
+    }
+
+    const payload: Record<string, any> = {
+      routeType: params.routeType,
+      tokens: Array.from(nextTokensSet),
+      tokensByKey: nextMap,
+      updatedAt: nowIso
+    };
+    if (params.ownerUid) payload.ownerUid = params.ownerUid;
+    if (params.emailHash) payload.emailHash = params.emailHash;
+    if (params.restaurantId) payload.restaurantId = params.restaurantId;
+    if (params.role) payload.role = params.role;
+    if (params.driverId) payload.driverId = params.driverId;
+
+    await docRef.set(payload);
+    return true;
+  } catch (err: any) {
+    console.warn(`[PushRoute] Upsert failed for ${routeId}:`, err?.message || err);
+    return false;
+  }
+}
+
+export async function clearDriverLivePushRoute(driverId: string, ownerUid?: string | null): Promise<boolean> {
+  const cleanDriverId = driverId.trim();
+  if (!cleanDriverId) return false;
+  const routeId = buildPushRouteDocId("driver_live", cleanDriverId);
+  memoryPushRoutes.delete(routeId);
+  memoryDriverLiveState.set(routeId, null);
+
+  const db = getDb();
+  if (!db) return false;
+  try {
+    const payload: Record<string, any> = {
+      routeType: "driver_live",
+      driverId: cleanDriverId,
+      tokens: [],
+      tokensByKey: {},
+      updatedAt: new Date().toISOString()
+    };
+    if (ownerUid) payload.ownerUid = ownerUid;
+    await db.collection("push_routes").doc(routeId).set(payload);
+    return true;
+  } catch (err: any) {
+    console.warn(`[PushRoute] Clear driver_live failed for ${routeId}:`, err?.message || err);
+    return false;
+  }
+}
+
+export async function removePushRouteToken(params: {
+  routeType: PushRouteType;
+  key: string;
+  token: string;
+  ownerUid?: string | null;
+  emailHash?: string | null;
+  restaurantId?: string | null;
+  role?: string | null;
+  driverId?: string | null;
+}): Promise<boolean> {
+  const db = getDb();
+  const cleanKey = params.key.trim();
+  const cleanToken = params.token.trim();
+  if (!cleanKey || !isValidExpoPushToken(cleanToken)) return false;
+
+  const routeId = buildPushRouteDocId(params.routeType, cleanKey);
+  removeMemoryRouteToken(routeId, cleanToken);
+  if (params.routeType === "driver_live" && memoryDriverLiveState.get(routeId) === cleanToken) {
+    memoryDriverLiveState.set(routeId, null);
+  }
+  if (!db) return false;
+
+  const nowIso = new Date().toISOString();
+  const tokenMapKey = pushRouteTokenKey(cleanToken);
+
+  try {
+    const docRef = db.collection("push_routes").doc(routeId);
+    const snap = await docRef.get();
+    if (!snap.exists) return true;
+    const existing = snap.data() || {};
+    const prevMap =
+      existing.tokensByKey && typeof existing.tokensByKey === "object" && !Array.isArray(existing.tokensByKey)
+        ? { ...existing.tokensByKey }
+        : {};
+
+    delete prevMap[tokenMapKey];
+    const nextMap: Record<string, any> = {};
+    const nextTokensSet = new Set<string>();
+    for (const [k, entry] of Object.entries(prevMap)) {
+      const tok = typeof (entry as any)?.token === "string" ? (entry as any).token.trim() : "";
+      if (!tok || tok === cleanToken || !isValidExpoPushToken(tok)) continue;
+      nextMap[k] = entry;
+      nextTokensSet.add(tok);
+    }
+
+    const resolvedOwnerUid = params.ownerUid || existing.ownerUid || null;
+    const resolvedEmailHash = params.emailHash || existing.emailHash || null;
+    const resolvedRestaurantId = params.restaurantId || existing.restaurantId || null;
+    const resolvedRole = params.role || existing.role || null;
+    const resolvedDriverId = params.driverId || existing.driverId || null;
+
+    const payload: Record<string, any> = {
+      routeType: params.routeType,
+      tokens: Array.from(nextTokensSet),
+      tokensByKey: nextMap,
+      updatedAt: nowIso
+    };
+    if (resolvedOwnerUid) payload.ownerUid = resolvedOwnerUid;
+    if (resolvedEmailHash) payload.emailHash = resolvedEmailHash;
+    if (resolvedRestaurantId) payload.restaurantId = resolvedRestaurantId;
+    if (resolvedRole) payload.role = resolvedRole;
+    if (resolvedDriverId) payload.driverId = resolvedDriverId;
+
+    await docRef.set(payload);
+    return true;
+  } catch (err: any) {
+    console.warn(`[PushRoute] Remove failed for ${routeId}:`, err?.message || err);
+    return false;
+  }
+}
+
+export async function readPushRouteTokens(routeId: string): Promise<string[]> {
+  const db = getDb();
+  if (!routeId) return [];
+
+  if (routeId.startsWith("drv_") && memoryDriverLiveState.has(routeId)) {
+    const liveToken = memoryDriverLiveState.get(routeId);
+    if (liveToken === null) return [];
+    if (isValidExpoPushToken(liveToken)) return [liveToken];
+  }
+
+  const tokens = new Set<string>();
+  const addToken = (val: unknown) => {
+    if (isValidExpoPushToken(val)) tokens.add(val.trim());
+  };
+
+  const memTokens = memoryPushRoutes.get(routeId);
+  if (memTokens) {
+    memTokens.forEach(addToken);
+  }
+
+  if (db) {
+    try {
+      const snap = await db.collection("push_routes").doc(routeId).get();
+      if (snap.exists) {
+        const data = snap.data() || {};
+        if (Array.isArray(data.tokens)) {
+          data.tokens.forEach(addToken);
+        }
+        if (data.tokensByKey && typeof data.tokensByKey === "object" && !Array.isArray(data.tokensByKey)) {
+          Object.values(data.tokensByKey).forEach((entry: any) => {
+            addToken(entry?.token);
+            if (
+              isValidExpoPushToken(entry?.token) &&
+              typeof entry?.experienceId === "string" &&
+              entry.experienceId.trim() &&
+              !expoTokenProjectCache.has(entry.token.trim())
+            ) {
+              expoTokenProjectCache.set(entry.token.trim(), entry.experienceId.trim());
+            }
+          });
+        }
+      }
+    } catch {}
+  }
+  return Array.from(tokens);
+}
 
 export const isSystemOwnerEmailServer = (email?: unknown): boolean => {
   if (typeof email !== "string") return false;
@@ -42,6 +323,13 @@ export async function pruneUnregisteredExpoTokens(deadTokens: string[]) {
   console.log(`[Expo Push] Pruning ${uniqueDead.length} inactive/unregistered device token(s)...`);
   for (const deadToken of uniqueDead) {
     expoTokenProjectCache.delete(deadToken);
+    for (const [rId, set] of memoryPushRoutes.entries()) {
+      set.delete(deadToken);
+      if (set.size === 0) memoryPushRoutes.delete(rId);
+    }
+    for (const [drvId, liveTok] of memoryDriverLiveState.entries()) {
+      if (liveTok === deadToken) memoryDriverLiveState.set(drvId, null);
+    }
     try {
       await db.collection("push_tokens").doc(encodeURIComponent(deadToken)).delete();
     } catch {}
@@ -363,9 +651,14 @@ export async function collectUserExpoTokens(userId?: string, email?: string): Pr
     if (isValidExpoPushToken(val)) tokens.add(val.trim());
   };
 
-  if (userId) {
+  const cleanUid = typeof userId === "string" ? userId.trim() : "";
+  if (cleanUid) {
     try {
-      const uSnap = await db.collection("users").doc(userId).get();
+      const routeTokens = await readPushRouteTokens(buildPushRouteDocId("user", cleanUid));
+      routeTokens.forEach(addToken);
+    } catch {}
+    try {
+      const uSnap = await db.collection("users").doc(cleanUid).get();
       if (uSnap.exists) {
         const uData = uSnap.data() || {};
         addToken(uData.pushToken);
@@ -373,7 +666,7 @@ export async function collectUserExpoTokens(userId?: string, email?: string): Pr
       }
     } catch {}
     try {
-      const ptSnap = await db.collection("push_tokens").where("userId", "==", userId).get();
+      const ptSnap = await db.collection("push_tokens").where("userId", "==", cleanUid).get();
       ptSnap.forEach((docSnap: any) => {
         const d = docSnap.data();
         if (d?.loggedOutAt) return;
@@ -384,6 +677,13 @@ export async function collectUserExpoTokens(userId?: string, email?: string): Pr
 
   const cleanEmail = typeof email === "string" ? email.trim().toLowerCase() : "";
   if (cleanEmail) {
+    const emailHash = hashPushEmail(cleanEmail);
+    if (emailHash) {
+      try {
+        const routeTokens = await readPushRouteTokens(buildPushRouteDocId("email_hash", emailHash));
+        routeTokens.forEach(addToken);
+      } catch {}
+    }
     try {
       const uByEmailSnap = await db.collection("users").where("email", "==", cleanEmail).get();
       uByEmailSnap.forEach((docSnap: any) => {
@@ -395,6 +695,14 @@ export async function collectUserExpoTokens(userId?: string, email?: string): Pr
     try {
       const ptByEmailSnap = await db.collection("push_tokens").where("userEmail", "==", cleanEmail).get();
       ptByEmailSnap.forEach((docSnap: any) => {
+        const d = docSnap.data();
+        if (d?.loggedOutAt) return;
+        addToken(d?.pushToken);
+      });
+    } catch {}
+    try {
+      const ptByLowerSnap = await db.collection("push_tokens").where("userEmailLower", "==", cleanEmail).get();
+      ptByLowerSnap.forEach((docSnap: any) => {
         const d = docSnap.data();
         if (d?.loggedOutAt) return;
         addToken(d?.pushToken);
@@ -415,6 +723,15 @@ export async function collectAdminPushTokens(): Promise<string[]> {
   const addToken = (val: unknown) => {
     if (isValidExpoPushToken(val)) tokens.add(val.trim());
   };
+
+  await Promise.allSettled(
+    ADMIN_PUSH_ROLES.map(async (r) => {
+      try {
+        const routeTokens = await readPushRouteTokens(buildPushRouteDocId("role", r));
+        routeTokens.forEach(addToken);
+      } catch {}
+    })
+  );
 
   try {
     for (const r of ADMIN_PUSH_ROLES) {
@@ -466,12 +783,6 @@ export async function collectAdminPushTokens(): Promise<string[]> {
       try {
         const resolved = await collectUserExpoTokens(undefined, emailLower);
         resolved.forEach(addToken);
-        const lowerSnap = await db.collection("push_tokens").where("userEmailLower", "==", emailLower).get();
-        lowerSnap.forEach((docSnap: any) => {
-          const d = docSnap.data();
-          if (d?.loggedOutAt) return;
-          addToken(d?.pushToken);
-        });
       } catch {}
     })
   ]);
@@ -498,6 +809,10 @@ export async function collectCustomerPushTokensServer(
 
   if (cleanUid) {
     try {
+      const routeTokens = await readPushRouteTokens(buildPushRouteDocId("user", cleanUid));
+      routeTokens.forEach(addToken);
+    } catch {}
+    try {
       const userSnap = await db.collection("users").doc(cleanUid).get();
       if (userSnap.exists) {
         const u = userSnap.data() || {};
@@ -511,11 +826,23 @@ export async function collectCustomerPushTokensServer(
 
     try {
       const regSnap = await db.collection("push_tokens").where("userId", "==", cleanUid).get();
-      regSnap.forEach((docSnap: any) => addToken(docSnap.data()?.pushToken));
+      regSnap.forEach((docSnap: any) => {
+        const d = docSnap.data();
+        if (d?.loggedOutAt) return;
+        addToken(d?.pushToken);
+      });
     } catch {}
   }
 
   if (resolvedEmail && resolvedEmail.includes("@")) {
+    const emailHash = hashPushEmail(resolvedEmail);
+    if (emailHash) {
+      try {
+        const routeTokens = await readPushRouteTokens(buildPushRouteDocId("email_hash", emailHash));
+        routeTokens.forEach(addToken);
+      } catch {}
+    }
+
     const variants = Array.from(new Set([resolvedEmail, resolvedEmail.toLowerCase()]));
     for (const em of variants) {
       try {
@@ -529,12 +856,20 @@ export async function collectCustomerPushTokensServer(
 
       try {
         const tByEmail = await db.collection("push_tokens").where("userEmail", "==", em).get();
-        tByEmail.forEach((docSnap: any) => addToken(docSnap.data()?.pushToken));
+        tByEmail.forEach((docSnap: any) => {
+          const d = docSnap.data();
+          if (d?.loggedOutAt) return;
+          addToken(d?.pushToken);
+        });
       } catch {}
 
       try {
         const tByLower = await db.collection("push_tokens").where("userEmailLower", "==", em.toLowerCase()).get();
-        tByLower.forEach((docSnap: any) => addToken(docSnap.data()?.pushToken));
+        tByLower.forEach((docSnap: any) => {
+          const d = docSnap.data();
+          if (d?.loggedOutAt) return;
+          addToken(d?.pushToken);
+        });
       } catch {}
     }
   }

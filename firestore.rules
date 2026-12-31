@@ -18,6 +18,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[A-Za-z0-9_@.+\\-:]+$');
     }
 
+    function isValidPushTokenDocId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 220 && id.matches('^[A-Za-z0-9_@.+\\-:%]+$');
+    }
+
     function isNonEmptyString(val, maxLen) {
       return val is string && val.size() >= 1 && val.size() <= maxLen;
     }
@@ -94,6 +98,19 @@ service cloud.firestore {
         : (authInviteExists() && authInviteData().restaurantId is string
             ? authInviteData().restaurantId
             : '');
+    }
+
+    function isAssignedEmailOnRestaurantDoc(restId) {
+      return restId is string && restId.size() > 0 && hasAuthEmail()
+        && exists(/databases/$(database)/documents/restaurants/$(restId))
+        && (
+          (get(/databases/$(database)/documents/restaurants/$(restId)).data.ownerEmail is string
+           && get(/databases/$(database)/documents/restaurants/$(restId)).data.ownerEmail.lower() == authEmailLower())
+          || (get(/databases/$(database)/documents/restaurants/$(restId)).data.assignedEmail is string
+           && get(/databases/$(database)/documents/restaurants/$(restId)).data.assignedEmail.lower() == authEmailLower())
+          || (get(/databases/$(database)/documents/restaurants/$(restId)).data.email is string
+           && get(/databases/$(database)/documents/restaurants/$(restId)).data.email.lower() == authEmailLower())
+        );
     }
 
     function isDriverUser() {
@@ -185,7 +202,7 @@ service cloud.firestore {
       ];
       return request.resource.data.diff(existing).affectedKeys().hasOnly(allowedKeys)
         && (!('uid' in existing) || data.uid == existing.uid)
-        && (data.role == existing.role || canClaimInvitedRole(data.role))
+        && (('role' in existing && data.role == existing.role) || canClaimInvitedRole(data.role))
         && (
           !('accessCodeVerified' in data)
           || data.accessCodeVerified == existing.accessCodeVerified
@@ -301,6 +318,35 @@ service cloud.firestore {
         && isNonEmptyString(data.senderEmail, 200)
         && isNonEmptyString(data.senderName, 160)
         && isNonEmptyString(data.text, 4000);
+    }
+
+    function isValidPushRoute(data) {
+      return data.keys().hasAll(['routeType', 'updatedAt'])
+        && data.keys().hasOnly(['routeType', 'ownerUid', 'emailHash', 'restaurantId', 'role', 'driverId', 'tokens', 'tokensByKey', 'updatedAt'])
+        && data.routeType in ['user', 'email_hash', 'restaurant', 'role', 'driver_live']
+        && (!('ownerUid' in data) || isOptionalString(data.ownerUid, 128))
+        && (!('emailHash' in data) || isOptionalString(data.emailHash, 128))
+        && (!('restaurantId' in data) || isOptionalString(data.restaurantId, 128))
+        && (!('role' in data) || isOptionalString(data.role, 64))
+        && (!('driverId' in data) || isOptionalString(data.driverId, 128))
+        && (!('tokens' in data) || (data.tokens is list && data.tokens.size() <= 50 && (data.tokens.size() == 0 || data.tokens[0] is string)))
+        && (!('tokensByKey' in data) || (data.tokensByKey is map && data.tokensByKey.size() <= 50));
+    }
+
+    function isAuthorizedDriverLiveRoute(routeId, data) {
+      return data.routeType == 'driver_live'
+        && isNonEmptyString(data.driverId, 128)
+        && routeId == 'drv_' + data.driverId
+        && (isAdmin()
+            || isOwnerSelf(data.driverId)
+            || (isDriverUser() && userDocExists() && userDocData().isInHouseDriver == true
+                && (!('ownerUid' in data) || data.ownerUid == null || data.ownerUid == request.auth.uid)));
+    }
+
+    function isValidDriverLocationWrite(data) {
+      return (!('driverId' in data) || isOptionalString(data.driverId, 128))
+        && (!('activePushToken' in data) || isOptionalString(data.activePushToken, 256))
+        && (!('activePushTokenUpdatedAt' in data) || isOptionalString(data.activePushTokenUpdatedAt, 80));
     }
 
     // =========================================================================
@@ -760,7 +806,14 @@ service cloud.firestore {
     match /driver_locations/{driverId} {
       allow get: if isValidId(driverId) && isSignedIn();
       allow list: if isAdminOrAccountant() || isDriverUser() || isDriverHqUser() || isRestaurantUser();
-      allow create, update: if isValidId(driverId) && (isOwnerSelf(driverId) || isAdmin());
+      allow create, update: if isValidId(driverId)
+        && (isOwnerSelf(driverId)
+            || isAdmin()
+            || (isDriverUser() && userDocExists() && userDocData().isInHouseDriver == true
+                && request.resource.data.isInHouseDriver == true
+                && isNonEmptyString(request.resource.data.inHouseRestaurantId, 128)
+                && request.resource.data.inHouseRestaurantId == userDocData().inHouseRestaurantId))
+        && isValidDriverLocationWrite(request.resource.data);
       allow delete: if isValidId(driverId) && (isOwnerSelf(driverId) || isAdmin());
     }
 
@@ -854,11 +907,75 @@ service cloud.firestore {
     }
 
     match /push_tokens/{tokenId} {
-      allow get: if isValidId(tokenId) && (isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid));
-      allow list: if isAdmin();
-      allow create, update: if isValidId(tokenId) && isSignedIn()
-        && (!('userId' in request.resource.data) || request.resource.data.userId == request.auth.uid);
-      allow delete: if isValidId(tokenId) && (isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid));
+      allow get: if isValidPushTokenDocId(tokenId) && (
+        isAdminOrAccountant()
+        || (isSignedIn() && (resource == null || resource.data.userId == request.auth.uid))
+      );
+      allow list: if isAdminOrAccountant() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create: if isValidPushTokenDocId(tokenId) && isSignedIn()
+        && (!('userId' in request.resource.data) || request.resource.data.userId == null || request.resource.data.userId == request.auth.uid || isAdmin());
+      allow update: if isValidPushTokenDocId(tokenId) && isSignedIn() && (
+        isAdmin()
+        || request.resource.data.userId == request.auth.uid
+        || ((!('userId' in request.resource.data) || request.resource.data.userId == null) && resource.data.userId == request.auth.uid)
+      );
+      allow delete: if isValidPushTokenDocId(tokenId) && (isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid));
+    }
+
+    match /push_routes/{routeId} {
+      allow get: if isValidId(routeId);
+      allow list: if isAdminOrAccountant();
+      allow create: if isValidId(routeId)
+        && isSignedIn()
+        && isValidPushRoute(request.resource.data)
+        && (
+          (request.resource.data.routeType == 'user'
+           && request.resource.data.ownerUid is string
+           && routeId == 'uid_' + request.resource.data.ownerUid
+           && (isOwnerSelf(request.resource.data.ownerUid) || isAdmin()))
+          || (request.resource.data.routeType == 'email_hash'
+           && request.resource.data.emailHash is string
+           && routeId == 'em_' + request.resource.data.emailHash
+           && (isAdmin() || request.resource.data.ownerUid == request.auth.uid))
+          || (request.resource.data.routeType == 'restaurant'
+           && request.resource.data.restaurantId is string
+           && routeId == 'rest_' + request.resource.data.restaurantId
+           && (managesRestaurant(request.resource.data.restaurantId)
+               || isAssignedEmailOnRestaurantDoc(request.resource.data.restaurantId)
+               || userRestaurantId() == request.resource.data.restaurantId))
+          || (request.resource.data.routeType == 'role'
+           && request.resource.data.role in ['owner', 'admin', 'admin_senior', 'admin_junior', 'accountant']
+           && routeId == 'role_' + request.resource.data.role
+           && (isAdmin() || (isAdminOrAccountant() && effectiveRole() == request.resource.data.role)))
+          || isAuthorizedDriverLiveRoute(routeId, request.resource.data)
+        );
+      allow update: if isValidId(routeId)
+        && isSignedIn()
+        && isValidPushRoute(request.resource.data)
+        && (
+          (request.resource.data.routeType == 'user'
+           && request.resource.data.ownerUid is string
+           && routeId == 'uid_' + request.resource.data.ownerUid
+           && (isOwnerSelf(request.resource.data.ownerUid) || isAdmin()))
+          || (request.resource.data.routeType == 'email_hash'
+           && request.resource.data.emailHash is string
+           && routeId == 'em_' + request.resource.data.emailHash
+           && (isAdmin()
+               || (request.resource.data.ownerUid == request.auth.uid
+                   && (!('ownerUid' in resource.data) || resource.data.ownerUid == null || resource.data.ownerUid == request.auth.uid))))
+          || (request.resource.data.routeType == 'restaurant'
+           && request.resource.data.restaurantId is string
+           && routeId == 'rest_' + request.resource.data.restaurantId
+           && (managesRestaurant(request.resource.data.restaurantId)
+               || isAssignedEmailOnRestaurantDoc(request.resource.data.restaurantId)
+               || userRestaurantId() == request.resource.data.restaurantId))
+          || (request.resource.data.routeType == 'role'
+           && request.resource.data.role in ['owner', 'admin', 'admin_senior', 'admin_junior', 'accountant']
+           && routeId == 'role_' + request.resource.data.role
+           && (isAdmin() || (isAdminOrAccountant() && effectiveRole() == request.resource.data.role)))
+          || isAuthorizedDriverLiveRoute(routeId, request.resource.data)
+        );
+      allow delete: if isValidId(routeId) && isAdmin();
     }
 
     // =========================================================================

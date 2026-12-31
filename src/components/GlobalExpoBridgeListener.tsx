@@ -58,8 +58,18 @@ export const GlobalExpoBridgeListener: React.FC = () => {
                   win.expoPushToken ||
                   localStorage.getItem('crave_native_push_token') ||
                   localStorage.getItem('native_expo_push_token');
+    const resolvedRole = profile?.role || (isOwner ? 'owner' : undefined);
     if (typeof token === 'string' && token.trim()) {
-      void savePushTokenToUserAccount(token, user.uid, profile?.restaurantId || undefined);
+      void savePushTokenToUserAccount(token, user.uid, profile?.restaurantId || undefined, resolvedRole);
+    } else if (typeof profile?.pushToken === 'string' && profile.pushToken.trim()) {
+      void savePushTokenToUserAccount(profile.pushToken, user.uid, profile?.restaurantId || undefined, resolvedRole);
+    }
+    if (Array.isArray(profile?.pushTokens)) {
+      for (const extraToken of profile.pushTokens) {
+        if (typeof extraToken === 'string' && extraToken.trim() && extraToken.trim() !== String(token || profile?.pushToken || '').trim()) {
+          void savePushTokenToUserAccount(extraToken, user.uid, profile?.restaurantId || undefined, resolvedRole);
+        }
+      }
     }
     relinkPushTokenToUser(user, profile?.restaurantId || undefined);
     if (win.ReactNativeWebView?.postMessage) {
@@ -68,7 +78,7 @@ export const GlobalExpoBridgeListener: React.FC = () => {
         win.ReactNativeWebView.postMessage(JSON.stringify({ type: 'REQUEST_PUSH_TOKEN' }));
       } catch {}
     }
-  }, [user?.uid, user?.email, profile?.restaurantId]);
+  }, [user?.uid, user?.email, profile?.restaurantId, profile?.role, profile?.pushToken, isOwner]);
 
   const role = profile?.role;
   const targetRoleKey = (() => {
@@ -80,7 +90,8 @@ export const GlobalExpoBridgeListener: React.FC = () => {
       role === 'admin' ||
       role === 'admin_junior' ||
       role === 'admin_senior' ||
-      role === 'owner'
+      role === 'owner' ||
+      role === 'accountant'
     );
     return isOperationalRole ? `${user.uid}:${role || (isOwner ? 'owner' : '')}` : null;
   })();
@@ -101,9 +112,9 @@ export const GlobalExpoBridgeListener: React.FC = () => {
   }, [targetRoleKey]);
 
   // Inside the Expo wrapper, periodically re-request the native push token when returning to the app
-  // if not yet confirmed, rather than forcibly logging the user out on minimize/close.
+  // if not yet confirmed for any signed-in user (including customers), without forcing logouts.
   useEffect(() => {
-    if (typeof window === 'undefined' || !user?.uid || !targetRoleKey) return;
+    if (typeof window === 'undefined' || !user?.uid) return;
 
     const retryPushTokenSyncIfNeeded = () => {
       if (!isMobileAppWebView()) return;
@@ -115,10 +126,12 @@ export const GlobalExpoBridgeListener: React.FC = () => {
         win.NATIVE_PUSH_TOKEN ||
         win.expoPushToken ||
         localStorage.getItem('crave_native_push_token') ||
-        localStorage.getItem('native_expo_push_token');
+        localStorage.getItem('native_expo_push_token') ||
+        (typeof profile?.pushToken === 'string' ? profile.pushToken : null);
+      const resolvedRole = profile?.role || (isOwner ? 'owner' : undefined);
 
       if (typeof cachedToken === 'string' && cachedToken.trim()) {
-        void savePushTokenToUserAccount(cachedToken, user.uid, profile?.restaurantId || undefined);
+        void savePushTokenToUserAccount(cachedToken, user.uid, profile?.restaurantId || undefined, resolvedRole);
       } else if (win.ReactNativeWebView?.postMessage) {
         try {
           win.ReactNativeWebView.postMessage(JSON.stringify({ type: 'GET_PUSH_TOKEN' }));
@@ -140,7 +153,7 @@ export const GlobalExpoBridgeListener: React.FC = () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('nativeAppResume', retryPushTokenSyncIfNeeded);
     };
-  }, [user?.uid, user?.email, profile?.restaurantId, targetRoleKey, nativeAuthBusy]);
+  }, [user?.uid, user?.email, profile?.restaurantId, profile?.role, profile?.pushToken, isOwner, nativeAuthBusy]);
 
   // Detect if user logged in on external mobile browser (outside app wrapper) and trigger return to app
   useEffect(() => {

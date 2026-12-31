@@ -41,6 +41,11 @@ button, a, input, select, textarea, [role="button"] {
   touch-action: manipulation;
 }
 
+/* Keep Leaflet top zoom controls clear of mobile notches and WebView headers in full-screen mode */
+.driver-fullscreen-map .leaflet-top {
+  padding-top: max(env(safe-area-inset-top, 0px), var(--admin-top-padding, 0px));
+}
+
 /* Smooth Android scrollbar styling */
 * {
   scrollbar-width: thin;

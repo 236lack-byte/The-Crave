@@ -6,6 +6,7 @@ import { Order } from '../types';
 import { isNativeWebView, isValidCoordinates, listenForNativeLocation } from '../utils/locationService';
 import { getBearing, getHaversineDistance } from '../utils/assignment';
 import { isOwnerAccount236, isTheCraveRestaurant } from '../utils/ownerScoping';
+import { getActiveExpoPushToken } from '../services/pushNotificationService';
 
 interface StoredInHouseSession {
   driverId?: string;
@@ -228,6 +229,8 @@ export default function GlobalDriverListener() {
         return;
       }
 
+      const activePushToken = params.status === 'online' && params.tracking ? getActiveExpoPushToken() : null;
+
       fetch('/api/driver/location', {
         method: 'POST',
         keepalive: true,
@@ -252,6 +255,7 @@ export default function GlobalDriverListener() {
           heading: params.heading ?? 0,
           speed: params.speed ?? 0,
           heartbeatOnly: Boolean(params.heartbeatOnly),
+          activePushToken: activePushToken || null,
           ...(idToken ? { firebaseIdToken: idToken } : {})
         })
       }).catch(() => {});
@@ -291,6 +295,11 @@ export default function GlobalDriverListener() {
           lastUpdated: serverTimestamp(),
           lastPingIso: nowIso
         };
+        const activePushToken = status === 'online' && trackingActive ? getActiveExpoPushToken() : null;
+        if (status === 'online' && trackingActive && activePushToken) {
+          payload.activePushToken = activePushToken;
+          payload.activePushTokenUpdatedAt = nowIso;
+        }
         if (status !== 'online' || !trackingActive) {
           payload.lat = deleteField();
           payload.lng = deleteField();
@@ -301,6 +310,8 @@ export default function GlobalDriverListener() {
           payload.lastMoveLat = deleteField();
           payload.lastMoveLng = deleteField();
           payload.lastMovedAtIso = deleteField();
+          payload.activePushToken = deleteField();
+          payload.activePushTokenUpdatedAt = deleteField();
           lastBroadcastCoordRef.current = null;
         }
         await setDoc(doc(db, 'driver_locations', activeLocationDocId), payload, { merge: true });
@@ -329,6 +340,41 @@ export default function GlobalDriverListener() {
       void updateStatusInDb('offline');
     }
   }, [activeLocationDocId, isTrackableDriver, isOnline, trackingActive, driverMeta, profile?.phone, profile?.driverHqId, profile?.driverHqName, profile?.driverHqEmail, localInHouseSession?.driverPhone]);
+
+  // Keep driver_locations.activePushToken updated immediately if native push token arrives after driver goes online
+  useEffect(() => {
+    if (!activeLocationDocId || !isTrackableDriver || !isOnline || !trackingActive) return;
+
+    let lastSyncedToken: string | null = null;
+    const syncActiveDriverPushToken = () => {
+      const token = getActiveExpoPushToken();
+      if (!token || token === lastSyncedToken) return;
+      lastSyncedToken = token;
+      const nowIso = new Date().toISOString();
+      setDoc(
+        doc(db, 'driver_locations', activeLocationDocId),
+        {
+          activePushToken: token,
+          activePushTokenUpdatedAt: nowIso
+        },
+        { merge: true }
+      ).catch(() => {});
+      sendLocationKeepaliveRelay({
+        docId: activeLocationDocId,
+        status: 'online',
+        tracking: true,
+        heartbeatOnly: true
+      });
+    };
+
+    syncActiveDriverPushToken();
+    const interval = setInterval(syncActiveDriverPushToken, 5000);
+    window.addEventListener('nativeAppResume', syncActiveDriverPushToken);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('nativeAppResume', syncActiveDriverPushToken);
+    };
+  }, [activeLocationDocId, isTrackableDriver, isOnline, trackingActive]);
 
   // Background Geolocation Tracking ONLY when both Online and Tracking are explicitly toggled ON
   useEffect(() => {
@@ -404,6 +450,8 @@ export default function GlobalDriverListener() {
         speed: resolvedSpeed
       });
 
+      const activePushToken = getActiveExpoPushToken();
+
       try {
         await setDoc(
           doc(db, 'driver_locations', activeLocationDocId),
@@ -434,6 +482,12 @@ export default function GlobalDriverListener() {
             speed: resolvedSpeed,
             status: 'online',
             trackingActive: true,
+            ...(activePushToken
+              ? {
+                  activePushToken,
+                  activePushTokenUpdatedAt: nowIso
+                }
+              : {}),
             locationUpdatedAt: serverTimestamp(),
             locationUpdatedIso: nowIso,
             lastUpdated: serverTimestamp(),
@@ -477,6 +531,8 @@ export default function GlobalDriverListener() {
     const handleAppResumeOrVisible = () => {
       if (isOnline && trackingActive) {
         startNativeBackgroundTracking();
+        const resumePushToken = getActiveExpoPushToken();
+        const resumeNowIso = new Date().toISOString();
         setDoc(
           doc(db, 'driver_locations', activeLocationDocId),
           {
@@ -485,8 +541,14 @@ export default function GlobalDriverListener() {
             vehicleType: driverMeta.vehicleType,
             status: 'online',
             trackingActive: true,
+            ...(resumePushToken
+              ? {
+                  activePushToken: resumePushToken,
+                  activePushTokenUpdatedAt: resumeNowIso
+                }
+              : {}),
             lastUpdated: serverTimestamp(),
-            lastPingIso: new Date().toISOString()
+            lastPingIso: resumeNowIso
           },
           { merge: true }
         ).catch(() => {});

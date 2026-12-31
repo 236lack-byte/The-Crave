@@ -2605,13 +2605,28 @@ export default function RestaurantPortal() {
     fetchAuthAndRestaurants();
   }, [user]);
 
-  // Ensure the restaurant device's Expo push token stays linked to this restaurantId
+  // Link the device's Expo push token to this restaurant ONLY when the logged-in account is explicitly assigned to it
   useEffect(() => {
     if (!user?.uid || !restaurant?.id || typeof window === 'undefined') return;
-    const role = String(authUserInfo?.role || profile?.role || '').toLowerCase();
-    const isAdminOrSystemOwner = isSystemOwnerEmail(user.email) || ['owner', 'admin', 'admin_senior', 'admin_junior'].includes(role);
-    if (isAdminOrSystemOwner) {
-      setActivePushRestaurantId(null);
+    const userEmailLower = (user.email || '').trim().toLowerCase();
+    const explicitAssignedEmails = [
+      restaurant.ownerEmail,
+      restaurant.assignedEmail,
+      restaurant.email,
+    ]
+      .filter((v): v is string => typeof v === 'string' && v.includes('@'))
+      .map((v) => v.trim().toLowerCase());
+
+    const isExplicitlyAssignedToRestaurant = Boolean(
+      (userEmailLower && explicitAssignedEmails.includes(userEmailLower)) ||
+      profile?.restaurantId === restaurant.id ||
+      authUserInfo?.restaurantId === restaurant.id ||
+      restaurant.ownerId === user.uid ||
+      restaurant.userId === user.uid
+    );
+
+    if (!isExplicitlyAssignedToRestaurant) {
+      setActivePushRestaurantId(profile?.restaurantId || null);
       return;
     }
 
@@ -2621,9 +2636,10 @@ export default function RestaurantPortal() {
       win.NATIVE_PUSH_TOKEN ||
       win.expoPushToken ||
       localStorage.getItem('crave_native_push_token') ||
-      localStorage.getItem('native_expo_push_token');
+      localStorage.getItem('native_expo_push_token') ||
+      (typeof profile?.pushToken === 'string' ? profile.pushToken : null);
     if (typeof token === 'string' && token.trim()) {
-      void savePushTokenToUserAccount(token, user.uid, restaurant.id);
+      void savePushTokenToUserAccount(token, user.uid, restaurant.id, profile?.role);
     } else if (win.ReactNativeWebView?.postMessage) {
       try {
         win.ReactNativeWebView.postMessage(JSON.stringify({ type: 'GET_PUSH_TOKEN' }));
@@ -2632,9 +2648,22 @@ export default function RestaurantPortal() {
     }
 
     return () => {
-      setActivePushRestaurantId(null);
+      setActivePushRestaurantId(profile?.restaurantId || null);
     };
-  }, [user?.uid, user?.email, restaurant?.id, authUserInfo?.role, profile?.role]);
+  }, [
+    user?.uid,
+    user?.email,
+    restaurant?.id,
+    restaurant?.ownerEmail,
+    restaurant?.assignedEmail,
+    restaurant?.email,
+    restaurant?.ownerId,
+    restaurant?.userId,
+    profile?.restaurantId,
+    profile?.role,
+    profile?.pushToken,
+    authUserInfo?.restaurantId
+  ]);
 
   // Sync restaurant address with linked account profile if needed
   useEffect(() => {

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import { db, useAuth, handleFirestoreError, OperationType } from '../firebase';
 import { collection, query, onSnapshot, doc, updateDoc, where, orderBy, setDoc, serverTimestamp, getDoc, getDocs, deleteField, limit } from 'firebase/firestore';
 import { Order, Restaurant, UserProfile, BusinessSettings, VehicleType, DriverHq } from '../types';
@@ -28,12 +29,15 @@ const defaultIcon = L.divIcon({
 
 L.Marker.prototype.options.icon = defaultIcon;
 
-// Custom Driver Icon
+// Custom Driver Icon (static circular truck badge)
 const driverIcon = L.divIcon({
   className: 'custom-div-icon',
-  html: `<div style="background-color: #005f73; color: white; padding: 8px; border-radius: 50%; border: 3px solid white; box-shadow: 0 2px 10px rgba(0,0,0,0.2);"><svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 18V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v11a1 1 0 0 0 1 1h2"/><path d="M15 18H9"/><path d="M19 18h2a1 1 0 0 0 1-1v-3.65a1 1 0 0 0-.22-.624l-2.235-2.794a1 1 0 0 0-.78-.332H15V18z"/><circle cx="7" cy="18" r="2"/><circle cx="17" cy="18" r="2"/></svg></div>`,
+  html: `<div style="background-color: #005f73; color: white; width: 40px; height: 40px; border-radius: 50%; display: flex; align-items: center; justify-content: center; border: 3px solid white; box-shadow: 0 3px 12px rgba(0,0,0,0.4);">
+    <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 18V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v11a1 1 0 0 0 1 1h2"/><path d="M15 18H9"/><path d="M19 18h2a1 1 0 0 0 1-1v-3.65a1 1 0 0 0-.22-.624l-2.235-2.794a1 1 0 0 0-.78-.332H15V18z"/><circle cx="7" cy="18" r="2"/><circle cx="17" cy="18" r="2"/></svg>
+  </div>`,
   iconSize: [40, 40],
-  iconAnchor: [20, 20]
+  iconAnchor: [20, 20],
+  popupAnchor: [0, -22]
 });
 
 // Cached Custom Order Icons so re-renders never destroy/recreate DOM nodes during mobile pinch-zoom
@@ -244,7 +248,8 @@ function MapStabilityController({
   focusVersion = 0,
   focusPoints = null,
   stepFocusTarget = null,
-  isFullScreenMap = false
+  isFullScreenMap = false,
+  savedViewportRef
 }: {
   center: [number, number];
   zoom: number;
@@ -253,12 +258,21 @@ function MapStabilityController({
   focusPoints?: [number, number][] | null;
   stepFocusTarget?: { lat: number; lng: number; seq: number } | null;
   isFullScreenMap?: boolean;
+  savedViewportRef?: React.MutableRefObject<{ center: [number, number]; zoom: number } | null>;
 }) {
   const map = useMap();
   const hasCenteredOnRealLocationRef = useRef(false);
   const hasUserInteractedRef = useRef(false);
   const lastFocusVersionRef = useRef(0);
   const lastStepSeqRef = useRef(0);
+
+  // Restore saved zoom & pan when toggling between embedded and portal full-screen map
+  useEffect(() => {
+    if (savedViewportRef?.current) {
+      hasCenteredOnRealLocationRef.current = true;
+      map.setView(savedViewportRef.current.center, savedViewportRef.current.zoom, { animate: false });
+    }
+  }, [map, savedViewportRef]);
 
   useEffect(() => {
     const t1 = window.setTimeout(() => { try { map.invalidateSize({ animate: false }); } catch {} }, 60);
@@ -276,10 +290,20 @@ function MapStabilityController({
     const markUserInteracted = () => {
       hasUserInteractedRef.current = true;
     };
+    const persistViewport = () => {
+      if (!savedViewportRef) return;
+      const c = map.getCenter();
+      savedViewportRef.current = {
+        center: [c.lat, c.lng],
+        zoom: map.getZoom()
+      };
+    };
 
     map.on('dragstart', markUserInteracted);
     map.on('zoomstart', markUserInteracted);
     map.on('zoomend', markUserInteracted);
+    map.on('moveend', persistViewport);
+    map.on('zoomend', persistViewport);
     container.addEventListener('touchstart', markUserInteracted, { passive: true });
     container.addEventListener('pointerdown', markUserInteracted, { passive: true });
     container.addEventListener('wheel', markUserInteracted, { passive: true });
@@ -295,11 +319,13 @@ function MapStabilityController({
       map.off('dragstart', markUserInteracted);
       map.off('zoomstart', markUserInteracted);
       map.off('zoomend', markUserInteracted);
+      map.off('moveend', persistViewport);
+      map.off('zoomend', persistViewport);
       container.removeEventListener('touchstart', markUserInteracted);
       container.removeEventListener('pointerdown', markUserInteracted);
       container.removeEventListener('wheel', markUserInteracted);
     };
-  }, [map]);
+  }, [map, savedViewportRef]);
 
   // Center ONCE on initial real coordinates if the driver hasn't touched or zoomed the map yet
   useEffect(() => {
@@ -436,6 +462,7 @@ export default function DriverPortal() {
 
   // In-App OSM / OSRM Route Guide State (no external OpenStreetMap redirects)
   const [activeOsmGuide, setActiveOsmGuide] = useState<ActiveOsmGuide | null>(null);
+  const [isOsmDirectionsDrawerOpen, setIsOsmDirectionsDrawerOpen] = useState<boolean>(false);
   const [isLoadingOsrmRoute, setIsLoadingOsrmRoute] = useState<boolean>(false);
   const [osmGuideError, setOsmGuideError] = useState<string | null>(null);
   const [isOsmGuideStepsOpen, setIsOsmGuideStepsOpen] = useState<boolean>(true);
@@ -447,6 +474,7 @@ export default function DriverPortal() {
   const [stepFocusTarget, setStepFocusTarget] = useState<{ lat: number; lng: number; seq: number } | null>(null);
   const [isRoutePanelCollapsed, setIsRoutePanelCollapsed] = useState<boolean>(false);
   const [isFullScreenMap, setIsFullScreenMap] = useState<boolean>(false);
+  const lastMapViewportRef = useRef<{ center: [number, number]; zoom: number } | null>(null);
   const [osrmOrderedStopIds, setOsrmOrderedStopIds] = useState<string[] | null>(null);
   const [redDetourPreview, setRedDetourPreview] = useState<{
     offerId: string;
@@ -736,7 +764,9 @@ export default function DriverPortal() {
             trackingActive: false,
             isInHouseDriver: deleteField(),
             inHouseRestaurantId: deleteField(),
-            inHouseDriverId: deleteField()
+            inHouseDriverId: deleteField(),
+            activePushToken: deleteField(),
+            activePushTokenUpdatedAt: deleteField()
           }).catch(() => {});
         }
       } finally {
@@ -1710,7 +1740,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
     };
   }, [trackingActive, isOnline]);
 
-  // Keep DriverPortal live UI position synced with GlobalDriverListener and initial foreground GPS seed
+  // Keep DriverPortal live UI position synced with GlobalDriverListener & native location events
   useEffect(() => {
     if (!activeLocationDocId || !isOnline || !trackingActive) return;
 
@@ -2243,6 +2273,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
       isAutoReroute?: boolean;
       optimisticOrders?: Order[];
       openFullScreen?: boolean;
+      openDrawer?: boolean;
     }
   ) => {
     setOsmGuideError(null);
@@ -2587,6 +2618,9 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
       });
       setActiveGuideStepIdx(0);
       setIsOsmGuideStepsOpen(true);
+      if (options?.openDrawer) {
+        setIsOsmDirectionsDrawerOpen(true);
+      }
       setViewMode('map');
       spokenPreAlertStepRef.current = -1;
       spokenTurnStepRef.current = 0;
@@ -2633,6 +2667,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
       setOsrmOrderedStopIds(null);
       if (prevSig && activeOsmGuide) {
         setActiveOsmGuide(null);
+        setIsOsmDirectionsDrawerOpen(false);
       }
       return;
     }
@@ -2933,7 +2968,15 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
   }, [currentPos, activeOsmGuide, activeGuideStepIdx, voiceNavEnabled]);
 
   const handleOpenDirections = () => {
-    void buildAndShowOsmGuide('auto');
+    void buildAndShowOsmGuide('auto', undefined, { openDrawer: false });
+  };
+
+  const handleOpenInAppOsmDirections = () => {
+    if (activeOsmGuide) {
+      setIsOsmDirectionsDrawerOpen(prev => !prev);
+      return;
+    }
+    void buildAndShowOsmGuide('auto', undefined, { openDrawer: true });
   };
 
   const handleOpenGoogleMaps = () => {
@@ -4262,37 +4305,231 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
           );
         })()}
 
-        {viewMode === 'map' ? (
-          <div className={isFullScreenMap ? "fixed inset-0 z-[1800] bg-[#0a0a0a] flex flex-col" : "space-y-4"}>
-            <div className={isFullScreenMap
-              ? "relative flex-1 w-full h-full overflow-hidden"
-              : "bg-white/5 border border-white/10 rounded-[2rem] p-0 overflow-hidden relative h-[540px] sm:h-[620px]"
-            }>
-              {isMounted ? (
-                <MapContainer
-                  center={mapCenter}
-                  zoom={13}
-                  zoomSnap={0.25}
-                  zoomDelta={0.5}
-                  wheelPxPerZoomLevel={120}
-                  bounceAtZoomLimits={false}
-                  touchZoom={true}
-                  doubleClickZoom={true}
-                  scrollWheelZoom={true}
-                  style={{ height: '100%', width: '100%', touchAction: 'none' }}
-                >
-                  <TileLayer
-                    url={getMapTileConfig().url}
-                    attribution={getMapTileConfig().attribution}
-                    maxZoom={19}
-                  />
-                  {currentPos && (
-                    <Marker position={currentPos} icon={driverIcon}>
-                      <Popup>Your Current Location</Popup>
-                    </Marker>
-                  )}
+        {viewMode === 'map' ? (() => {
+          const safeAreaTopCalc = 'calc(max(env(safe-area-inset-top, 0px), var(--admin-top-padding, 0px)) + 12px)';
+          const safeAreaSubTopCalc = 'calc(max(env(safe-area-inset-top, 0px), var(--admin-top-padding, 0px)) + 68px)';
 
-                  {/* All Signed Store Partners with Logo & Name Badges */}
+          const directionsHeaderControls = activeOsmGuide ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !voiceNavEnabled;
+                  setVoiceNavEnabled(next);
+                  if (next && activeOsmGuide.steps[activeGuideStepIdx]) {
+                    speakNavigationInstruction(activeOsmGuide.steps[activeGuideStepIdx].instruction, true);
+                  }
+                }}
+                className={`min-h-[36px] px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider border flex items-center gap-1.5 transition-all cursor-pointer ${
+                  voiceNavEnabled
+                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50'
+                    : 'bg-white/5 text-white/60 border-white/10 hover:bg-white/10'
+                }`}
+              >
+                {voiceNavEnabled ? <Volume2 size={13} /> : <VolumeX size={13} />}
+                <span>{voiceNavEnabled ? 'Voice On' : 'Voice Muted'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const prevIdx = Math.max(0, activeGuideStepIdx - 1);
+                  const step = activeOsmGuide.steps[prevIdx];
+                  if (!step) return;
+                  setActiveGuideStepIdx(prevIdx);
+                  setStepFocusTarget({ lat: step.location[0], lng: step.location[1], seq: Date.now() });
+                  if (voiceNavEnabled) speakNavigationInstruction(step.instruction, true);
+                }}
+                disabled={activeGuideStepIdx <= 0}
+                className="min-h-[36px] min-w-[36px] p-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-white disabled:opacity-30 transition-all flex items-center justify-center cursor-pointer"
+                title="Previous Turn"
+              >
+                <SkipBack size={13} />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const step = activeOsmGuide.steps[activeGuideStepIdx];
+                  if (step) speakNavigationInstruction(step.instruction, true);
+                }}
+                className="min-h-[36px] px-2.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-[10px] font-black uppercase tracking-wider text-emerald-300 flex items-center gap-1 transition-all cursor-pointer"
+                title="Speak Current Step"
+              >
+                <Volume2 size={12} />
+                <span>Speak</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const nextIdx = Math.min(activeOsmGuide.steps.length - 1, activeGuideStepIdx + 1);
+                  const step = activeOsmGuide.steps[nextIdx];
+                  if (!step) return;
+                  setActiveGuideStepIdx(nextIdx);
+                  setStepFocusTarget({ lat: step.location[0], lng: step.location[1], seq: Date.now() });
+                  if (voiceNavEnabled) speakNavigationInstruction(step.instruction, true);
+                }}
+                disabled={activeGuideStepIdx >= activeOsmGuide.steps.length - 1}
+                className="min-h-[36px] min-w-[36px] p-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-white disabled:opacity-30 transition-all flex items-center justify-center cursor-pointer"
+                title="Next Turn"
+              >
+                <SkipForward size={13} />
+              </button>
+              {pickUpPoints.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void buildAndShowOsmGuide('pickup', undefined, { openDrawer: true })}
+                  className={`min-h-[36px] px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider border transition-all cursor-pointer ${
+                    activeOsmGuide.mode === 'pickup'
+                      ? 'bg-amber-500 text-stone-950 border-amber-400'
+                      : 'bg-white/5 text-white/75 border-white/10 hover:bg-white/10'
+                  }`}
+                >
+                  Pickup Route
+                </button>
+              )}
+              {optimizedOrders.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void buildAndShowOsmGuide('delivery', undefined, { openDrawer: true })}
+                  className={`min-h-[36px] px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider border transition-all cursor-pointer ${
+                    activeOsmGuide.mode === 'delivery'
+                      ? 'bg-emerald-500 text-stone-950 border-emerald-400'
+                      : 'bg-white/5 text-white/75 border-white/10 hover:bg-white/10'
+                  }`}
+                >
+                  Delivery Route
+                </button>
+              )}
+              {pickUpPoints.length > 0 && optimizedOrders.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void buildAndShowOsmGuide('combined', undefined, { openDrawer: true })}
+                  className={`min-h-[36px] px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider border transition-all cursor-pointer ${
+                    activeOsmGuide.mode === 'combined'
+                      ? 'bg-primary text-white border-primary'
+                      : 'bg-white/5 text-white/75 border-white/10 hover:bg-white/10'
+                  }`}
+                >
+                  Full Trip
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setIsOsmGuideStepsOpen(prev => !prev)}
+                className="min-h-[36px] px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider bg-white/10 hover:bg-white/15 text-white flex items-center gap-1 cursor-pointer"
+              >
+                {isOsmGuideStepsOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                <span>{isOsmGuideStepsOpen ? 'Hide Steps' : 'Show Steps'}</span>
+              </button>
+            </div>
+          ) : null;
+
+          const directionsDrawerBody = activeOsmGuide ? (
+            <>
+              {/* Ordered Stops Summary */}
+              <div className="flex flex-wrap gap-2 py-3 border-b border-white/10">
+                {activeOsmGuide.stops.map((stop, idx) => (
+                  <button
+                    key={`${stop.kind}-${stop.id}`}
+                    type="button"
+                    onClick={() => setStepFocusTarget({ lat: stop.lat, lng: stop.lng, seq: Date.now() })}
+                    className={`px-3 py-1.5 rounded-xl text-left border text-[11px] flex items-center gap-2 transition-all cursor-pointer ${
+                      stop.kind === 'pickup'
+                        ? 'bg-amber-500/10 border-amber-500/30 text-amber-200 hover:bg-amber-500/20'
+                        : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200 hover:bg-emerald-500/20'
+                    }`}
+                  >
+                    <span className="font-black tabular-nums">{idx + 1}.</span>
+                    <span className="font-bold truncate max-w-[180px]">{stop.label}</span>
+                  </button>
+                ))}
+              </div>
+
+              {/* Scrollable Step-by-Step Turn-by-Turn Instructions */}
+              {isOsmGuideStepsOpen && (
+                <div className="mt-3 space-y-2 max-h-64 sm:max-h-72 overflow-y-auto pr-1 custom-scrollbar">
+                  {activeOsmGuide.steps.map((step, idx) => {
+                    const isSelected = idx === activeGuideStepIdx;
+                    return (
+                      <button
+                        key={`osm-step-${idx}`}
+                        type="button"
+                        onClick={() => {
+                          setActiveGuideStepIdx(idx);
+                          setStepFocusTarget({ lat: step.location[0], lng: step.location[1], seq: Date.now() + idx });
+                          if (voiceNavEnabled) {
+                            speakNavigationInstruction(step.instruction, true);
+                          }
+                        }}
+                        className={`w-full text-left p-3 rounded-xl border transition-all flex items-center gap-3 cursor-pointer ${
+                          isSelected
+                            ? 'bg-emerald-500/20 border-emerald-400/60 text-white'
+                            : 'bg-white/5 border-white/10 text-white/80 hover:bg-white/10'
+                        }`}
+                      >
+                        <div className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+                          isSelected ? 'bg-emerald-500 text-stone-950' : 'bg-white/10 text-emerald-400'
+                        }`}>
+                          {step.maneuverModifier?.includes('left') ? (
+                            <CornerUpLeft size={16} />
+                          ) : step.maneuverModifier?.includes('right') ? (
+                            <CornerUpRight size={16} />
+                          ) : step.maneuverType === 'arrive' ? (
+                            <Flag size={15} />
+                          ) : (
+                            <ArrowUp size={16} />
+                          )}
+                        </div>
+                        <div className="flex-1 min-w-0">
+                          <div className="text-xs font-extrabold leading-snug">{step.instruction}</div>
+                          {step.streetName && (
+                            <div className="text-[10px] text-white/45 truncate mt-0.5">{step.streetName}</div>
+                          )}
+                        </div>
+                        <div className="text-right shrink-0 tabular-nums">
+                          <div className="text-xs font-black text-emerald-400">{formatStepDistance(step.distanceMeters)}</div>
+                          {step.durationSeconds > 0 && (
+                            <div className="text-[10px] text-white/40">{Math.max(1, Math.round(step.durationSeconds / 60))}m</div>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          ) : null;
+
+          const mapShellNode = (
+            <div className={isFullScreenMap ? "driver-fullscreen-map fixed inset-0 z-[9999] w-screen h-[100dvh] bg-[#0a0a0a] flex flex-col overflow-hidden" : "space-y-4"}>
+              <div className={isFullScreenMap
+                ? "relative flex-1 w-full h-full overflow-hidden"
+                : "bg-white/5 border border-white/10 rounded-[2rem] p-0 overflow-hidden relative h-[540px] sm:h-[620px]"
+              }>
+                {isMounted ? (
+                  <MapContainer
+                    center={mapCenter}
+                    zoom={13}
+                    zoomSnap={0.25}
+                    zoomDelta={0.5}
+                    wheelPxPerZoomLevel={120}
+                    bounceAtZoomLimits={false}
+                    touchZoom={true}
+                    doubleClickZoom={true}
+                    scrollWheelZoom={true}
+                    style={{ height: '100%', width: '100%', touchAction: 'none' }}
+                  >
+                    <TileLayer
+                      url={getMapTileConfig().url}
+                      attribution={getMapTileConfig().attribution}
+                      maxZoom={19}
+                    />
+                    {currentPos && (
+                      <Marker position={currentPos} icon={driverIcon} zIndexOffset={1000}>
+                        <Popup>Your Current Location</Popup>
+                      </Marker>
+                    )}
+
+                  {/* All Signed Store Partners (compact tap-to-reveal pins) */}
                   <SignedStoreMarkers
                     restaurants={restaurants}
                     highlightId={activeOsmGuide?.targetRestaurantId}
@@ -4377,6 +4614,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                         key={`pickup-${point.id}`}
                         position={[point.lat, point.lng]}
                         icon={getPickupStopIcon(stepNum, 'pickup')}
+                        zIndexOffset={600}
                       >
                         <Popup>
                           <div className="p-2.5 min-w-[180px] text-stone-900 font-sans">
@@ -4425,6 +4663,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                         key={`rescue-pickup-${group.groupKey}`}
                         position={[group.pickupLocation.lat, group.pickupLocation.lng]}
                         icon={getPickupStopIcon(stepNum, 'rescue')}
+                        zIndexOffset={650}
                       >
                         <Popup>
                           <div className="p-2.5 min-w-[200px] text-stone-900 font-sans">
@@ -4452,6 +4691,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                       key={order.id}
                       position={[order.location.lat, order.location.lng]}
                       icon={getOrderIcon(stepNum - 1)}
+                      zIndexOffset={550}
                     >
                       <Popup>
                         <div className="p-2 text-stone-900 min-w-[200px]">
@@ -4522,6 +4762,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                     focusPoints={routeFocusState.points}
                     stepFocusTarget={stepFocusTarget}
                     isFullScreenMap={isFullScreenMap}
+                    savedViewportRef={lastMapViewportRef}
                   />
                 </MapContainer>
               ) : (
@@ -4535,6 +4776,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
               <div
                 onTouchStart={(e) => e.stopPropagation()}
                 onWheel={(e) => e.stopPropagation()}
+                style={isFullScreenMap ? { top: safeAreaTopCalc } : undefined}
                 className="absolute top-3 right-3 z-[1050] flex items-center gap-2"
               >
                 {isFullScreenMap ? (
@@ -4551,7 +4793,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                   <button
                     type="button"
                     onClick={() => setIsFullScreenMap(true)}
-                    className="min-h-[40px] px-3 py-2 rounded-xl bg-stone-950/90 hover:bg-stone-900 border border-white/15 text-white font-bold text-[11px] uppercase tracking-wider flex items-center gap-1.5 shadow-xl cursor-pointer whitespace-nowrap shrink-0"
+                    className="min-h-[44px] px-3.5 py-2 rounded-xl bg-stone-950/90 hover:bg-stone-900 border border-white/15 text-white font-bold text-[11px] uppercase tracking-wider flex items-center gap-1.5 shadow-xl cursor-pointer whitespace-nowrap shrink-0"
                     title="Open Full-Screen Map"
                   >
                     <Maximize2 size={14} />
@@ -4565,6 +4807,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                 <div
                   onTouchStart={(e) => e.stopPropagation()}
                   onWheel={(e) => e.stopPropagation()}
+                  style={isFullScreenMap ? { top: safeAreaTopCalc } : undefined}
                   className={cn(
                     "absolute top-3 left-14 z-[1000] bg-stone-950/95 text-white border border-emerald-500/50 px-3.5 py-2.5 rounded-2xl shadow-2xl backdrop-blur-md",
                     isFullScreenMap ? "right-28 sm:right-auto sm:max-w-md" : "right-32 sm:right-auto sm:max-w-md"
@@ -4639,6 +4882,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                           onClick={() => {
                             stopVoiceGuidance();
                             setActiveOsmGuide(null);
+                            setIsOsmDirectionsDrawerOpen(false);
                           }}
                           className="p-1.5 bg-white/10 hover:bg-white/20 rounded-lg text-white/70 hover:text-white transition-all"
                           title="Clear OSM Guide"
@@ -4652,14 +4896,20 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
               )}
 
               {isLoadingOsrmRoute && (
-                <div className="absolute top-16 right-3 z-[1000] bg-stone-950/90 text-white border border-emerald-500/30 px-4 py-2.5 rounded-2xl shadow-xl backdrop-blur-md flex items-center gap-2.5">
+                <div
+                  style={isFullScreenMap ? { top: safeAreaSubTopCalc } : undefined}
+                  className="absolute top-16 right-3 z-[1000] bg-stone-950/90 text-white border border-emerald-500/30 px-4 py-2.5 rounded-2xl shadow-xl backdrop-blur-md flex items-center gap-2.5"
+                >
                   <Loader2 className="animate-spin text-emerald-400" size={16} />
                   <span className="text-[11px] font-bold text-stone-200 uppercase tracking-wider">Updating OSRM Route...</span>
                 </div>
               )}
 
               {osmGuideError && (
-                <div className="absolute top-16 right-3 z-[1000] bg-rose-950/95 text-rose-100 border border-rose-500/40 px-3.5 py-2.5 rounded-xl shadow-xl max-w-xs text-xs font-semibold flex items-center gap-2">
+                <div
+                  style={isFullScreenMap ? { top: safeAreaSubTopCalc } : undefined}
+                  className="absolute top-16 right-3 z-[1000] bg-rose-950/95 text-rose-100 border border-rose-500/40 px-3.5 py-2.5 rounded-xl shadow-xl max-w-xs text-xs font-semibold flex items-center gap-2"
+                >
                   <AlertCircle size={15} className="text-rose-400 shrink-0" />
                   <span className="flex-1">{osmGuideError}</span>
                   <button type="button" onClick={() => setOsmGuideError(null)} className="text-rose-300 hover:text-white">
@@ -4673,6 +4923,7 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                 <div
                   onTouchStart={(e) => e.stopPropagation()}
                   onWheel={(e) => e.stopPropagation()}
+                  style={isFullScreenMap ? { top: safeAreaSubTopCalc } : undefined}
                   className="absolute top-16 right-3 z-[1000] bg-[#141414]/92 backdrop-blur-md p-3 sm:p-4 rounded-2xl shadow-xl border border-white/10 w-56 sm:w-72 text-white"
                 >
                   <button
@@ -4779,245 +5030,132 @@ DIGITAL ACCEPTANCE LOGGING & AUDIT TRAIL
                 );
               })()}
 
-              {/* Bottom Map Action Buttons (hidden when floating offer bar occupies full-screen bottom) */}
-              {!(isFullScreenMap && activeOffer) && (
+              {/* Bottom Map Action Buttons (hidden when floating offer bar or directions drawer occupies full-screen bottom) */}
+              {!(isFullScreenMap && activeOffer) && !(isFullScreenMap && activeOsmGuide && isOsmDirectionsDrawerOpen) && (
                 <div
                   onTouchStart={(e) => e.stopPropagation()}
                   onWheel={(e) => e.stopPropagation()}
+                  style={isFullScreenMap ? { bottom: 'calc(env(safe-area-inset-bottom, 0px) + 12px)' } : undefined}
                   className="absolute bottom-3 left-3 right-3 sm:left-auto sm:bottom-5 sm:right-5 z-[1000] flex flex-row sm:flex-col gap-2"
                 >
                   <button
                     type="button"
-                    onClick={handleOpenGoogleMaps}
-                    disabled={optimizedOrders.length === 0 && pickUpPoints.length === 0}
-                    className="flex-1 sm:flex-none bg-[#141414]/95 border border-white/15 text-white flex items-center justify-center gap-2 px-3 sm:px-5 py-3 rounded-xl sm:rounded-2xl font-black text-[11px] sm:text-xs uppercase tracking-wider shadow-2xl hover:bg-white/10 disabled:opacity-40 transition-all"
+                    onClick={handleOpenInAppOsmDirections}
+                    disabled={(optimizedOrders.length === 0 && pickUpPoints.length === 0 && !activeOsmGuide) || isLoadingOsrmRoute}
+                    className={cn(
+                      "flex-1 sm:flex-none min-h-[44px] flex items-center justify-center gap-2 px-3 sm:px-5 py-3 rounded-xl sm:rounded-2xl font-black text-[10px] sm:text-xs uppercase tracking-wider shadow-2xl disabled:opacity-40 transition-all cursor-pointer",
+                      isOsmDirectionsDrawerOpen && activeOsmGuide
+                        ? "bg-emerald-500 text-stone-950 border border-emerald-400"
+                        : "bg-[#141414]/95 border border-emerald-500/45 text-emerald-300 hover:bg-emerald-500/15"
+                    )}
                   >
-                    <img src="https://www.google.com/s2/favicons?domain=maps.google.com&sz=32" className="w-4 h-4 sm:w-5 sm:h-5 shrink-0" alt="" />
-                    <span className="truncate">Google Maps</span>
+                    <Navigation size={15} className="shrink-0" />
+                    <span className="truncate whitespace-nowrap">IN-APP OSM OPTIMIZED DIRECTIONS</span>
                   </button>
                   <button
                     type="button"
                     onClick={handleOpenDirections}
                     disabled={(optimizedOrders.length === 0 && pickUpPoints.length === 0) || isLoadingOsrmRoute}
-                    className="flex-1 sm:flex-none bg-emerald-600 hover:bg-emerald-500 text-white flex items-center justify-center gap-2 px-3 sm:px-5 py-3 rounded-xl sm:rounded-2xl font-black text-[11px] sm:text-xs uppercase tracking-wider shadow-2xl shadow-emerald-950/50 disabled:opacity-40 transition-all"
+                    className="flex-1 sm:flex-none min-h-[44px] bg-emerald-600 hover:bg-emerald-500 text-white flex items-center justify-center gap-2 px-3 sm:px-5 py-3 rounded-xl sm:rounded-2xl font-black text-[10px] sm:text-xs uppercase tracking-wider shadow-2xl shadow-emerald-950/50 disabled:opacity-40 transition-all cursor-pointer"
                   >
                     {isLoadingOsrmRoute ? <Loader2 size={16} className="animate-spin shrink-0" /> : <RouteIcon size={16} className="shrink-0" />}
-                    <span className="truncate">OSM Optimized Route</span>
+                    <span className="truncate whitespace-nowrap">OSM Optimized Route</span>
                   </button>
+                </div>
+              )}
+
+              {/* Full-Screen Bottom Slide-Up Directions Drawer (appears ONLY when IN-APP OSM OPTIMIZED DIRECTIONS is pressed) */}
+              {isFullScreenMap && activeOsmGuide && isOsmDirectionsDrawerOpen && (
+                <div
+                  onTouchStart={(e) => e.stopPropagation()}
+                  onWheel={(e) => e.stopPropagation()}
+                  className="absolute inset-x-0 bottom-0 z-[1080] max-h-[68vh] flex flex-col bg-[#141414]/98 backdrop-blur-xl border-t border-emerald-500/40 rounded-t-3xl text-white shadow-2xl"
+                >
+                  <div className="pt-2.5 pb-1 flex justify-center shrink-0">
+                    <div className="w-10 h-1.5 rounded-full bg-white/25" />
+                  </div>
+                  <div className="px-4 sm:px-5 pb-3 border-b border-white/10 flex flex-col gap-3 shrink-0">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 text-emerald-400 text-[10px] font-black uppercase tracking-widest mb-1">
+                          <Navigation size={13} />
+                          <span>In-App OSM Optimized Directions</span>
+                          {activeOsmGuide.isStraightLineFallback && (
+                            <span className="px-2 py-0.5 bg-amber-500/20 text-amber-300 rounded text-[9px]">Direct Bearing</span>
+                          )}
+                        </div>
+                        <h3 className="text-base font-black text-white truncate">{activeOsmGuide.title}</h3>
+                        <div className="flex flex-wrap items-center gap-2.5 text-xs text-white/70 font-bold mt-1 tabular-nums">
+                          <span className="text-emerald-400">{activeOsmGuide.distanceKm} km total</span>
+                          <span className="text-white/30">•</span>
+                          <span>~{activeOsmGuide.durationMins} mins drive</span>
+                          <span className="text-white/30">•</span>
+                          <span>{activeOsmGuide.stops.length} stop{activeOsmGuide.stops.length > 1 ? 's' : ''}</span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setIsOsmDirectionsDrawerOpen(false)}
+                        className="min-h-[44px] px-3.5 py-2 rounded-2xl bg-white/10 hover:bg-white/20 border border-white/15 text-white font-black text-xs uppercase tracking-wider flex items-center gap-1.5 shrink-0 cursor-pointer"
+                        title="Close Directions Drawer"
+                      >
+                        <X size={15} />
+                        <span>Close</span>
+                      </button>
+                    </div>
+                    {directionsHeaderControls}
+                  </div>
+                  <div className="px-4 sm:px-5 pb-[calc(1rem+env(safe-area-inset-bottom,0px))] overflow-y-auto custom-scrollbar">
+                    {directionsDrawerBody}
+                  </div>
                 </div>
               )}
             </div>
 
-            {/* Interactive In-App OSM Route Guide Panel (Turn-by-Turn Steps & Mode Switcher) */}
-            {activeOsmGuide && (
+            {/* Embedded In-App OSM Route Guide Panel (appears ONLY when IN-APP OSM OPTIMIZED DIRECTIONS is pressed) */}
+            {!isFullScreenMap && activeOsmGuide && isOsmDirectionsDrawerOpen && (
               <div className="bg-[#141414] border border-emerald-500/30 rounded-[2rem] p-5 text-white shadow-2xl">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-white/10">
-                  <div>
-                    <div className="flex items-center gap-2 text-emerald-400 text-[10px] font-black uppercase tracking-widest mb-1">
-                      <Navigation size={13} />
-                      <span>In-App OSM Optimized Directions</span>
-                      {activeOsmGuide.isStraightLineFallback && (
-                        <span className="px-2 py-0.5 bg-amber-500/20 text-amber-300 rounded text-[9px]">Direct Bearing</span>
-                      )}
+                <div className="flex flex-col gap-3 pb-4 border-b border-white/10">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 text-emerald-400 text-[10px] font-black uppercase tracking-widest mb-1">
+                        <Navigation size={13} />
+                        <span>In-App OSM Optimized Directions</span>
+                        {activeOsmGuide.isStraightLineFallback && (
+                          <span className="px-2 py-0.5 bg-amber-500/20 text-amber-300 rounded text-[9px]">Direct Bearing</span>
+                        )}
+                      </div>
+                      <h3 className="text-base sm:text-lg font-black text-white">{activeOsmGuide.title}</h3>
+                      <div className="flex flex-wrap items-center gap-3 text-xs text-white/70 font-bold mt-1 tabular-nums">
+                        <span className="text-emerald-400">{activeOsmGuide.distanceKm} km total</span>
+                        <span className="text-white/30">•</span>
+                        <span>~{activeOsmGuide.durationMins} mins drive</span>
+                        <span className="text-white/30">•</span>
+                        <span>{activeOsmGuide.stops.length} stop{activeOsmGuide.stops.length > 1 ? 's' : ''}</span>
+                      </div>
                     </div>
-                    <h3 className="text-base sm:text-lg font-black text-white">{activeOsmGuide.title}</h3>
-                    <div className="flex flex-wrap items-center gap-3 text-xs text-white/70 font-bold mt-1">
-                      <span className="text-emerald-400">{activeOsmGuide.distanceKm} km total</span>
-                      <span className="text-white/30">•</span>
-                      <span>~{activeOsmGuide.durationMins} mins drive</span>
-                      <span className="text-white/30">•</span>
-                      <span>{activeOsmGuide.stops.length} stop{activeOsmGuide.stops.length > 1 ? 's' : ''}</span>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => {
-                        const next = !voiceNavEnabled;
-                        setVoiceNavEnabled(next);
-                        if (next && activeOsmGuide.steps[activeGuideStepIdx]) {
-                          speakNavigationInstruction(activeOsmGuide.steps[activeGuideStepIdx].instruction, true);
-                        }
-                      }}
-                      className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider border flex items-center gap-1.5 transition-all ${
-                        voiceNavEnabled
-                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50'
-                          : 'bg-white/5 text-white/60 border-white/10 hover:bg-white/10'
-                      }`}
+                      onClick={() => setIsOsmDirectionsDrawerOpen(false)}
+                      className="min-h-[44px] px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-white font-black text-xs uppercase tracking-wider flex items-center gap-1.5 shrink-0 cursor-pointer"
+                      title="Close Directions Section"
                     >
-                      {voiceNavEnabled ? <Volume2 size={13} /> : <VolumeX size={13} />}
-                      <span>{voiceNavEnabled ? 'Voice On' : 'Voice Muted'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const prevIdx = Math.max(0, activeGuideStepIdx - 1);
-                        const step = activeOsmGuide.steps[prevIdx];
-                        if (!step) return;
-                        setActiveGuideStepIdx(prevIdx);
-                        setStepFocusTarget({ lat: step.location[0], lng: step.location[1], seq: Date.now() });
-                        if (voiceNavEnabled) speakNavigationInstruction(step.instruction, true);
-                      }}
-                      disabled={activeGuideStepIdx <= 0}
-                      className="p-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-white disabled:opacity-30 transition-all"
-                      title="Previous Turn"
-                    >
-                      <SkipBack size={13} />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const step = activeOsmGuide.steps[activeGuideStepIdx];
-                        if (step) speakNavigationInstruction(step.instruction, true);
-                      }}
-                      className="px-2.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-[10px] font-black uppercase tracking-wider text-emerald-300 flex items-center gap-1 transition-all"
-                      title="Speak Current Step"
-                    >
-                      <Volume2 size={12} />
-                      <span>Speak</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const nextIdx = Math.min(activeOsmGuide.steps.length - 1, activeGuideStepIdx + 1);
-                        const step = activeOsmGuide.steps[nextIdx];
-                        if (!step) return;
-                        setActiveGuideStepIdx(nextIdx);
-                        setStepFocusTarget({ lat: step.location[0], lng: step.location[1], seq: Date.now() });
-                        if (voiceNavEnabled) speakNavigationInstruction(step.instruction, true);
-                      }}
-                      disabled={activeGuideStepIdx >= activeOsmGuide.steps.length - 1}
-                      className="p-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-white disabled:opacity-30 transition-all"
-                      title="Next Turn"
-                    >
-                      <SkipForward size={13} />
-                    </button>
-                    {pickUpPoints.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => void buildAndShowOsmGuide('pickup')}
-                        className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider border transition-all ${
-                          activeOsmGuide.mode === 'pickup'
-                            ? 'bg-amber-500 text-stone-950 border-amber-400'
-                            : 'bg-white/5 text-white/75 border-white/10 hover:bg-white/10'
-                        }`}
-                      >
-                        Pickup Route
-                      </button>
-                    )}
-                    {optimizedOrders.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => void buildAndShowOsmGuide('delivery')}
-                        className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider border transition-all ${
-                          activeOsmGuide.mode === 'delivery'
-                            ? 'bg-emerald-500 text-stone-950 border-emerald-400'
-                            : 'bg-white/5 text-white/75 border-white/10 hover:bg-white/10'
-                        }`}
-                      >
-                        Delivery Route
-                      </button>
-                    )}
-                    {pickUpPoints.length > 0 && optimizedOrders.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => void buildAndShowOsmGuide('combined')}
-                        className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider border transition-all ${
-                          activeOsmGuide.mode === 'combined'
-                            ? 'bg-primary text-white border-primary'
-                            : 'bg-white/5 text-white/75 border-white/10 hover:bg-white/10'
-                        }`}
-                      >
-                        Full Trip
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => setIsOsmGuideStepsOpen(prev => !prev)}
-                      className="px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider bg-white/10 hover:bg-white/15 text-white flex items-center gap-1"
-                    >
-                      {isOsmGuideStepsOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                      <span>{isOsmGuideStepsOpen ? 'Hide Steps' : 'Show Steps'}</span>
+                      <X size={15} />
+                      <span>Close</span>
                     </button>
                   </div>
+                  {directionsHeaderControls}
                 </div>
-
-                {/* Ordered Stops Summary */}
-                <div className="flex flex-wrap gap-2 py-3 border-b border-white/10">
-                  {activeOsmGuide.stops.map((stop, idx) => (
-                    <button
-                      key={`${stop.kind}-${stop.id}`}
-                      type="button"
-                      onClick={() => setStepFocusTarget({ lat: stop.lat, lng: stop.lng, seq: Date.now() })}
-                      className={`px-3 py-1.5 rounded-xl text-left border text-[11px] flex items-center gap-2 transition-all ${
-                        stop.kind === 'pickup'
-                          ? 'bg-amber-500/10 border-amber-500/30 text-amber-200 hover:bg-amber-500/20'
-                          : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200 hover:bg-emerald-500/20'
-                      }`}
-                    >
-                      <span className="font-black">{idx + 1}.</span>
-                      <span className="font-bold truncate max-w-[180px]">{stop.label}</span>
-                    </button>
-                  ))}
-                </div>
-
-                {/* Scrollable Step-by-Step Turn-by-Turn Instructions */}
-                {isOsmGuideStepsOpen && (
-                  <div className="mt-3 space-y-2 max-h-72 overflow-y-auto pr-1 custom-scrollbar">
-                    {activeOsmGuide.steps.map((step, idx) => {
-                      const isSelected = idx === activeGuideStepIdx;
-                      return (
-                        <button
-                          key={`osm-step-${idx}`}
-                          type="button"
-                          onClick={() => {
-                            setActiveGuideStepIdx(idx);
-                            setStepFocusTarget({ lat: step.location[0], lng: step.location[1], seq: Date.now() + idx });
-                            if (voiceNavEnabled) {
-                              speakNavigationInstruction(step.instruction, true);
-                            }
-                          }}
-                          className={`w-full text-left p-3 rounded-xl border transition-all flex items-center gap-3 ${
-                            isSelected
-                              ? 'bg-emerald-500/20 border-emerald-400/60 text-white'
-                              : 'bg-white/5 border-white/10 text-white/80 hover:bg-white/10'
-                          }`}
-                        >
-                          <div className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
-                            isSelected ? 'bg-emerald-500 text-stone-950' : 'bg-white/10 text-emerald-400'
-                          }`}>
-                            {step.maneuverModifier?.includes('left') ? (
-                              <CornerUpLeft size={16} />
-                            ) : step.maneuverModifier?.includes('right') ? (
-                              <CornerUpRight size={16} />
-                            ) : step.maneuverType === 'arrive' ? (
-                              <Flag size={15} />
-                            ) : (
-                              <ArrowUp size={16} />
-                            )}
-                          </div>
-                          <div className="flex-1 min-w-0">
-                            <div className="text-xs font-extrabold leading-snug">{step.instruction}</div>
-                            {step.streetName && (
-                              <div className="text-[10px] text-white/45 truncate mt-0.5">{step.streetName}</div>
-                            )}
-                          </div>
-                          <div className="text-right shrink-0">
-                            <div className="text-xs font-black text-emerald-400">{formatStepDistance(step.distanceMeters)}</div>
-                            {step.durationSeconds > 0 && (
-                              <div className="text-[10px] text-white/40">{Math.max(1, Math.round(step.durationSeconds / 60))}m</div>
-                            )}
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
+                {directionsDrawerBody}
               </div>
             )}
           </div>
-        ) : viewMode === 'earnings' ? (
+          );
+
+          return isFullScreenMap && typeof document !== 'undefined'
+            ? createPortal(mapShellNode, document.body)
+            : mapShellNode;
+        })() : viewMode === 'earnings' ? (
           <motion.div
             initial={{ opacity: 0, y: 15 }}
             animate={{ opacity: 1, y: 0 }}

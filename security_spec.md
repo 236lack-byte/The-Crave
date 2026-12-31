@@ -8,6 +8,7 @@
 5. **Relational Subcollection Integrity**: Order chat messages (`/orders/{orderId}/messages/{messageId}`) validate against the parent `/orders/{orderId}` (`customerId`, `restaurantId`), and team chat messages (`/team_chats/{chatId}/messages/{messageId}`) require membership on `/team_chats/{chatId}`.
 6. **Terminal & Ledger Integrity**: Accounting, ERP, reconciliation, SARS, and Paystack fulfillment collections are restricted to verified admins/accountants (`request.auth != null`).
 7. **Path & Field Bounds**: Every document ID path variable enforces `isValidId(id)` (`<= 128` chars, safe characters), every string validates `.size()` upper bounds, and updates validate both schema shape and `affectedKeys().hasOnly(...)`.
+8. **Non-PII Push Routing Separation**: Device token records containing email metadata (`/push_tokens/{tokenId}`) stay scoped to the token owner, admins, owners, and accountants, while cross-user and background webhook/timer push delivery resolves tokens through single-document gets on `/push_routes/{routeId}` (containing only opaque Expo push tokens and deterministic UID/hashed-email/restaurant/role/live-driver keys with zero PII, with `allow list` still restricted to admins/accountants) and `/driver_locations/{driverId}.activePushToken`.
 
 ## 2. Adversarial "Dirty Dozen" Test Payloads (Expected: `PERMISSION_DENIED`)
 1. **Unauthenticated read of `/users/victim_uid`**: Fails because `users` requires owner, admin, or scoped manager auth.

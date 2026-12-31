@@ -6,7 +6,8 @@ import {
   isUsingAdminSdkBackend,
   verifySignedInCaller,
   verifyFirebaseToken,
-  verifyAdminCaller
+  verifyAdminCaller,
+  verifyAdminOrAccountantCaller
 } from "../firebaseBackend.js";
 import { extractFirebaseIdToken } from "../authAndRest.js";
 import {
@@ -18,7 +19,14 @@ import {
   isSystemOwnerEmailServer,
   toMillisSafe,
   expoTokenProjectCache,
-  ADMIN_PUSH_ROLES
+  ADMIN_PUSH_ROLES,
+  STAFF_ROUTE_ROLES,
+  hashPushEmail,
+  upsertPushRouteToken,
+  removePushRouteToken,
+  clearDriverLivePushRoute,
+  readPushRouteTokens,
+  buildPushRouteDocId
 } from "../services/expoPushService.js";
 
 export function registerPushAndDispatchRoutes(app: express.Express, server: http.Server) {
@@ -28,10 +36,10 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
   app.post(["/api/save-push-token", "/api/save-token"], async (req: express.Request, res: express.Response) => {
     const rawToken = req.body?.pushToken || req.body?.expoPushToken || req.body?.token;
     const resolvedToken = typeof rawToken === 'string' ? rawToken.trim() : '';
-    const userId = typeof req.body?.userId === 'string' && req.body.userId.trim() ? req.body.userId.trim() : null;
+    const rawUserId = typeof req.body?.userId === 'string' && req.body.userId.trim() ? req.body.userId.trim() : null;
     const rawEmail = typeof req.body?.userEmail === 'string' && req.body.userEmail.includes('@') ? req.body.userEmail.trim() : '';
     const emailLower = rawEmail ? rawEmail.toLowerCase() : null;
-    const restaurantId = typeof req.body?.restaurantId === 'string' && req.body.restaurantId.trim() ? req.body.restaurantId.trim() : null;
+    const requestedRestaurantId = typeof req.body?.restaurantId === 'string' && req.body.restaurantId.trim() ? req.body.restaurantId.trim() : null;
     const action = typeof req.body?.action === 'string' ? req.body.action.trim().toLowerCase() : 'register';
     const platform = typeof req.body?.platform === 'string' ? req.body.platform.trim() : null;
     const userAgent = typeof req.body?.userAgent === 'string' ? req.body.userAgent : null;
@@ -44,11 +52,114 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
       return res.status(503).json({ success: false, error: "Push token database is unavailable" });
     }
 
+    const caller = await verifySignedInCaller(req);
+    if (!caller) {
+      return res.status(202).json({
+        success: false,
+        authRequired: true,
+        cachedOnly: true,
+        message: "Sign-in is required before syncing Expo push token to Firestore."
+      });
+    }
+
+    const isPrivilegedCaller = ["owner", "admin", "admin_senior", "admin_junior"].includes(caller.role);
+    const userId = isPrivilegedCaller && rawUserId ? rawUserId : caller.uid;
+    const resolvedEmailLower = (!isPrivilegedCaller || !emailLower)
+      ? (caller.email || emailLower || null)
+      : emailLower;
+    const resolvedRole = (caller.role || 'customer').toLowerCase();
+
     try {
       const tokenDocRef = db.collection("push_tokens").doc(encodeURIComponent(resolvedToken));
 
+      const resolveVerifiedAssignedRestaurantIds = async (targetUid: string, targetEmailLower: string | null): Promise<Set<string>> => {
+        const assignedIds = new Set<string>();
+
+        try {
+          const uSnap = await db.collection("users").doc(targetUid).get();
+          const uRid = uSnap.exists ? uSnap.data()?.restaurantId : null;
+          if (typeof uRid === 'string' && uRid.trim()) {
+            assignedIds.add(uRid.trim());
+          }
+        } catch {}
+
+        if (targetEmailLower) {
+          const authEmailVariants = Array.from(new Set([targetEmailLower, rawEmail].filter((v): v is string => Boolean(v && v.includes('@')))));
+          for (const authIdVariant of authEmailVariants) {
+            try {
+              const directAuthSnap = await db.collection('authorized_users').doc(authIdVariant).get();
+              const directRid = directAuthSnap.exists ? directAuthSnap.data()?.restaurantId : null;
+              if (typeof directRid === 'string' && directRid.trim()) {
+                assignedIds.add(directRid.trim());
+              }
+            } catch {}
+            try {
+              const authByEmailSnap = await db.collection('authorized_users').where('email', '==', authIdVariant).limit(5).get();
+              authByEmailSnap.forEach((d: any) => {
+                const authRid = d.data()?.restaurantId;
+                if (typeof authRid === 'string' && authRid.trim()) {
+                  assignedIds.add(authRid.trim());
+                }
+              });
+            } catch {}
+          }
+
+          const emailVariants = Array.from(new Set([rawEmail, targetEmailLower].filter((v): v is string => Boolean(v && v.includes('@')))));
+          for (const field of ['ownerEmail', 'assignedEmail', 'email'] as const) {
+            for (const variant of emailVariants) {
+              try {
+                const restSnap = await db.collection('restaurants').where(field, '==', variant).get();
+                restSnap.forEach((d: any) => {
+                  if (d.id) assignedIds.add(d.id);
+                });
+              } catch {}
+            }
+          }
+
+          // Case-insensitive fallback scan of public restaurant catalog docs
+          try {
+            const allRestsSnap = await db.collection('restaurants').get();
+            allRestsSnap.forEach((d: any) => {
+              const r = d.data() || {};
+              const restEmails = [r.ownerEmail, r.assignedEmail, r.email]
+                .filter((v): v is string => typeof v === 'string' && v.includes('@'))
+                .map((v) => v.trim().toLowerCase());
+              const restUids = [r.ownerId, r.userId].filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+              if (restEmails.includes(targetEmailLower) || restUids.includes(targetUid)) {
+                assignedIds.add(d.id);
+              }
+            });
+          } catch {}
+        }
+
+        // Only accept requestedRestaurantId if caller is explicitly assigned to that restaurant
+        if (requestedRestaurantId) {
+          if (assignedIds.has(requestedRestaurantId)) {
+            assignedIds.add(requestedRestaurantId);
+          } else if (targetEmailLower) {
+            try {
+              const reqRestSnap = await db.collection('restaurants').doc(requestedRestaurantId).get();
+              if (reqRestSnap.exists) {
+                const r = reqRestSnap.data() || {};
+                const explicitEmails = [r.ownerEmail, r.assignedEmail, r.email]
+                  .filter((v): v is string => typeof v === 'string' && v.includes('@'))
+                  .map((v) => v.trim().toLowerCase());
+                if (explicitEmails.includes(targetEmailLower)) {
+                  assignedIds.add(requestedRestaurantId);
+                }
+              }
+            } catch {}
+          }
+        }
+
+        return assignedIds;
+      };
+
       if (action === 'logout') {
-        console.log(`[Expo Push] Disassociating push token "${resolvedToken.substring(0, 25)}..." on logout for user: ${userId || 'unknown'}`);
+        console.log(`[Expo Push] Disassociating push token "${resolvedToken.substring(0, 25)}..." on logout for user: ${userId}`);
+        const assignedRids = await resolveVerifiedAssignedRestaurantIds(userId, resolvedEmailLower);
+        if (requestedRestaurantId) assignedRids.add(requestedRestaurantId);
+
         await tokenDocRef.set({
           pushToken: resolvedToken,
           userId: null,
@@ -59,58 +170,74 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
           updatedAt: FieldValue.serverTimestamp()
         }, { merge: true });
 
-        if (userId) {
-          const userDoc = db.collection("users").doc(userId);
-          const userSnap = await userDoc.get();
-          if (userSnap.exists) {
-            const uData = userSnap.data() || {};
-            const remaining = (Array.isArray(uData.pushTokens) ? uData.pushTokens : [])
-              .filter((t: unknown) => typeof t === 'string' && t.trim() !== resolvedToken && isValidExpoPushToken(t.trim()));
-            const nextPrimary = uData.pushToken === resolvedToken ? (remaining[0] || null) : (uData.pushToken || null);
-            await userDoc.set({
-              pushToken: nextPrimary,
-              pushTokens: remaining,
-              pushTokenUpdatedAt: FieldValue.serverTimestamp()
-            }, { merge: true });
-          }
-        }
-
-        return res.status(200).json({ success: true, message: "Push token disassociated on logout." });
-      }
-
-      console.log(`[Expo Push] Registering push token "${resolvedToken.substring(0, 25)}..." for user: ${userId || emailLower || 'anonymous'}`);
-
-      let resolvedUserEmail = emailLower;
-      let resolvedRestaurantId = restaurantId;
-      let existingTokens: string[] = [];
-
-      if (userId) {
         const userDoc = db.collection("users").doc(userId);
         const userSnap = await userDoc.get();
         if (userSnap.exists) {
           const uData = userSnap.data() || {};
-          if (!resolvedUserEmail && typeof uData.email === 'string' && uData.email.includes('@')) {
-            resolvedUserEmail = uData.email.trim().toLowerCase();
-          }
-          if (!resolvedRestaurantId && typeof uData.restaurantId === 'string' && uData.restaurantId.trim()) {
-            resolvedRestaurantId = uData.restaurantId.trim();
-          }
-          if (Array.isArray(uData.pushTokens)) {
-            existingTokens = uData.pushTokens
-              .map((t: unknown) => (typeof t === 'string' ? t.trim() : ''))
-              .filter((t: string) => isValidExpoPushToken(t));
-          }
+          const remaining = (Array.isArray(uData.pushTokens) ? uData.pushTokens : [])
+            .filter((t: unknown) => typeof t === 'string' && t.trim() !== resolvedToken && isValidExpoPushToken(t.trim()));
+          const nextPrimary = uData.pushToken === resolvedToken ? (remaining[0] || null) : (uData.pushToken || null);
+          await userDoc.set({
+            pushToken: nextPrimary,
+            pushTokens: remaining,
+            pushTokenUpdatedAt: FieldValue.serverTimestamp()
+          }, { merge: true });
         }
 
+        const emailHash = hashPushEmail(resolvedEmailLower);
+        await Promise.allSettled([
+          removePushRouteToken({ routeType: 'user', key: userId, ownerUid: userId, token: resolvedToken }),
+          ...(emailHash ? [removePushRouteToken({ routeType: 'email_hash', key: emailHash, ownerUid: userId, emailHash, token: resolvedToken })] : []),
+          ...((STAFF_ROUTE_ROLES as readonly string[]).includes(resolvedRole)
+            ? [removePushRouteToken({ routeType: 'role', key: resolvedRole, role: resolvedRole, token: resolvedToken })]
+            : []),
+          ...Array.from(assignedRids).map((rid) =>
+            removePushRouteToken({ routeType: 'restaurant', key: rid, restaurantId: rid, token: resolvedToken })
+          ),
+          clearDriverLivePushRoute(userId, userId)
+        ]);
+
+        try {
+          const driverLocRef = db.collection("driver_locations").doc(userId);
+          const driverLocSnap = await driverLocRef.get();
+          if (driverLocSnap.exists && driverLocSnap.data()?.activePushToken === resolvedToken) {
+            await driverLocRef.set({
+              activePushToken: null,
+              activePushTokenUpdatedAt: null
+            }, { merge: true });
+          }
+        } catch {}
+
+        return res.status(200).json({ success: true, message: "Push token disassociated on logout." });
+      }
+
+      console.log(`[Expo Push] Registering push token "${resolvedToken.substring(0, 25)}..." for user: ${userId} (${resolvedEmailLower || 'no-email'})`);
+
+      const assignedRestaurantIds = await resolveVerifiedAssignedRestaurantIds(userId, resolvedEmailLower);
+      const primaryRestaurantId = requestedRestaurantId && assignedRestaurantIds.has(requestedRestaurantId)
+        ? requestedRestaurantId
+        : (Array.from(assignedRestaurantIds)[0] || null);
+
+      let existingTokens: string[] = [];
+      const userDoc = db.collection("users").doc(userId);
+      const userSnap = await userDoc.get().catch(() => null);
+      if (userSnap && userSnap.exists) {
+        const uData = userSnap.data() || {};
+        if (Array.isArray(uData.pushTokens)) {
+          existingTokens = uData.pushTokens
+            .map((t: unknown) => (typeof t === 'string' ? t.trim() : ''))
+            .filter((t: string) => isValidExpoPushToken(t));
+        }
         const updatedTokens = Array.from(new Set([...existingTokens, resolvedToken]));
         await userDoc.set({
           pushToken: resolvedToken,
           pushTokens: updatedTokens,
           pushTokenUpdatedAt: FieldValue.serverTimestamp()
-        }, { merge: true });
+        }, { merge: true }).catch((uErr: any) => {
+          console.warn("[Expo Push] Non-fatal users doc token merge note:", uErr?.message || uErr);
+        });
       }
 
-      // Store in central push_tokens collection without clobbering existing user links if this call is anonymous
       const expoExperienceId = typeof req.body?.experienceId === 'string' && req.body.experienceId.trim()
         ? req.body.experienceId.trim()
         : (typeof req.body?.expoExperienceId === 'string' && req.body.expoExperienceId.trim() ? req.body.expoExperienceId.trim() : null);
@@ -118,29 +245,10 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
         expoTokenProjectCache.set(resolvedToken, expoExperienceId);
       }
 
-      if (!resolvedRestaurantId && resolvedUserEmail) {
-        try {
-          const directAuthSnap = await db.collection('authorized_users').doc(resolvedUserEmail).get();
-          const directRid = directAuthSnap.exists ? directAuthSnap.data()?.restaurantId : null;
-          if (typeof directRid === 'string' && directRid.trim()) {
-            resolvedRestaurantId = directRid.trim();
-          } else {
-            const authByEmailSnap = await db.collection('authorized_users')
-              .where('email', '==', resolvedUserEmail)
-              .limit(1)
-              .get();
-            if (!authByEmailSnap.empty) {
-              const authRid = authByEmailSnap.docs[0].data()?.restaurantId;
-              if (typeof authRid === 'string' && authRid.trim()) {
-                resolvedRestaurantId = authRid.trim();
-              }
-            }
-          }
-        } catch {}
-      }
-
       const tokenPayload: Record<string, any> = {
         pushToken: resolvedToken,
+        userId,
+        role: resolvedRole,
         userAgent: userAgent || req.headers['user-agent'] || null,
         updatedAt: FieldValue.serverTimestamp(),
         loggedOutAt: null,
@@ -149,29 +257,342 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
       };
       if (expoExperienceId) tokenPayload.expoExperienceId = expoExperienceId;
       if (platform) tokenPayload.platform = platform;
-      if (userId) tokenPayload.userId = userId;
-      if (resolvedUserEmail) {
-        tokenPayload.userEmail = resolvedUserEmail;
-        tokenPayload.userEmailLower = resolvedUserEmail;
+      if (resolvedEmailLower) {
+        tokenPayload.userEmail = resolvedEmailLower;
+        tokenPayload.userEmailLower = resolvedEmailLower;
       }
-      if (resolvedRestaurantId) {
-        tokenPayload.restaurantId = resolvedRestaurantId;
-      }
+      tokenPayload.restaurantId = primaryRestaurantId || null;
 
       await tokenDocRef.set(tokenPayload, { merge: true });
 
-      if (resolvedRestaurantId) {
-        void dispatchMissedOrdersForRestaurant(resolvedRestaurantId);
+      const emailHash = hashPushEmail(resolvedEmailLower);
+      const routeOps: Array<{ label: string; promise: Promise<boolean> }> = [
+        {
+          label: `uid_${userId}`,
+          promise: upsertPushRouteToken({
+            routeType: 'user',
+            key: userId,
+            ownerUid: userId,
+            token: resolvedToken,
+            experienceId: expoExperienceId
+          })
+        },
+        ...(emailHash
+          ? [{
+              label: `em_${emailHash}`,
+              promise: upsertPushRouteToken({
+                routeType: 'email_hash',
+                key: emailHash,
+                ownerUid: userId,
+                emailHash,
+                token: resolvedToken,
+                experienceId: expoExperienceId
+              })
+            }]
+          : []),
+        ...((STAFF_ROUTE_ROLES as readonly string[]).includes(resolvedRole)
+          ? [{
+              label: `role_${resolvedRole}`,
+              promise: upsertPushRouteToken({
+                routeType: 'role',
+                key: resolvedRole,
+                role: resolvedRole,
+                ownerUid: userId,
+                token: resolvedToken,
+                experienceId: expoExperienceId
+              })
+            }]
+          : []),
+        ...Array.from(assignedRestaurantIds).map((rid) => ({
+          label: `rest_${rid}`,
+          promise: upsertPushRouteToken({
+            routeType: 'restaurant',
+            key: rid,
+            restaurantId: rid,
+            ownerUid: userId,
+            emailHash: emailHash || null,
+            token: resolvedToken,
+            experienceId: expoExperienceId
+          })
+        }))
+      ];
+      const routeResults = await Promise.allSettled(routeOps.map((op) => op.promise));
+      routeResults.forEach((result, idx) => {
+        if (result.status === 'rejected' || (result.status === 'fulfilled' && !result.value)) {
+          console.warn(`[PushRoute] Sync warning for ${routeOps[idx]?.label}:`, result.status === 'rejected' ? result.reason : 'write returned false');
+        }
+      });
+
+      // If this user is currently broadcasting as an active online driver, update their live driver route immediately
+      try {
+        const drvLocSnap = await db.collection("driver_locations").doc(userId).get().catch(() => null);
+        if (drvLocSnap && drvLocSnap.exists) {
+          const dl = drvLocSnap.data() || {};
+          if (dl.status === 'online' && dl.trackingActive !== false) {
+            await db.collection("driver_locations").doc(userId).set({
+              activePushToken: resolvedToken,
+              activePushTokenUpdatedAt: new Date().toISOString()
+            }, { merge: true }).catch(() => {});
+            await upsertPushRouteToken({
+              routeType: 'driver_live',
+              key: userId,
+              driverId: userId,
+              ownerUid: userId,
+              token: resolvedToken,
+              exclusive: true
+            });
+          }
+        }
+      } catch {}
+
+      for (const rid of assignedRestaurantIds) {
+        void dispatchMissedOrdersForRestaurant(rid);
       }
 
       return res.status(200).json({ 
         success: true, 
         message: "Push token registered successfully!",
-        pushToken: resolvedToken 
+        pushToken: resolvedToken,
+        assignedRestaurantIds: Array.from(assignedRestaurantIds)
       });
     } catch (err: any) {
       console.error("[Expo Push] Error saving push token to database:", err?.message || err);
       return res.status(500).json({ success: false, error: "Failed to save push token" });
+    }
+  });
+
+  app.post("/api/admin/backfill-push-routes", async (req: express.Request, res: express.Response) => {
+    if (!db) return res.status(503).json({ success: false, error: "Database unavailable" });
+    const adminCaller = await verifyAdminCaller(req);
+    if (!adminCaller) {
+      return res.status(401).json({ success: false, error: "Admin sign-in required" });
+    }
+
+    try {
+      const [restSnap, authSnap, usersSnap, tokensSnap, drvLocSnap] = await Promise.all([
+        db.collection("restaurants").get(),
+        db.collection("authorized_users").get(),
+        db.collection("users").get(),
+        db.collection("push_tokens").get(),
+        db.collection("driver_locations").where("status", "==", "online").get()
+      ]);
+
+      const tokensByUid = new Map<string, Set<string>>();
+      const tokensByEmail = new Map<string, Set<string>>();
+      const uidByEmail = new Map<string, string>();
+      const roleByEmail = new Map<string, string>();
+      const restaurantIdsByEmail = new Map<string, Set<string>>();
+      const restaurantIdsByUid = new Map<string, Set<string>>();
+      const tokensByRestaurant = new Map<string, Set<string>>();
+      const tokensByRole = new Map<string, Set<string>>();
+      const experienceByToken = new Map<string, string>();
+
+      const addMapSet = (map: Map<string, Set<string>>, key: string, val: string) => {
+        if (!key || !val) return;
+        const set = map.get(key) || new Set<string>();
+        set.add(val);
+        map.set(key, set);
+      };
+
+      // 1. Collect restaurant email/uid links
+      const restaurantNames = new Map<string, string>();
+      restSnap.forEach((docSnap: any) => {
+        const r = docSnap.data() || {};
+        restaurantNames.set(docSnap.id, String(r.name || docSnap.id));
+        [r.ownerEmail, r.assignedEmail, r.email].forEach((em: unknown) => {
+          if (typeof em === "string" && em.includes("@")) {
+            addMapSet(restaurantIdsByEmail, em.trim().toLowerCase(), docSnap.id);
+          }
+        });
+        [r.ownerId, r.userId].forEach((uid: unknown) => {
+          if (typeof uid === "string" && uid.trim() && !uid.includes("@")) {
+            addMapSet(restaurantIdsByUid, uid.trim(), docSnap.id);
+          }
+        });
+      });
+
+      // 2. Collect authorized_users email -> restaurant/role links
+      authSnap.forEach((docSnap: any) => {
+        const a = docSnap.data() || {};
+        const em = String(a.email || docSnap.id || "").trim().toLowerCase();
+        const role = String(a.role || "").trim().toLowerCase();
+        const rid = typeof a.restaurantId === "string" ? a.restaurantId.trim() : "";
+        if (em.includes("@")) {
+          if (role) roleByEmail.set(em, role);
+          if (rid) addMapSet(restaurantIdsByEmail, em, rid);
+        }
+        [a.uid, a.accessCodeVerifiedUid].forEach((uid: unknown) => {
+          if (typeof uid === "string" && uid.trim()) {
+            if (em.includes("@") && !uidByEmail.has(em)) uidByEmail.set(em, uid.trim());
+            if (rid) addMapSet(restaurantIdsByUid, uid.trim(), rid);
+          }
+        });
+      });
+
+      // 3. Collect tokens from users
+      usersSnap.forEach((docSnap: any) => {
+        const u = docSnap.data() || {};
+        const uid = docSnap.id;
+        const em = typeof u.email === "string" && u.email.includes("@") ? u.email.trim().toLowerCase() : "";
+        if (em && !uidByEmail.has(em)) uidByEmail.set(em, uid);
+        const rid = typeof u.restaurantId === "string" ? u.restaurantId.trim() : "";
+        let role = String(u.role || (em ? roleByEmail.get(em) || "" : "") || "").trim().toLowerCase();
+        if (em && isSystemOwnerEmailServer(em)) role = "owner";
+        if (rid) addMapSet(restaurantIdsByUid, uid, rid);
+        if (rid && em) addMapSet(restaurantIdsByEmail, em, rid);
+
+        const userTokens = new Set<string>();
+        if (isValidExpoPushToken(u.pushToken)) userTokens.add(u.pushToken.trim());
+        if (isValidExpoPushToken(u.expoPushToken)) userTokens.add(u.expoPushToken.trim());
+        if (Array.isArray(u.pushTokens)) {
+          u.pushTokens.forEach((t: unknown) => {
+            if (isValidExpoPushToken(t)) userTokens.add(t.trim());
+          });
+        }
+
+        const rids = new Set<string>([
+          ...(restaurantIdsByUid.get(uid) || []),
+          ...(em ? restaurantIdsByEmail.get(em) || [] : [])
+        ]);
+
+        userTokens.forEach((tok) => {
+          addMapSet(tokensByUid, uid, tok);
+          if (em) addMapSet(tokensByEmail, em, tok);
+          rids.forEach((rId) => addMapSet(tokensByRestaurant, rId, tok));
+          if ((STAFF_ROUTE_ROLES as readonly string[]).includes(role)) {
+            addMapSet(tokensByRole, role, tok);
+          }
+        });
+      });
+
+      // 4. Collect active tokens from push_tokens collection
+      tokensSnap.forEach((docSnap: any) => {
+        const d = docSnap.data() || {};
+        if (d.loggedOutAt) return;
+        const tok = isValidExpoPushToken(d.pushToken) ? d.pushToken.trim() : "";
+        if (!tok) return;
+        if (typeof d.expoExperienceId === "string" && d.expoExperienceId.trim()) {
+          experienceByToken.set(tok, d.expoExperienceId.trim());
+        }
+        const uid = typeof d.userId === "string" ? d.userId.trim() : "";
+        const em = typeof (d.userEmailLower || d.userEmail) === "string" && String(d.userEmailLower || d.userEmail).includes("@")
+          ? String(d.userEmailLower || d.userEmail).trim().toLowerCase()
+          : "";
+        if (em && uid && !uidByEmail.has(em)) uidByEmail.set(em, uid);
+        const rid = typeof d.restaurantId === "string" ? d.restaurantId.trim() : "";
+        let role = String(d.role || (em ? roleByEmail.get(em) || "" : "") || "").trim().toLowerCase();
+        if (em && isSystemOwnerEmailServer(em)) role = "owner";
+
+        const rids = new Set<string>([
+          ...(rid ? [rid] : []),
+          ...(uid ? restaurantIdsByUid.get(uid) || [] : []),
+          ...(em ? restaurantIdsByEmail.get(em) || [] : [])
+        ]);
+
+        if (uid) addMapSet(tokensByUid, uid, tok);
+        if (em) addMapSet(tokensByEmail, em, tok);
+        rids.forEach((rId) => addMapSet(tokensByRestaurant, rId, tok));
+        if ((STAFF_ROUTE_ROLES as readonly string[]).includes(role)) {
+          addMapSet(tokensByRole, role, tok);
+        }
+      });
+
+      let syncedCount = 0;
+      const tasks: Array<Promise<boolean>> = [];
+
+      for (const [uid, toks] of tokensByUid.entries()) {
+        for (const tok of toks) {
+          tasks.push(upsertPushRouteToken({
+            routeType: "user",
+            key: uid,
+            ownerUid: uid,
+            token: tok,
+            experienceId: experienceByToken.get(tok) || null
+          }));
+        }
+      }
+
+      for (const [em, toks] of tokensByEmail.entries()) {
+        const emailHash = hashPushEmail(em);
+        if (!emailHash) continue;
+        const matchedUid = uidByEmail.get(em) || null;
+        for (const tok of toks) {
+          tasks.push(upsertPushRouteToken({
+            routeType: "email_hash",
+            key: emailHash,
+            emailHash,
+            ownerUid: matchedUid,
+            token: tok,
+            experienceId: experienceByToken.get(tok) || null
+          }));
+        }
+      }
+
+      for (const [rId, toks] of tokensByRestaurant.entries()) {
+        for (const tok of toks) {
+          tasks.push(upsertPushRouteToken({
+            routeType: "restaurant",
+            key: rId,
+            restaurantId: rId,
+            ownerUid: null,
+            token: tok,
+            experienceId: experienceByToken.get(tok) || null
+          }));
+        }
+      }
+
+      for (const [role, toks] of tokensByRole.entries()) {
+        for (const tok of toks) {
+          tasks.push(upsertPushRouteToken({
+            routeType: "role",
+            key: role,
+            role,
+            ownerUid: null,
+            token: tok,
+            experienceId: experienceByToken.get(tok) || null
+          }));
+        }
+      }
+
+      drvLocSnap.forEach((docSnap: any) => {
+        const dl = docSnap.data() || {};
+        if (dl.trackingActive === false) return;
+        const activeTok = isValidExpoPushToken(dl.activePushToken)
+          ? dl.activePushToken.trim()
+          : (Array.from(tokensByUid.get(docSnap.id) || [])[0] || "");
+        if (activeTok) {
+          tasks.push(upsertPushRouteToken({
+            routeType: "driver_live",
+            key: docSnap.id,
+            driverId: docSnap.id,
+            ownerUid: !docSnap.id.startsWith("inhouse_") ? docSnap.id : null,
+            token: activeTok,
+            exclusive: true
+          }));
+        }
+      });
+
+      const results = await Promise.allSettled(tasks);
+      results.forEach((r) => {
+        if (r.status === "fulfilled" && r.value) syncedCount++;
+      });
+
+      const restaurantSummary = Array.from(restaurantNames.entries()).map(([id, name]) => ({
+        id,
+        name,
+        tokenCount: tokensByRestaurant.get(id)?.size || 0
+      }));
+
+      return res.status(200).json({
+        success: true,
+        syncedOperations: syncedCount,
+        totalUsersWithTokens: tokensByUid.size,
+        totalStaffRolesWithTokens: tokensByRole.size,
+        restaurants: restaurantSummary
+      });
+    } catch (err: any) {
+      console.error("[PushRoute Backfill] Error:", err?.message || err);
+      return res.status(500).json({ success: false, error: err?.message || "Failed to backfill push routes" });
     }
   });
 
@@ -233,6 +654,9 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
           const adminTokens = await collectAdminPushTokens();
           targetTokens.push(...adminTokens);
         } else {
+          const routeTokens = await readPushRouteTokens(buildPushRouteDocId('role', role));
+          targetTokens.push(...routeTokens);
+
           const roleQuery = await db.collection("users").where("role", "==", role).get();
           roleQuery.forEach((doc: any) => {
             const u = doc.data();
@@ -245,12 +669,8 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
             const authorizedData = authorizedDoc.data() || {};
             const authEmail = authorizedData.email || authorizedDoc.id;
             if (typeof authEmail !== 'string' || !authEmail.includes('@')) continue;
-            const profileQuery = await db.collection('users').where('email', '==', authEmail).limit(10).get();
-            profileQuery.forEach((profileDoc: any) => {
-              const profile = profileDoc.data();
-              if (profile?.pushToken) targetTokens.push(profile.pushToken);
-              if (Array.isArray(profile?.pushTokens)) targetTokens.push(...profile.pushTokens);
-            });
+            const emailTokens = await collectUserExpoTokens(undefined, authEmail.trim().toLowerCase());
+            targetTokens.push(...emailTokens);
           }
         }
       } catch (e: any) {
@@ -500,28 +920,19 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
     options?: { includeFranchiseHq?: boolean }
   ): Promise<{ tokens: string[]; emailsLower: Set<string>; userIds: Set<string> }> {
     const includeFranchiseHq = options?.includeFranchiseHq ?? false;
-    const OWNER_EMAIL_LOWER = '236lack@gmail.com';
     const restaurantIdsToCheck = new Set<string>([restaurantId]);
     const userIds = new Set<string>();
     const emailVariants = new Set<string>();
     const emailsLower = new Set<string>();
-    const otherAssignedEmailsLower = new Set<string>();
-    const ownerUserIds = new Set<string>();
     const tokens = new Set<string>();
 
-    const isOwnerEmailStr = (value: unknown): boolean =>
-      typeof value === 'string' && value.trim().toLowerCase() === OWNER_EMAIL_LOWER;
-
-    const addEmail = (value: unknown, markOtherAssigned = false) => {
+    const addEmail = (value: unknown) => {
       if (typeof value === 'string' && value.includes('@')) {
         const trimmed = value.trim();
         const lower = trimmed.toLowerCase();
         emailVariants.add(trimmed);
         emailVariants.add(lower);
         emailsLower.add(lower);
-        if (markOtherAssigned && lower !== OWNER_EMAIL_LOWER) {
-          otherAssignedEmailsLower.add(lower);
-        }
       }
     };
     const addToken = (value: unknown) => {
@@ -539,154 +950,84 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
 
     const restaurantSnap = await db.collection('restaurants').doc(restaurantId).get();
     const restaurant = restaurantSnap.exists ? restaurantSnap.data() || {} : {};
-    const isCraveTestRestaurant =
-      restaurantId.trim().toLowerCase() === 'the-crave' ||
-      restaurantId.trim().toLowerCase() === 'the_crave' ||
-      String(restaurant.name || '').trim().toLowerCase() === 'the crave';
 
-    [restaurant.ownerEmail, restaurant.assignedEmail, restaurant.email].forEach((val) => addEmail(val, true));
-    addEmail(restaurant.createdBy, false);
-    [restaurant.ownerId, restaurant.userId, restaurant.createdBy].forEach((value: unknown) => {
+    // Strictly consider emails explicitly assigned to this restaurant
+    [restaurant.ownerEmail, restaurant.assignedEmail, restaurant.email].forEach(addEmail);
+    [restaurant.ownerId, restaurant.userId].forEach((value: unknown) => {
       if (typeof value === 'string' && value && !value.includes('@')) userIds.add(value);
     });
 
-    // Optional Franchise HQ escalation (disabled for strict assigned-restaurant order ringing)
+    // Optional Franchise HQ escalation (disabled for normal store order alerts)
     if (includeFranchiseHq && typeof restaurant.franchiseId === 'string' && restaurant.franchiseId.trim()) {
       const hqId = restaurant.franchiseId.trim();
       restaurantIdsToCheck.add(hqId);
       const hqSnap = await db.collection('restaurants').doc(hqId).get();
       if (hqSnap.exists) {
         const hq = hqSnap.data() || {};
-        [hq.ownerEmail, hq.assignedEmail, hq.email].forEach((val) => addEmail(val, false));
-        addEmail(hq.createdBy, false);
-        [hq.ownerId, hq.userId, hq.createdBy].forEach((value: unknown) => {
+        [hq.ownerEmail, hq.assignedEmail, hq.email].forEach(addEmail);
+        [hq.ownerId, hq.userId].forEach((value: unknown) => {
           if (typeof value === 'string' && value && !value.includes('@')) userIds.add(value);
         });
       }
     }
 
     for (const rid of restaurantIdsToCheck) {
-      const isTargetRestaurant = rid === restaurantId;
-      const authorizedSnap = await db.collection('authorized_users').where('restaurantId', '==', rid).get();
-      authorizedSnap.forEach((docSnap: any) => {
-        const data = docSnap.data() || {};
-        addEmail(data.email || docSnap.id, isTargetRestaurant);
-        if (typeof data.uid === 'string') userIds.add(data.uid);
-      });
-
-      const linkedUsersSnap = await db.collection('users').where('restaurantId', '==', rid).get();
-      linkedUsersSnap.forEach((docSnap: any) => {
-        const data = docSnap.data() || {};
-        if (isOwnerEmailStr(data.email)) {
-          ownerUserIds.add(docSnap.id);
-        }
-        userIds.add(docSnap.id);
-        addEmail(data.email, isTargetRestaurant);
-      });
-    }
-
-    // Resolve owner UIDs so we can exclude owner push tokens on partner-assigned restaurants
-    const ownerProfileSnap = await db.collection('users').where('email', '==', OWNER_EMAIL_LOWER).limit(5).get();
-    ownerProfileSnap.forEach((docSnap: any) => {
-      ownerUserIds.add(docSnap.id);
-    });
-
-    const excludeOwnerAccount = !isCraveTestRestaurant && otherAssignedEmailsLower.size > 0;
-    if (!excludeOwnerAccount) {
-      addEmail(OWNER_EMAIL_LOWER, false);
-      ownerUserIds.forEach((uid) => userIds.add(uid));
-    } else {
-      for (const variant of Array.from(emailVariants)) {
-        if (variant.toLowerCase() === OWNER_EMAIL_LOWER) {
-          emailVariants.delete(variant);
-        }
-      }
-      emailsLower.delete(OWNER_EMAIL_LOWER);
-      ownerUserIds.forEach((uid) => userIds.delete(uid));
-    }
-
-    for (const rid of restaurantIdsToCheck) {
-      const directRestTokensSnap = await db.collection('push_tokens').where('restaurantId', '==', rid).get();
-      directRestTokensSnap.forEach((docSnap: any) => {
-        const d = docSnap.data() || {};
-        if (d.loggedOutAt) return;
-        if (
-          excludeOwnerAccount &&
-          (isOwnerEmailStr(d.userEmail) || isOwnerEmailStr(d.userEmailLower) || ownerUserIds.has(String(d.userId || '')))
-        ) {
-          return;
-        }
-        addToken(d.pushToken);
-      });
-    }
-
-    for (const email of emailVariants) {
-      const userSnap = await db.collection('users').where('email', '==', email).limit(10).get();
-      userSnap.forEach((docSnap: any) => {
-        if (excludeOwnerAccount && ownerUserIds.has(docSnap.id)) return;
-        userIds.add(docSnap.id);
-        addUserTokens(docSnap.data());
-      });
-    }
-    for (const userId of Array.from(userIds)) {
-      if (excludeOwnerAccount && ownerUserIds.has(userId)) continue;
-      const userSnap = await db.collection('users').doc(userId).get();
-      if (userSnap.exists) {
-        const uData = userSnap.data() || {};
-        if (excludeOwnerAccount && isOwnerEmailStr(uData.email)) {
-          ownerUserIds.add(userId);
-          userIds.delete(userId);
-          continue;
-        }
-        addEmail(uData.email, false);
-        addUserTokens(uData);
-      }
-    }
-
-    for (const userId of userIds) {
-      if (excludeOwnerAccount && ownerUserIds.has(userId)) continue;
-      const tokenSnap = await db.collection('push_tokens').where('userId', '==', userId).get();
-      tokenSnap.forEach((docSnap: any) => {
-        const d = docSnap.data() || {};
-        if (d.loggedOutAt) return;
-        if (excludeOwnerAccount && (isOwnerEmailStr(d.userEmail) || isOwnerEmailStr(d.userEmailLower))) return;
-        addToken(d.pushToken);
-      });
-    }
-    for (const email of emailVariants) {
-      if (excludeOwnerAccount && email.toLowerCase() === OWNER_EMAIL_LOWER) continue;
-      const tokenSnap = await db.collection('push_tokens').where('userEmail', '==', email).get();
-      tokenSnap.forEach((docSnap: any) => {
-        const d = docSnap.data() || {};
-        if (d.loggedOutAt) return;
-        if (excludeOwnerAccount && (isOwnerEmailStr(d.userEmail) || ownerUserIds.has(String(d.userId || '')))) return;
-        addToken(d.pushToken);
-      });
-    }
-    for (const lower of emailsLower) {
-      if (excludeOwnerAccount && lower === OWNER_EMAIL_LOWER) continue;
-      const tokenLowerSnap = await db.collection('push_tokens').where('userEmailLower', '==', lower).get();
-      tokenLowerSnap.forEach((docSnap: any) => {
-        const d = docSnap.data() || {};
-        if (d.loggedOutAt) return;
-        if (excludeOwnerAccount && (isOwnerEmailStr(d.userEmailLower) || ownerUserIds.has(String(d.userId || '')))) return;
-        addToken(d.pushToken);
-      });
-    }
-
-    // Legacy case-insensitive fallback if mixed-case email records exist without userEmailLower
-    if (tokens.size === 0 && emailsLower.size > 0) {
+      // Read PII-free restaurant push_routes bucket (populated solely for verified assigned accounts)
       try {
-        const allPushSnap = await db.collection('push_tokens').get();
-        allPushSnap.forEach((docSnap: any) => {
+        const routeTokens = await readPushRouteTokens(buildPushRouteDocId('restaurant', rid));
+        routeTokens.forEach(addToken);
+      } catch {}
+
+      try {
+        const authorizedSnap = await db.collection('authorized_users').where('restaurantId', '==', rid).get();
+        authorizedSnap.forEach((docSnap: any) => {
+          const data = docSnap.data() || {};
+          addEmail(data.email || docSnap.id);
+          if (typeof data.uid === 'string') userIds.add(data.uid);
+          if (typeof data.accessCodeVerifiedUid === 'string') userIds.add(data.accessCodeVerifiedUid);
+        });
+      } catch {}
+
+      try {
+        const linkedUsersSnap = await db.collection('users').where('restaurantId', '==', rid).get();
+        linkedUsersSnap.forEach((docSnap: any) => {
+          const data = docSnap.data() || {};
+          userIds.add(docSnap.id);
+          addEmail(data.email);
+        });
+      } catch {}
+
+      try {
+        const directRestTokensSnap = await db.collection('push_tokens').where('restaurantId', '==', rid).get();
+        directRestTokensSnap.forEach((docSnap: any) => {
           const d = docSnap.data() || {};
           if (d.loggedOutAt) return;
-          const em = typeof d.userEmail === 'string' ? d.userEmail.trim().toLowerCase() : '';
-          if (excludeOwnerAccount && (em === OWNER_EMAIL_LOWER || ownerUserIds.has(String(d.userId || '')))) return;
-          if (em && emailsLower.has(em)) {
-            addToken(d.pushToken);
-          }
+          addToken(d.pushToken);
         });
+      } catch {}
+    }
+
+    for (const lower of emailsLower) {
+      try {
+        const emailTokens = await collectUserExpoTokens(undefined, lower);
+        emailTokens.forEach(addToken);
+      } catch {}
+    }
+
+    for (const email of emailVariants) {
+      try {
+        const userSnap = await db.collection('users').where('email', '==', email).limit(10).get();
+        userSnap.forEach((docSnap: any) => {
+          userIds.add(docSnap.id);
+          addUserTokens(docSnap.data());
+        });
+      } catch {}
+    }
+
+    for (const userId of Array.from(userIds)) {
+      try {
+        const uidTokens = await collectUserExpoTokens(userId, undefined);
+        uidTokens.forEach(addToken);
       } catch {}
     }
 
@@ -1640,34 +1981,21 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
       }
 
       const customerId = order.customerId || order.userId;
-      if (!customerId) return res.status(400).json({ success: false, error: "Order has no customer account" });
-      const tokens = new Set<string>();
-      const customerSnap = await db.collection('users').doc(customerId).get();
-      const customer = customerSnap.exists ? customerSnap.data() || {} : {};
-      if (typeof customer.pushToken === 'string') tokens.add(customer.pushToken);
-      if (Array.isArray(customer.pushTokens)) customer.pushTokens.forEach((token: unknown) => {
-        if (typeof token === 'string') tokens.add(token);
-      });
-      const registeredTokens = await db.collection('push_tokens').where('userId', '==', customerId).get();
-      registeredTokens.forEach((docSnap: any) => {
-        const token = docSnap.data()?.pushToken;
-        if (typeof token === 'string') tokens.add(token);
-      });
-      const customerEmail = (order.customerEmail || customer.email || '').toLowerCase();
-      if (customerEmail) {
-        const emailTokens = await db.collection('push_tokens').where('userEmail', '==', customerEmail).get();
-        emailTokens.forEach((docSnap: any) => {
-          const token = docSnap.data()?.pushToken;
-          if (typeof token === 'string') tokens.add(token);
-        });
+      if (!customerId && !order.customerEmail && !order.customerPushToken) {
+        return res.status(400).json({ success: false, error: "Order has no customer account" });
       }
+      const customerTokens = await collectCustomerPushTokensServer(
+        customerId,
+        order.customerEmail,
+        order.customerPushToken
+      );
 
-      if (tokens.size === 0) {
+      if (customerTokens.length === 0) {
         return res.status(404).json({ success: false, error: "No push token is registered for the customer" });
       }
       const shortId = orderId.slice(-6).toUpperCase();
       const result = await sendExpoPushNotification({
-        to: Array.from(tokens),
+        to: customerTokens,
         title: "🚗 Your Driver is Outside!",
         body: `${order.driverName || 'Your Crave driver'} has arrived with Order #${shortId}. Please meet them outside${order.deliveryPin ? ` with PIN ${order.deliveryPin}` : ''}.`,
         sound: "default",
@@ -1753,58 +2081,20 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
       }
 
       const customerId = order.customerId || order.userId;
-      const tokens = new Set<string>();
-      const addToken = (t: unknown) => {
-        if (typeof t === 'string' && t.trim().length > 0) {
-          tokens.add(t.trim());
-        }
-      };
+      const customerTokens = await collectCustomerPushTokensServer(
+        customerId,
+        order.customerEmail,
+        order.customerPushToken
+      );
 
-      addToken(order.customerPushToken);
-
-      let customerData: any = {};
-      if (customerId) {
-        const customerSnap = await db.collection('users').doc(customerId).get();
-        if (customerSnap.exists) {
-          customerData = customerSnap.data() || {};
-          addToken(customerData.pushToken);
-          if (Array.isArray(customerData.pushTokens)) {
-            customerData.pushTokens.forEach(addToken);
-          }
-        }
-
-        const registeredTokens = await db.collection('push_tokens').where('userId', '==', customerId).get();
-        registeredTokens.forEach((docSnap: any) => addToken(docSnap.data()?.pushToken));
-      }
-
-      const candidateEmails = new Set<string>();
-      [order.customerEmail, customerData?.email].forEach((em) => {
-        if (typeof em === 'string' && em.trim().includes('@')) {
-          candidateEmails.add(em.trim());
-          candidateEmails.add(em.trim().toLowerCase());
-        }
-      });
-
-      for (const em of candidateEmails) {
-        const userByEmail = await db.collection('users').where('email', '==', em).limit(5).get();
-        userByEmail.forEach((docSnap: any) => {
-          const u = docSnap.data() || {};
-          addToken(u.pushToken);
-          if (Array.isArray(u.pushTokens)) u.pushTokens.forEach(addToken);
-        });
-
-        const emailTokens = await db.collection('push_tokens').where('userEmail', '==', em).get();
-        emailTokens.forEach((docSnap: any) => addToken(docSnap.data()?.pushToken));
-      }
-
-      if (tokens.size === 0) {
+      if (customerTokens.length === 0) {
         return res.status(404).json({ success: false, error: "No Expo push token is registered for the customer's phone yet" });
       }
 
       const shortId = orderId.slice(-6).toUpperCase();
       const restaurantName = order.restaurantName || 'The restaurant';
       const result = await sendExpoPushNotification({
-        to: Array.from(tokens),
+        to: customerTokens,
         title: "🛍️ Ready for Pick Up!",
         body: `Your food from ${restaurantName} (Order #${shortId}) is ready! Please come pick up your food${order.deliveryPin ? ` (PIN: ${order.deliveryPin})` : ''}.`,
         sound: "default",
@@ -1823,7 +2113,7 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
       return res.status(result.success || (result as any).fcmCredentialsMissing ? 200 : 502).json({
         ...result,
         orderId,
-        sentCount: tokens.size
+        sentCount: customerTokens.length
       });
     } catch (error: any) {
       console.error(`[Expo Push] Customer ready-for-pickup notification failed for ${orderId}:`, error?.message || error);
@@ -1958,52 +2248,13 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
       const snippet = messageText.length > 140 ? `${messageText.slice(0, 137)}...` : messageText;
 
       if (requestedSenderRole === 'restaurant') {
-        const tokens = new Set<string>();
-        const addToken = (t: unknown) => {
-          if (isValidExpoPushToken(t)) tokens.add(t.trim());
-        };
-        addToken(order.customerPushToken);
+        const customerTokens = await collectCustomerPushTokensServer(
+          orderCustomerId,
+          order.customerEmail,
+          order.customerPushToken
+        );
 
-        let customerData: any = {};
-        if (orderCustomerId) {
-          const customerSnap = await db.collection('users').doc(orderCustomerId).get();
-          if (customerSnap.exists) {
-            customerData = customerSnap.data() || {};
-            addToken(customerData.pushToken);
-            if (Array.isArray(customerData.pushTokens)) {
-              customerData.pushTokens.forEach(addToken);
-            }
-          }
-          const registeredTokens = await db.collection('push_tokens').where('userId', '==', orderCustomerId).get();
-          registeredTokens.forEach((docSnap: any) => addToken(docSnap.data()?.pushToken));
-        }
-
-        const candidateEmails = new Set<string>();
-        const candidateEmailsLower = new Set<string>();
-        [order.customerEmail, customerData?.email].forEach((em) => {
-          if (typeof em === 'string' && em.trim().includes('@')) {
-            candidateEmails.add(em.trim());
-            candidateEmails.add(em.trim().toLowerCase());
-            candidateEmailsLower.add(em.trim().toLowerCase());
-          }
-        });
-
-        for (const em of candidateEmails) {
-          const userByEmail = await db.collection('users').where('email', '==', em).limit(5).get();
-          userByEmail.forEach((docSnap: any) => {
-            const u = docSnap.data() || {};
-            addToken(u.pushToken);
-            if (Array.isArray(u.pushTokens)) u.pushTokens.forEach(addToken);
-          });
-          const emailTokens = await db.collection('push_tokens').where('userEmail', '==', em).get();
-          emailTokens.forEach((docSnap: any) => addToken(docSnap.data()?.pushToken));
-        }
-        for (const lower of candidateEmailsLower) {
-          const lowerTokens = await db.collection('push_tokens').where('userEmailLower', '==', lower).get();
-          lowerTokens.forEach((docSnap: any) => addToken(docSnap.data()?.pushToken));
-        }
-
-        if (tokens.size === 0) {
+        if (customerTokens.length === 0) {
           return res.status(200).json({
             success: true,
             sentCount: 0,
@@ -2015,7 +2266,7 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
         const restaurantName = order.restaurantName || 'Your Restaurant';
         const targetPath = `/track?orderId=${encodeURIComponent(orderId)}&openChat=1`;
         const result = await sendExpoPushNotification({
-          to: Array.from(tokens),
+          to: customerTokens,
           title: `💬 Message from ${restaurantName}`,
           body: `Order #${shortId}: ${snippet}`,
           sound: "default",
@@ -2035,7 +2286,7 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
         return res.status(result.success || (result as any).fcmCredentialsMissing ? 200 : 502).json({
           ...result,
           orderId,
-          sentCount: tokens.size
+          sentCount: customerTokens.length
         });
       }
 
@@ -2182,40 +2433,19 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
 
       const tokens = new Set<string>();
       const addToken = (t: unknown) => {
-        if (typeof t === 'string' && t.trim().length > 0) {
+        if (isValidExpoPushToken(t)) {
           tokens.add(t.trim());
         }
       };
 
       for (const rUid of recipientUids) {
-        const userSnap = await db.collection('users').doc(rUid).get();
-        if (userSnap.exists) {
-          const u = userSnap.data() || {};
-          addToken(u.pushToken);
-          if (Array.isArray(u.pushTokens)) u.pushTokens.forEach(addToken);
-        }
-        const ptSnap = await db.collection('push_tokens').where('userId', '==', rUid).get();
-        ptSnap.forEach((docSnap: any) => addToken(docSnap.data()?.pushToken));
+        const uidTokens = await collectUserExpoTokens(rUid, undefined);
+        uidTokens.forEach(addToken);
       }
 
       for (const rEmail of recipientEmails) {
-        const emailVariants = Array.from(new Set([rEmail, rEmail.toLowerCase()]));
-        for (const variant of emailVariants) {
-          const usersByEmail = await db.collection('users').where('email', '==', variant).limit(5).get();
-          usersByEmail.forEach((docSnap: any) => {
-            if (docSnap.id === decoded.uid) return;
-            const u = docSnap.data() || {};
-            addToken(u.pushToken);
-            if (Array.isArray(u.pushTokens)) u.pushTokens.forEach(addToken);
-          });
-
-          const tokensByEmail = await db.collection('push_tokens').where('userEmail', '==', variant).get();
-          tokensByEmail.forEach((docSnap: any) => {
-            const d = docSnap.data() || {};
-            if (d.userId && d.userId === decoded.uid) return;
-            addToken(d.pushToken);
-          });
-        }
+        const emailTokens = await collectUserExpoTokens(undefined, rEmail);
+        emailTokens.forEach(addToken);
       }
 
       if (tokens.size === 0) {
@@ -2738,11 +2968,11 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
       order.restaurantId ? ((await db.collection('restaurants').doc(order.restaurantId).get()).data() || {}) : {}
     );
 
-    const driverSnap = await db.collection('users').doc(driverId).get();
-    const driver = driverSnap.exists ? driverSnap.data() || {} : {};
     const driverLocSnap = await db.collection('driver_locations').doc(driverId).get();
     const driverLoc = driverLocSnap.exists ? driverLocSnap.data() || {} : {};
-    const driverEmailLower = String(driver.email || driverLoc.driverEmail || order.assignmentCandidateEmail || '').trim().toLowerCase();
+    const driverSnap = await db.collection('users').doc(driverId).get();
+    const driver = driverSnap.exists ? driverSnap.data() || {} : {};
+    const driverEmailLower = String(driverLoc.driverEmail || driver.email || order.assignmentCandidateEmail || '').trim().toLowerCase();
     const restIdLower = String(order.restaurantId || '').trim().toLowerCase();
     const restNameLower = String(restaurant.name || order.restaurantName || '').trim().toLowerCase();
     const isCraveOrder = restIdLower === 'the-crave' || restNameLower === 'the crave';
@@ -2755,7 +2985,20 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
       };
     }
 
-    const driverTokens = await collectUserExpoTokens(driverId, driverEmailLower);
+    // Target the exact phone currently broadcasting GPS via driver_locations.activePushToken or driver_live route
+    const locationTriggeredToken =
+      driverLoc.status !== 'offline' && isValidExpoPushToken(driverLoc.activePushToken)
+        ? driverLoc.activePushToken.trim()
+        : '';
+    let driverTokens: string[] = locationTriggeredToken ? [locationTriggeredToken] : [];
+    if (driverTokens.length === 0 && driverLoc.status !== 'offline') {
+      const liveRouteTokens = await readPushRouteTokens(buildPushRouteDocId('driver_live', driverId));
+      if (liveRouteTokens.length > 0) {
+        driverTokens = liveRouteTokens;
+      } else if (driverLoc.status === 'online') {
+        driverTokens = await collectUserExpoTokens(driverId, driverEmailLower);
+      }
+    }
 
     const hqId = String(order.assignmentCandidateHqId || driver.driverHqId || driverLoc.hqId || '').trim();
     let hqTokens: string[] = [];
@@ -4286,7 +4529,7 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
       const emailAuthorized = [restaurant.ownerEmail, restaurant.assignedEmail, restaurant.email, restaurant.createdBy]
         .some((email) => typeof email === 'string' && email.toLowerCase() === callerEmail);
       const authorizedDoc = callerEmail
-        ? await db.collection('authorized_users').doc(decoded.email).get()
+        ? await db.collection('authorized_users').doc(callerEmail).get()
         : null;
       const authRestaurantId = authorizedDoc?.exists ? authorizedDoc.data()?.restaurantId : null;
       const isRestaurantAccount = callerProfile.restaurantId === order.restaurantId ||
@@ -5340,11 +5583,13 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
 
     try {
       let authorized = false;
+      let callerUid: string | null = null;
       const idToken = extractFirebaseIdToken(req);
 
       if (idToken) {
         try {
           const decoded = await verifyFirebaseToken(idToken);
+          callerUid = decoded.uid || null;
           const callerEmail = String(decoded.email || '').toLowerCase();
           if (decoded.uid === driverId) {
             authorized = true;
@@ -5444,6 +5689,25 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
           payload.lastMoveLng = lng;
           payload.lastMovedAtIso = nowIso;
         }
+      }
+
+      if (status === 'online' && trackingActive) {
+        if (isValidExpoPushToken(body.activePushToken)) {
+          payload.activePushToken = body.activePushToken.trim();
+          payload.activePushTokenUpdatedAt = new Date().toISOString();
+          void upsertPushRouteToken({
+            routeType: 'driver_live',
+            key: driverId,
+            driverId,
+            ownerUid: callerUid || (!driverId.startsWith('inhouse_') ? driverId : null),
+            token: payload.activePushToken,
+            exclusive: true
+          });
+        }
+      } else {
+        payload.activePushToken = null;
+        payload.activePushTokenUpdatedAt = null;
+        void clearDriverLivePushRoute(driverId, callerUid || (!driverId.startsWith('inhouse_') ? driverId : null));
       }
 
       await db.collection('driver_locations').doc(driverId).set(payload, { merge: true });

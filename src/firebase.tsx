@@ -3,6 +3,7 @@ import { determineWelcomeCredits, registerClaimedUser } from './utils/fingerprin
 import {
   resetPushTokenSyncState,
   clearNativePushTokens,
+  disassociatePushTokenOnLogout,
   PENDING_AUTO_LOGOUT_KEY,
   AUTO_LOGOUT_REASON_KEY,
 } from './services/pushNotificationService';
@@ -76,8 +77,9 @@ if (typeof window !== 'undefined') {
       event.preventDefault();
     }
   });
+}
 
-  const app = initializeApp(firebaseConfig);
+const app = initializeApp(firebaseConfig);
 
 export const isSystemOwnerEmail = (email?: string | null): boolean => {
   if (!email) return false;
@@ -1329,7 +1331,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             if (response && response.credential) {
               try {
                 const credential = GoogleAuthProvider.credential(response.credential);
-                await signInWithCredential(auth, credential);
+                const credResult = await signInWithCredential(auth, credential);
+                if (credResult?.user && typeof window !== 'undefined' && (window as any).ReactNativeWebView?.postMessage) {
+                  try {
+                    const idToken = await credResult.user.getIdToken();
+                    (window as any).ReactNativeWebView.postMessage(JSON.stringify({ type: 'AUTH_SUCCESS', token: idToken }));
+                    (window as any).ReactNativeWebView.postMessage(JSON.stringify({ type: 'GET_PUSH_TOKEN' }));
+                    (window as any).ReactNativeWebView.postMessage(JSON.stringify({ type: 'REQUEST_PUSH_TOKEN' }));
+                  } catch {}
+                }
               } catch (credErr) {
                 console.error('GIS signInWithCredential failed:', credErr);
               } finally {
@@ -1424,17 +1434,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   };
 
+  const notifyWebViewAuthSuccess = async (firebaseUser?: User | null) => {
+    if (!firebaseUser || typeof window === 'undefined' || !(window as any).ReactNativeWebView?.postMessage) return;
+    try {
+      const idToken = await firebaseUser.getIdToken();
+      (window as any).ReactNativeWebView.postMessage(JSON.stringify({ type: 'AUTH_SUCCESS', token: idToken }));
+      (window as any).ReactNativeWebView.postMessage(JSON.stringify({ type: 'GET_PUSH_TOKEN' }));
+      (window as any).ReactNativeWebView.postMessage(JSON.stringify({ type: 'REQUEST_PUSH_TOKEN' }));
+    } catch {}
+  };
+
   const signInWithEmail = async (email: string, pass: string) => {
     setLoading(true);
     const cleanEmail = email.trim().toLowerCase();
     try {
-      await signInWithEmailAndPassword(auth, cleanEmail, pass);
+      const cred = await signInWithEmailAndPassword(auth, cleanEmail, pass);
+      void notifyWebViewAuthSuccess(cred.user);
     } catch (error: any) {
       if (cleanEmail === 'appreview@thecrave.co.za') {
         try {
           const cred = await createUserWithEmailAndPassword(auth, cleanEmail, pass);
           if (cred.user) {
             await updateProfile(cred.user, { displayName: 'App Store Reviewer' });
+            void notifyWebViewAuthSuccess(cred.user);
           }
           return;
         } catch (createErr) {
@@ -1454,6 +1476,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (fullName && cred.user) {
         await updateProfile(cred.user, { displayName: fullName });
       }
+      void notifyWebViewAuthSuccess(cred.user);
     } catch (error) {
       console.warn('Email Sign-up Notice:', error);
       setLoading(false);
@@ -1470,25 +1493,40 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
 
         // Gracefully disassociate push token on logout so subsequent logins or other users don't receive alerts
-        const currentUid = auth.currentUser?.uid;
+        const currentUser = auth.currentUser;
+        const currentUid = currentUser?.uid;
+        const currentEmail = currentUser?.email || null;
+        const idToken = currentUser ? await currentUser.getIdToken().catch(() => '') : '';
         const pushTok = localStorage.getItem('crave_native_push_token') || localStorage.getItem('native_expo_push_token') || win.NATIVE_PUSH_TOKEN || win.expoPushToken;
         if (options?.clearCachedPushToken) {
           clearNativePushTokens();
         } else {
           resetPushTokenSyncState();
         }
-        if (currentUid && pushTok) {
-          fetch('/api/save-push-token', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            keepalive: true,
-            body: JSON.stringify({
-              userId: currentUid,
-              expoPushToken: pushTok,
-              pushToken: pushTok,
-              action: 'logout'
-            })
-          }).catch(() => {});
+        if (currentUid) {
+          const cleanupTasks: Promise<any>[] = [];
+          if (pushTok) {
+            cleanupTasks.push(
+              disassociatePushTokenOnLogout({
+                userId: currentUid,
+                pushToken: pushTok,
+                idToken,
+                userEmail: currentEmail
+              })
+            );
+          }
+          cleanupTasks.push(
+            updateDoc(doc(db, 'driver_locations', currentUid), {
+              status: 'offline',
+              trackingActive: false,
+              activePushToken: null,
+              activePushTokenUpdatedAt: null
+            }).catch(() => {})
+          );
+          await Promise.race([
+            Promise.allSettled(cleanupTasks),
+            new Promise((resolve) => setTimeout(resolve, 1500))
+          ]);
         }
 
         localStorage.removeItem('native_google_id_token');

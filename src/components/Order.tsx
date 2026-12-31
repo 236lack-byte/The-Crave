@@ -1591,7 +1591,7 @@ export default function Order() {
       imagePreparationStarted = true;
 
       const isAvailableRestaurant = (restaurant: Restaurant) =>
-        !(restaurant as any).isDeleted && (restaurant as any).status !== 'deleted' && restaurant.isActive !== false;
+        !(restaurant as any).isDeleted && (restaurant as any).status !== 'deleted' && (restaurant as any).isActive !== false;
       const isFranchiseHeadquarters = (restaurant: Restaurant) =>
         (restaurant.isFranchise && !restaurant.franchiseId) || latestRestaurants.some((item) => item.franchiseId === restaurant.id);
 
@@ -1937,7 +1937,10 @@ export default function Order() {
             restaurant.name?.trim().toLowerCase() === 'the crave'
           );
           const userEmail = (user?.email || profile?.email || '').trim().toLowerCase();
-          const isAuthorizedTest = userEmail === 'appreview@thecrave.co.za' || userEmail === '236lack@gmail.com';
+          const isAuthorizedTest =
+            userEmail === 'appreview@thecrave.co.za' ||
+            userEmail === '236lack@gmail.com' ||
+            userEmail === 'joycemabuya9@gmail.com';
           if (isTheCrave && !isAuthorizedTest) {
             restaurant = undefined;
           }
@@ -1958,7 +1961,7 @@ export default function Order() {
         }
       }
     }
-  }, [productIdParam, restaurantIdParam, menuIdParam, products, restaurants, initialLoading]);
+  }, [productIdParam, restaurantIdParam, menuIdParam, products, restaurants, initialLoading, user?.email, profile?.email]);
 
   // Open customization modal
   const handleOpenCustomizeModal = (product: FoodProduct, restaurant?: Restaurant | null) => {
@@ -2473,7 +2476,10 @@ export default function Order() {
 
   const filteredRestaurants = useMemo(() => {
     const userEmail = (user?.email || profile?.email || '').trim().toLowerCase();
-    const isAuthorizedTest = userEmail === 'appreview@thecrave.co.za' || userEmail === '236lack@gmail.com';
+    const isAuthorizedTest =
+      userEmail === 'appreview@thecrave.co.za' ||
+      userEmail === '236lack@gmail.com' ||
+      userEmail === 'joycemabuya9@gmail.com';
 
     // 1. Filter the restaurants
     const baseList = restaurants.filter(restaurant => {
@@ -2481,10 +2487,11 @@ export default function Order() {
         return false;
       }
 
-      // "THE CRAVE" is the demo test restaurant, only visible to appreview@thecrave.co.za and 236lack@gmail.com
+      // "THE CRAVE" is the demo test restaurant, only visible to authorized test accounts
       const isTheCrave = (
         restaurant.name?.trim().toUpperCase() === 'THE CRAVE' ||
         restaurant.id === 'the_crave' ||
+        restaurant.id === 'the-crave' ||
         restaurant.name?.trim().toLowerCase() === 'the crave'
       );
       if (isTheCrave && !isAuthorizedTest) {
@@ -2727,7 +2734,10 @@ export default function Order() {
 
   const eligibleRestaurantsInArea = useMemo(() => {
     const userEmail = (user?.email || profile?.email || '').trim().toLowerCase();
-    const isAuthorizedTest = userEmail === 'appreview@thecrave.co.za' || userEmail === '236lack@gmail.com';
+    const isAuthorizedTest =
+      userEmail === 'appreview@thecrave.co.za' ||
+      userEmail === '236lack@gmail.com' ||
+      userEmail === 'joycemabuya9@gmail.com';
 
     return restaurants.filter(restaurant => {
       if ((restaurant as any).isDeleted || (restaurant as any).status === 'deleted' || (restaurant as any).isActive === false) {
@@ -2814,7 +2824,10 @@ export default function Order() {
 
   // User authorization for "THE CRAVE" test sandbox restaurant & test payment gate
   const userEmailLower = (user?.email || profile?.email || '').trim().toLowerCase();
-  const isAuthorizedTestUser = userEmailLower === 'appreview@thecrave.co.za' || userEmailLower === '236lack@gmail.com';
+  const isAuthorizedTestUser =
+    userEmailLower === 'appreview@thecrave.co.za' ||
+    userEmailLower === '236lack@gmail.com' ||
+    userEmailLower === 'joycemabuya9@gmail.com';
 
   const activeCartRestaurant = selectedRestaurant || (cart[0]?.restaurantId ? restaurants.find(r => r.id === cart[0].restaurantId) : null);
 

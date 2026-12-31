@@ -1,74 +1,81 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Marker, Popup } from 'react-leaflet';
 import L from 'leaflet';
 import { Restaurant } from '../types';
 import { formatRestaurantRating } from '../lib/utils';
-import { Store, Navigation, Star, Clock } from 'lucide-react';
+import { Store, Navigation, Star, MapPin } from 'lucide-react';
 
 const storeIconCache = new Map<string, L.DivIcon>();
 
-export const createStoreMapIcon = (name: string, imageUrl?: string, isFranchise?: boolean, isHighlighted?: boolean) => {
-  const fallbackImg = 'https://images.unsplash.com/photo-1555396273-367ea4eb4db5?auto=format&fit=crop&q=80&w=200';
-  const imgUrl = imageUrl && imageUrl.trim() !== '' ? imageUrl : fallbackImg;
-  const cacheKey = `${name || 'Store'}|${imgUrl}|${Boolean(isFranchise)}|${Boolean(isHighlighted)}`;
+export const createStoreMapIcon = (
+  _name: string,
+  _imageUrl?: string,
+  isFranchise?: boolean,
+  isHighlighted?: boolean
+) => {
+  const cacheKey = `${Boolean(isFranchise)}|${Boolean(isHighlighted)}`;
   const cached = storeIconCache.get(cacheKey);
   if (cached) return cached;
 
-  const borderColor = isHighlighted ? '#10b981' : (isFranchise ? '#f59e0b' : '#005f73');
-  const badgeBg = isHighlighted ? '#10b981' : (isFranchise ? '#f59e0b' : '#005f73');
-  const safeName = (name || 'Store').replace(/"/g, '&quot;');
+  const pinColor = isHighlighted ? '#10b981' : isFranchise ? '#f59e0b' : '#005f73';
+  const pinSize = isHighlighted ? 22 : 18;
+  const shadowStyle = isHighlighted
+    ? 'box-shadow: 0 0 0 5px rgba(16, 185, 129, 0.28), 0 2px 8px rgba(0,0,0,0.45);'
+    : 'box-shadow: 0 2px 7px rgba(0,0,0,0.45);';
 
   const icon = L.divIcon({
     className: 'custom-signed-store-marker',
     html: `
-      <div style="display: flex; flex-direction: column; align-items: center; justify-content: center; transform: translate(-50%, -100%); cursor: pointer; pointer-events: auto;">
+      <div style="width: 40px; height: 40px; display: flex; align-items: center; justify-content: center; cursor: pointer; background: transparent;">
         <div style="
-          background: #0f172a;
-          border: 3px solid ${borderColor};
+          width: ${pinSize}px;
+          height: ${pinSize}px;
           border-radius: 9999px;
-          padding: 2px;
-          width: 42px;
-          height: 42px;
-          box-shadow: 0 4px 14px rgba(0,0,0,0.7);
-          overflow: hidden;
+          background: ${pinColor};
+          border: 2.5px solid #ffffff;
+          ${shadowStyle}
           display: flex;
           align-items: center;
           justify-content: center;
-          transition: transform 0.2s ease;
+          transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
         ">
-          <img src="${imgUrl}" alt="${safeName}" style="width: 100%; height: 100%; object-fit: cover; border-radius: 9999px;" onerror="this.src='${fallbackImg}'" />
-        </div>
-        <div style="
-          background: ${badgeBg};
-          color: #ffffff;
-          font-size: 10px;
-          font-weight: 800;
-          font-family: system-ui, -apple-system, sans-serif;
-          padding: 2px 8px;
-          border-radius: 8px;
-          white-space: nowrap;
-          margin-top: 3px;
-          text-transform: uppercase;
-          letter-spacing: 0.4px;
-          box-shadow: 0 2px 8px rgba(0,0,0,0.6);
-          max-width: 140px;
-          overflow: hidden;
-          text-overflow: ellipsis;
-        ">
-          ${safeName}
+          <span style="width: 5px; height: 5px; border-radius: 9999px; background: #ffffff; opacity: 0.92;"></span>
         </div>
       </div>
     `,
-    iconSize: [0, 0],
-    iconAnchor: [0, 0],
-    popupAnchor: [0, -46]
+    iconSize: [40, 40],
+    iconAnchor: [20, 20],
+    popupAnchor: [0, -14]
   });
 
-  if (storeIconCache.size > 200) {
+  if (storeIconCache.size > 50) {
     storeIconCache.clear();
   }
   storeIconCache.set(cacheKey, icon);
   return icon;
+};
+
+const StorePopupLogo: React.FC<{ imageUrl?: string; name: string }> = ({ imageUrl, name }) => {
+  const [imgFailed, setImgFailed] = useState(false);
+  const cleanUrl = imageUrl?.trim();
+
+  if (!cleanUrl || imgFailed) {
+    return (
+      <div className="w-10 h-10 rounded-full bg-stone-900 text-white border border-stone-200 flex items-center justify-center shrink-0">
+        <Store size={18} />
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={cleanUrl}
+      alt={name}
+      referrerPolicy="no-referrer"
+      onError={() => setImgFailed(true)}
+      className="w-10 h-10 rounded-full object-cover border border-stone-200 shrink-0 bg-stone-100"
+    />
+  );
 };
 
 interface SignedStoreMarkersProps {
@@ -101,35 +108,33 @@ export const SignedStoreMarkers: React.FC<SignedStoreMarkersProps> = React.memo(
               icon={icon}
             >
               <Popup>
-                <div className="p-2.5 min-w-[200px] text-stone-900 font-sans">
-                  <div className="flex items-center gap-2 mb-2">
-                    <img
-                      src={restaurant.imageUrl || 'https://images.unsplash.com/photo-1555396273-367ea4eb4db5?auto=format&fit=crop&q=80&w=200'}
-                      alt={restaurant.name}
-                      className="w-10 h-10 rounded-full object-cover border-2 border-primary/20 shrink-0"
-                    />
+                <div className="p-2.5 min-w-[210px] text-stone-900 font-sans">
+                  <div className="flex items-center gap-2.5 mb-2">
+                    <StorePopupLogo imageUrl={restaurant.imageUrl} name={restaurant.name} />
                     <div className="overflow-hidden">
-                      <div className="font-extrabold text-xs text-stone-950 uppercase tracking-tight truncate">
+                      <div className="font-extrabold text-xs text-stone-950 tracking-tight truncate">
                         {restaurant.name}
                       </div>
-                      <div className="text-[10px] text-stone-500 font-medium truncate">
+                      <div className="text-[11px] text-stone-500 font-medium truncate">
                         {restaurant.category || 'Restaurant Partner'}
                       </div>
                     </div>
                   </div>
 
                   {restaurant.address && (
-                    <div className="text-[10px] text-stone-600 mb-2 line-clamp-2 leading-snug bg-stone-100 p-1.5 rounded-md">
-                      📍 {restaurant.address}
+                    <div className="flex items-start gap-1.5 text-[11px] text-stone-600 mb-2 leading-snug bg-stone-100/80 p-2 rounded-lg">
+                      <MapPin size={12} className="shrink-0 mt-0.5 text-stone-500" />
+                      <span className="line-clamp-2">{restaurant.address}</span>
                     </div>
                   )}
 
-                  <div className="flex items-center justify-between text-[10px] font-bold text-stone-600 mb-3 bg-stone-50 p-1.5 rounded-md">
-                    <span className="flex items-center gap-1 text-amber-600">
-                      <Star size={11} className="fill-amber-500 text-amber-500" />
+                  <div className="flex items-center gap-2 text-[11px] font-semibold text-stone-600 mb-3 px-0.5">
+                    <span className="flex items-center gap-1 text-amber-600 tabular-nums">
+                      <Star size={12} className="fill-amber-500 text-amber-500" />
                       {formatRestaurantRating(restaurant)}
                     </span>
-                    <span className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase ${restaurant.isOpen !== false ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'}`}>
+                    <span aria-hidden="true" className="text-stone-300">·</span>
+                    <span className={restaurant.isOpen !== false ? 'text-emerald-700 font-bold' : 'text-rose-700 font-bold'}>
                       {restaurant.isOpen !== false ? 'Open Now' : 'Closed'}
                     </span>
                   </div>
@@ -139,10 +144,10 @@ export const SignedStoreMarkers: React.FC<SignedStoreMarkersProps> = React.memo(
                       <button
                         type="button"
                         onClick={() => onNavigateOsrm(restaurant)}
-                        className="w-full py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[10px] font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 shadow-sm"
+                        className="w-full min-h-[40px] px-3 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[11px] font-bold tracking-wide transition-colors flex items-center justify-center gap-1.5 shadow-sm cursor-pointer"
                       >
-                        <Navigation size={12} />
-                        OSRM Route to Store
+                        <Navigation size={13} />
+                        <span>OSRM Route to Store</span>
                       </button>
                     )}
 
@@ -150,10 +155,10 @@ export const SignedStoreMarkers: React.FC<SignedStoreMarkersProps> = React.memo(
                       <button
                         type="button"
                         onClick={() => onSelectRestaurant(restaurant)}
-                        className="w-full py-2 bg-stone-900 hover:bg-stone-800 text-white rounded-lg text-[10px] font-black uppercase tracking-wider transition-all flex items-center justify-center gap-1.5 shadow-sm"
+                        className="w-full min-h-[40px] px-3 py-2 bg-stone-900 hover:bg-stone-800 text-white rounded-lg text-[11px] font-bold tracking-wide transition-colors flex items-center justify-center gap-1.5 shadow-sm cursor-pointer"
                       >
-                        <Store size={12} />
-                        View Menu & Order
+                        <Store size={13} />
+                        <span>View Menu & Order</span>
                       </button>
                     )}
                   </div>

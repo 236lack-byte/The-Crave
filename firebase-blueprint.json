@@ -644,7 +644,7 @@
     },
     "DriverLocation": {
       "title": "Driver Live Location",
-      "description": "Real-time driver GPS coordinates, online status, and vehicle capability.",
+      "description": "Real-time driver GPS coordinates, online status, active device push token, and vehicle capability.",
       "type": "object",
       "properties": {
         "driverId": { "type": "string" },
@@ -653,7 +653,9 @@
         "status": { "type": "string", "enum": ["online", "offline"] },
         "lat": { "type": "number" },
         "lng": { "type": "number" },
-        "vehicleType": { "type": "string" }
+        "vehicleType": { "type": "string" },
+        "activePushToken": { "type": "string", "maxLength": 256 },
+        "activePushTokenUpdatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["driverId"]
     },
@@ -677,8 +679,31 @@
       "properties": {
         "pushToken": { "type": "string", "maxLength": 256 },
         "userId": { "type": "string", "maxLength": 128 },
-        "role": { "type": "string", "maxLength": 64 }
+        "userEmail": { "type": "string", "maxLength": 200 },
+        "userEmailLower": { "type": "string", "maxLength": 200 },
+        "restaurantId": { "type": "string", "maxLength": 128 },
+        "role": { "type": "string", "maxLength": 64 },
+        "expoExperienceId": { "type": "string", "maxLength": 200 },
+        "loggedOutAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       }
+    },
+    "PushRoute": {
+      "title": "Non-PII Push Routing Bucket",
+      "description": "PII-free push token index keyed by user ID, SHA-256 email hash, assigned restaurant ID, staff role, or active online driver ID.",
+      "type": "object",
+      "properties": {
+        "routeType": { "type": "string", "enum": ["user", "email_hash", "restaurant", "role", "driver_live"] },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "emailHash": { "type": "string", "maxLength": 128 },
+        "restaurantId": { "type": "string", "maxLength": 128 },
+        "role": { "type": "string", "maxLength": 64 },
+        "driverId": { "type": "string", "maxLength": 128 },
+        "tokens": { "type": "array", "items": { "type": "string" } },
+        "tokensByKey": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["routeType", "updatedAt"]
     },
     "DuplicatePaymentAlert": {
       "title": "Duplicate Payment Alert",
@@ -849,6 +874,10 @@
     "/push_tokens/{tokenId}": {
       "schema": "PushTokenRecord",
       "description": "Expo push tokens for notification delivery."
+    },
+    "/push_routes/{routeId}": {
+      "schema": "PushRoute",
+      "description": "Non-PII Expo push notification token directory for cross-user dispatch."
     },
     "/signedSeniorAdminContracts/{uid}": {
       "schema": "SeniorAdminContract",

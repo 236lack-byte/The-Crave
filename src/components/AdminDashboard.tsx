@@ -2281,6 +2281,7 @@ export default function AdminDashboard() {
       setIsAddingRestaurant(false);
       setIsAddingFranchise(false);
       setIsAddingInformalSpot(false);
+      void triggerAdminPushRouteBackfill();
     } catch (error) {
       console.error('Error saving restaurant:', error);
       handleFirestoreError(error, OperationType.WRITE, 'restaurants');
@@ -2296,7 +2297,8 @@ export default function AdminDashboard() {
       const parentFranchise = restaurants.find(r => r.id === addingOutletForFranchiseId || r.id === outletData.franchiseId);
       if (!parentFranchise) throw new Error("Parent Franchise not found.");
 
-      const qProfile = query(collection(db, 'users'), where('email', '==', assignedEmail));
+      const normalizedAssignedEmail = assignedEmail.trim().toLowerCase();
+      const qProfile = query(collection(db, 'users'), where('email', '==', normalizedAssignedEmail));
       const profileSnapshot = await getDocs(qProfile);
 
       // Use form-provided location or fallback to user profile location
@@ -2325,6 +2327,7 @@ export default function AdminDashboard() {
         isFranchise: true,
         franchiseId: parentFranchise.id,
         isOpen: outletData.isOpen ?? true,
+        ...(normalizedAssignedEmail ? { assignedEmail: normalizedAssignedEmail } : {}),
       };
 
       if (lat || lng || address) {
@@ -2364,12 +2367,12 @@ export default function AdminDashboard() {
 
       // Register / update authorized user
       const authedUser: AuthorizedUser = {
-        email: assignedEmail,
+        email: normalizedAssignedEmail,
         role: 'restaurant',
         accessCode: accessCode,
         restaurantId: outletId
       };
-      await setDoc(doc(db, 'authorized_users', assignedEmail), authedUser, { merge: true });
+      await setDoc(doc(db, 'authorized_users', normalizedAssignedEmail), authedUser, { merge: true });
 
       // Also update profile role if profile exists
       if (!profileSnapshot.empty) {
@@ -2388,6 +2391,7 @@ export default function AdminDashboard() {
 
       setAddingOutletForFranchiseId(null);
       setEditingOutlet(null);
+      void triggerAdminPushRouteBackfill();
     } catch (err: any) {
       console.error("Failed to save franchise outlet:", err);
       appToast("Failed to save franchise outlet: " + err.message);
@@ -2979,6 +2983,27 @@ export default function AdminDashboard() {
       });
       await Promise.all(updatePromises);
 
+      if (payload.restaurantId && cleanEmail) {
+        const targetRest = restaurants.find((r) => r.id === payload.restaurantId);
+        const existingPrimaryEmail = String(
+          targetRest?.assignedEmail || targetRest?.ownerEmail || targetRest?.email || ''
+        ).trim().toLowerCase();
+        if (!existingPrimaryEmail || payload.role === 'restaurant') {
+          try {
+            await setDoc(
+              doc(db, 'restaurants', payload.restaurantId),
+              {
+                assignedEmail: cleanEmail,
+                updatedAt: new Date().toISOString()
+              },
+              { merge: true }
+            );
+          } catch (restEmailErr) {
+            console.warn('Could not sync assignedEmail onto restaurant doc:', restEmailErr);
+          }
+        }
+      }
+
       const linkedEntityName =
         payload.role === 'rental_contractor' && payload.contractorId
           ? transportContractors.find(c => c.id === payload.contractorId)?.name
@@ -3000,6 +3025,7 @@ export default function AdminDashboard() {
       setPrefillContractorIdForTeam('');
       setEditingTeamMember(null);
       setIsAddingTeamMember(false);
+      void triggerAdminPushRouteBackfill();
     } catch (error: any) {
       console.error('Error adding authorized user:', error);
       setContractorFeedback({ type: 'error', text: error?.message || 'Failed to add authorized user.' });
@@ -3085,6 +3111,33 @@ export default function AdminDashboard() {
     });
     return () => unsubToken();
   }, []);
+
+  const pushRouteBackfillUidRef = useRef<string>('');
+
+  const triggerAdminPushRouteBackfill = async (tokenOverride?: string) => {
+    if (!isOwner && !isAdminSenior && !isAdminJunior) return;
+    const tok = tokenOverride || adminIdToken || (await auth.currentUser?.getIdToken().catch(() => '')) || '';
+    if (!tok) return;
+    try {
+      await fetch('/api/admin/backfill-push-routes', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Firebase-Auth': tok,
+          'Authorization': `Bearer ${tok}`
+        }
+      });
+    } catch {}
+  };
+
+  useEffect(() => {
+    const uid = user?.uid || '';
+    if (!uid || !adminIdToken) return;
+    if (!isOwner && !isAdminSenior && !isAdminJunior) return;
+    if (pushRouteBackfillUidRef.current === uid) return;
+    pushRouteBackfillUidRef.current = uid;
+    void triggerAdminPushRouteBackfill(adminIdToken);
+  }, [user?.uid, adminIdToken, isOwner, isAdminSenior, isAdminJunior]);
 
   const withAdminAuthToken = (rawUrl?: string) => {
     if (!rawUrl || !rawUrl.startsWith('/api/') || !adminIdToken) return rawUrl || '';
@@ -13250,7 +13303,7 @@ function BankDetailsEditor({
           Payment Gateway (Paystack) — Test Sandbox ("THE CRAVE" Only)
         </h3>
         <p className="text-sm text-text-dim mb-4">
-          Test sandbox gateway used exclusively for the demo restaurant <strong>"THE CRAVE"</strong>. Per your security rules, "THE CRAVE" and this test payment gate are <strong>strictly visible only to appreview@thecrave.co.za and 236lack@gmail.com</strong>.
+          Test sandbox gateway used exclusively for the demo restaurant <strong>"THE CRAVE"</strong>. Per your security rules, "THE CRAVE" and this test payment gate are <strong>strictly visible only to appreview@thecrave.co.za, 236lack@gmail.com, and joycemabuya9@gmail.com</strong>.
         </p>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
           <div>
@@ -13284,7 +13337,7 @@ function BankDetailsEditor({
             />
             {formData.paystackTestPublicKey?.trim().startsWith('pk_test_') && (
               <p className="text-[11px] text-amber-600 font-medium mt-1.5 bg-amber-500/10 p-2 rounded-lg border border-amber-500/20">
-                🔒 <strong>Test Gate Active:</strong> App Store Reviewers (<code>appreview@thecrave.co.za</code>) and Admin (<code>236lack@gmail.com</code>) can order from "THE CRAVE" using Paystack sandbox test cards. No real money will be charged.
+                🔒 <strong>Test Gate Active:</strong> App Store Reviewers (<code>appreview@thecrave.co.za</code>), Admin (<code>236lack@gmail.com</code>), and <code>joycemabuya9@gmail.com</code> can order from "THE CRAVE" using Paystack sandbox test cards. No real money will be charged.
               </p>
             )}
           </div>

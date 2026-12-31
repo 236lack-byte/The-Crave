@@ -1,4 +1,4 @@
-import { doc, setDoc, arrayUnion } from 'firebase/firestore';
+import { doc, getDoc, setDoc, arrayUnion } from 'firebase/firestore';
 import { db, auth } from '../firebase';
 
 export const AUTO_LOGOUT_REASON_KEY = 'crave_auto_logout_reason';
@@ -9,6 +9,7 @@ let lastSavedToken: string | null = null;
 let lastSavedUserId: string | null = null;
 let lastSavedEmail: string | null = null;
 let lastSavedRestaurantId: string | null = null;
+let lastSavedRole: string | null = null;
 let currentActiveRestaurantId: string | null = null;
 
 // Tracks confirmed backend persistence during the active session
@@ -76,6 +77,7 @@ export function resetPushTokenSyncState() {
   lastSavedUserId = null;
   lastSavedEmail = null;
   lastSavedRestaurantId = null;
+  lastSavedRole = null;
   currentActiveRestaurantId = null;
   lastConfirmedToken = null;
   lastConfirmedUserId = null;
@@ -102,10 +104,104 @@ export function clearNativePushTokens() {
   }
 }
 
+const CLIENT_STAFF_ROUTE_ROLES = new Set(['owner', 'admin', 'admin_senior', 'admin_junior', 'accountant']);
+
+async function sha256HexClient(input: string): Promise<string> {
+  try {
+    if (typeof window !== 'undefined' && window.crypto?.subtle) {
+      const encoded = new TextEncoder().encode(input);
+      const digest = await window.crypto.subtle.digest('SHA-256', encoded);
+      return Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+    }
+  } catch {}
+  return '';
+}
+
+async function upsertClientPushRoute(params: {
+  routeType: 'user' | 'email_hash' | 'restaurant' | 'role';
+  key: string;
+  token: string;
+  ownerUid?: string | null;
+  emailHash?: string | null;
+  restaurantId?: string | null;
+  role?: string | null;
+}): Promise<boolean> {
+  const cleanKey = params.key.trim();
+  const cleanToken = params.token.trim();
+  if (!cleanKey || !isValidExpoPushToken(cleanToken)) return false;
+
+  const prefix =
+    params.routeType === 'user'
+      ? 'uid_'
+      : params.routeType === 'email_hash'
+        ? 'em_'
+        : params.routeType === 'restaurant'
+          ? 'rest_'
+          : 'role_';
+  const routeId = `${prefix}${cleanKey}`;
+  const tokenHash = (await sha256HexClient(cleanToken)).slice(0, 24) || cleanToken.replace(/[^A-Za-z0-9]/g, '').slice(-24);
+  const tokenMapKey = `t_${tokenHash}`;
+  const nowIso = new Date().toISOString();
+
+  try {
+    const routeRef = doc(db, 'push_routes', routeId);
+    const snap = await getDoc(routeRef).catch(() => null);
+    const existing = snap && snap.exists() ? snap.data() || {} : {};
+    const prevMap =
+      existing.tokensByKey && typeof existing.tokensByKey === 'object' && !Array.isArray(existing.tokensByKey)
+        ? { ...existing.tokensByKey }
+        : {};
+
+    prevMap[tokenMapKey] = {
+      token: cleanToken,
+      ...(params.ownerUid ? { uid: params.ownerUid } : {}),
+      ...(params.emailHash ? { emailHash: params.emailHash } : {}),
+      updatedAt: nowIso,
+    };
+
+    const sortedEntries = Object.entries(prevMap)
+      .filter(([, entry]: [string, any]) => isValidExpoPushToken(entry?.token))
+      .sort((a: [string, any], b: [string, any]) =>
+        String(b[1]?.updatedAt || '').localeCompare(String(a[1]?.updatedAt || ''))
+      )
+      .slice(0, 45);
+
+    const nextMap: Record<string, any> = {};
+    const nextTokens = new Set<string>();
+    for (const [k, entry] of sortedEntries) {
+      nextMap[k] = entry;
+      nextTokens.add(String((entry as any).token).trim());
+    }
+
+    const payload: Record<string, any> = {
+      routeType: params.routeType,
+      tokens: Array.from(nextTokens),
+      tokensByKey: nextMap,
+      updatedAt: nowIso,
+    };
+    if (params.ownerUid) payload.ownerUid = params.ownerUid;
+    if (params.emailHash) payload.emailHash = params.emailHash;
+    if (params.restaurantId) payload.restaurantId = params.restaurantId;
+    if (params.role) payload.role = params.role;
+
+    await setDoc(routeRef, payload);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Registers an Expo Push Token with the backend database and updates the user's Firestore document.
  */
-export async function savePushTokenToUserAccount(token: string, userId?: string, restaurantId?: string): Promise<boolean> {
+export async function savePushTokenToUserAccount(
+  token: string,
+  userId?: string,
+  restaurantId?: string,
+  userRole?: string
+): Promise<boolean> {
   if (!token || typeof token !== 'string' || !token.trim()) return false;
 
   const trimmedToken = token.trim();
@@ -126,12 +222,23 @@ export async function savePushTokenToUserAccount(token: string, userId?: string,
     (window as any).expoPushToken = trimmedToken;
   } catch {}
 
-  // If already registered for this exact user/email/restaurant, skip duplicate network call
+  const currentUser = auth.currentUser;
+  const idToken = currentUser ? await currentUser.getIdToken().catch(() => '') : '';
+
+  // Wait until Firebase sign-in has an ID token before syncing to the authenticated backend
+  if (!activeUserId || !idToken) {
+    return false;
+  }
+
+  const cleanInputRole = typeof userRole === 'string' && userRole.trim() ? userRole.trim().toLowerCase() : null;
+
+  // If already registered for this exact user/email/restaurant/role, skip duplicate network call
   if (
     lastSavedToken === trimmedToken &&
     lastSavedUserId === activeUserId &&
     lastSavedEmail === activeEmail &&
-    (!activeRestaurantId || lastSavedRestaurantId === activeRestaurantId)
+    (!activeRestaurantId || lastSavedRestaurantId === activeRestaurantId) &&
+    (!cleanInputRole || lastSavedRole === cleanInputRole)
   ) {
     return Boolean(
       activeUserId &&
@@ -141,23 +248,27 @@ export async function savePushTokenToUserAccount(token: string, userId?: string,
     );
   }
 
-  const saveKey = `${trimmedToken}|${activeUserId || 'anon'}|${activeRestaurantId || ''}`;
+  const saveKey = `${trimmedToken}|${activeUserId || 'anon'}|${activeRestaurantId || ''}|${cleanInputRole || ''}`;
   if (inFlightSaveKey === saveKey) {
     return false;
   }
   inFlightSaveKey = saveKey;
 
-  console.log('[Expo Push] Registering push token:', trimmedToken, 'userId:', activeUserId || 'anonymous');
+  console.log('[Expo Push] Registering push token:', trimmedToken, 'userId:', activeUserId);
 
   const postTokenToEndpoint = async (endpoint: string, payload: string): Promise<boolean> => {
     try {
       const response = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Firebase-Auth': idToken,
+          'Authorization': `Bearer ${idToken}`
+        },
         body: payload,
       });
       const contentType = response.headers.get('content-type') || '';
-      if (!response.ok || !contentType.includes('application/json')) {
+      if (!response.ok || response.status === 202 || !contentType.includes('application/json')) {
         return false;
       }
       const data = await response.json().catch(() => null);
@@ -175,6 +286,7 @@ export async function savePushTokenToUserAccount(token: string, userId?: string,
       pushToken: trimmedToken,
       userId: activeUserId,
       userEmail: activeEmail,
+      firebaseIdToken: idToken,
       ...(activeRestaurantId ? { restaurantId: activeRestaurantId } : {}),
       timestamp: new Date().toISOString()
     });
@@ -194,11 +306,10 @@ export async function savePushTokenToUserAccount(token: string, userId?: string,
       lastSavedUserId = activeUserId;
       lastSavedEmail = activeEmail;
       if (activeRestaurantId) lastSavedRestaurantId = activeRestaurantId;
-      if (activeUserId) {
-        lastConfirmedToken = trimmedToken;
-        lastConfirmedUserId = activeUserId;
-        lastConfirmedRestaurantId = activeRestaurantId;
-      }
+      if (cleanInputRole) lastSavedRole = cleanInputRole;
+      lastConfirmedToken = trimmedToken;
+      lastConfirmedUserId = activeUserId;
+      lastConfirmedRestaurantId = activeRestaurantId;
       lastFailedSaveAtMs = 0;
     } else {
       lastFailedSaveAtMs = Date.now();
@@ -212,34 +323,152 @@ export async function savePushTokenToUserAccount(token: string, userId?: string,
     }
   }
 
-  // 2. Direct Firestore account update if user is signed in
+  // 2. Direct Firestore account + push_routes update if user is signed in
   let firestoreSaved = false;
+  let clientRouteSaved = false;
   if (activeUserId) {
     try {
       const userRef = doc(db, 'users', activeUserId);
       await setDoc(userRef, {
+        pushToken: trimmedToken,
         expoPushToken: trimmedToken,
         pushTokens: arrayUnion(trimmedToken),
         updatedAt: new Date().toISOString()
       }, { merge: true });
       firestoreSaved = true;
-      if (!backendSaved) {
-        lastSavedToken = trimmedToken;
-        lastSavedUserId = activeUserId;
-        lastSavedEmail = activeEmail;
-        if (activeRestaurantId) lastSavedRestaurantId = activeRestaurantId;
-        lastConfirmedToken = trimmedToken;
-        lastConfirmedUserId = activeUserId;
-        lastConfirmedRestaurantId = activeRestaurantId;
-        lastFailedSaveAtMs = 0;
-      }
       console.log('[Expo Push] Updated user document in Firestore with push token.');
     } catch (fsErr) {
       console.warn('[Expo Push] Non-fatal user document push token sync notice:', fsErr);
     }
+
+    if (!backendSaved) {
+      try {
+        const emailHash = activeEmail ? await sha256HexClient(activeEmail) : '';
+        const cleanRole = typeof userRole === 'string' ? userRole.trim().toLowerCase() : '';
+        const userRoutePromise = upsertClientPushRoute({
+          routeType: 'user',
+          key: activeUserId,
+          ownerUid: activeUserId,
+          token: trimmedToken,
+        });
+        const restRoutePromise = activeRestaurantId
+          ? upsertClientPushRoute({
+              routeType: 'restaurant',
+              key: activeRestaurantId,
+              restaurantId: activeRestaurantId,
+              ownerUid: activeUserId,
+              emailHash: emailHash || null,
+              token: trimmedToken,
+            })
+          : null;
+
+        const routeWrites: Array<Promise<boolean>> = [userRoutePromise];
+        if (emailHash) {
+          routeWrites.push(
+            upsertClientPushRoute({
+              routeType: 'email_hash',
+              key: emailHash,
+              ownerUid: activeUserId,
+              emailHash,
+              token: trimmedToken,
+            })
+          );
+        }
+        if (restRoutePromise) {
+          routeWrites.push(restRoutePromise);
+        }
+        if (cleanRole && CLIENT_STAFF_ROUTE_ROLES.has(cleanRole)) {
+          routeWrites.push(
+            upsertClientPushRoute({
+              routeType: 'role',
+              key: cleanRole,
+              role: cleanRole,
+              ownerUid: activeUserId,
+              token: trimmedToken,
+            })
+          );
+        }
+
+        const [userRouteOk, restRouteOk] = await Promise.all([
+          userRoutePromise,
+          restRoutePromise || Promise.resolve(true),
+          ...routeWrites.filter((p) => p !== userRoutePromise && p !== restRoutePromise),
+        ]);
+        clientRouteSaved = userRouteOk === true && restRouteOk === true;
+
+        await setDoc(
+          doc(db, 'push_tokens', encodeURIComponent(trimmedToken)),
+          {
+            pushToken: trimmedToken,
+            userId: activeUserId,
+            ...(activeEmail ? { userEmail: activeEmail, userEmailLower: activeEmail } : {}),
+            ...(activeRestaurantId ? { restaurantId: activeRestaurantId } : {}),
+            ...(cleanRole ? { role: cleanRole } : {}),
+            loggedOutAt: null,
+            updatedAt: new Date().toISOString(),
+          },
+          { merge: true }
+        ).catch(() => {});
+
+        if (clientRouteSaved) {
+          lastSavedToken = trimmedToken;
+          lastSavedUserId = activeUserId;
+          lastSavedEmail = activeEmail;
+          if (activeRestaurantId) lastSavedRestaurantId = activeRestaurantId;
+          if (cleanInputRole) lastSavedRole = cleanInputRole;
+          lastConfirmedToken = trimmedToken;
+          lastConfirmedUserId = activeUserId;
+          lastConfirmedRestaurantId = activeRestaurantId;
+          lastFailedSaveAtMs = 0;
+        }
+      } catch {}
+    }
   }
 
-  return backendSaved || firestoreSaved;
+  return backendSaved || firestoreSaved || clientRouteSaved;
+}
+
+/**
+ * Disassociates an Expo push token cleanly from the user, email, restaurant, and driver routes on logout.
+ */
+export async function disassociatePushTokenOnLogout(params: {
+  userId: string;
+  pushToken: string;
+  idToken?: string;
+  userEmail?: string | null;
+  restaurantId?: string | null;
+}): Promise<boolean> {
+  const cleanToken = typeof params.pushToken === 'string' ? params.pushToken.trim() : '';
+  if (!params.userId || !isValidExpoPushToken(cleanToken)) return false;
+
+  const resolvedIdToken =
+    params.idToken ||
+    (auth.currentUser ? await auth.currentUser.getIdToken().catch(() => '') : '');
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (resolvedIdToken) {
+    headers['X-Firebase-Auth'] = resolvedIdToken;
+    headers['Authorization'] = `Bearer ${resolvedIdToken}`;
+  }
+
+  try {
+    const response = await fetch('/api/save-push-token', {
+      method: 'POST',
+      headers,
+      keepalive: true,
+      body: JSON.stringify({
+        userId: params.userId,
+        userEmail: params.userEmail || auth.currentUser?.email || undefined,
+        ...(params.restaurantId ? { restaurantId: params.restaurantId } : {}),
+        expoPushToken: cleanToken,
+        pushToken: cleanToken,
+        action: 'logout',
+        ...(resolvedIdToken ? { firebaseIdToken: resolvedIdToken } : {})
+      })
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -302,12 +531,19 @@ export async function dispatchDriverOfferPush(payload: {
   earnings?: number;
 }) {
   try {
+    const currentUser = auth.currentUser;
+    const idToken = currentUser ? await currentUser.getIdToken().catch(() => '') : '';
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (idToken) {
+      headers['X-Firebase-Auth'] = idToken;
+      headers['Authorization'] = `Bearer ${idToken}`;
+    }
     const response = await fetch('/api/notify-driver-offer', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
+      headers,
+      body: JSON.stringify({ ...payload, ...(idToken ? { firebaseIdToken: idToken } : {}) })
     });
-    const data = await response.json();
+    const data = await response.json().catch(() => ({}));
     console.log('[Expo Push] Driver offer push dispatch result:', data);
     return data;
   } catch (err) {
@@ -328,12 +564,19 @@ export async function dispatchDriverArrivedPush(payload: {
   restaurantName?: string;
 }) {
   try {
-    const response = await fetch('/api/notify-driver-arrived', {
+    const currentUser = auth.currentUser;
+    const idToken = currentUser ? await currentUser.getIdToken().catch(() => '') : '';
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (idToken) {
+      headers['X-Firebase-Auth'] = idToken;
+      headers['Authorization'] = `Bearer ${idToken}`;
+    }
+    const response = await fetch('/api/notify-customer-driver-arrival', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
+      headers,
+      body: JSON.stringify({ ...payload, ...(idToken ? { firebaseIdToken: idToken } : {}) })
     });
-    const data = await response.json();
+    const data = await response.json().catch(() => ({}));
     console.log('[Expo Push] Driver arrival push dispatch result:', data);
     return data;
   } catch (err) {
@@ -412,19 +655,25 @@ export function initExpoPushTokenListeners() {
 
   const win = window as any;
 
-  // 1. Check if token was cached in localStorage
+  // 1. Check if token was passed via URL params or cached in localStorage
   try {
-    const cached = localStorage.getItem('crave_native_push_token') || localStorage.getItem('native_expo_push_token');
-    if (cached) {
-      win.NATIVE_PUSH_TOKEN = cached;
-      win.expoPushToken = cached;
-      savePushTokenToUserAccount(cached);
+    const searchParams = new URLSearchParams(window.location.search);
+    const urlPushToken = searchParams.get('pushToken') || searchParams.get('expoPushToken') || searchParams.get('nativePushToken');
+    const cached =
+      (isValidExpoPushToken(urlPushToken) ? urlPushToken.trim() : null) ||
+      localStorage.getItem('crave_native_push_token') ||
+      localStorage.getItem('native_expo_push_token');
+    if (cached && isValidExpoPushToken(cached)) {
+      const cleanCached = cached.trim();
+      win.NATIVE_PUSH_TOKEN = cleanCached;
+      win.expoPushToken = cleanCached;
+      void savePushTokenToUserAccount(cleanCached);
     }
   } catch {}
 
   // 2. Check if token was already injected by the app prior to JS execution
   if (win.NATIVE_PUSH_TOKEN || win.expoPushToken) {
-    savePushTokenToUserAccount(win.NATIVE_PUSH_TOKEN || win.expoPushToken);
+    void savePushTokenToUserAccount(win.NATIVE_PUSH_TOKEN || win.expoPushToken);
   }
 
   // 3. Callback function called by TestFlight / Expo iOS & Android wrapper
@@ -434,7 +683,7 @@ export function initExpoPushTokenListeners() {
     console.log('[Expo Push] receiveExpoToken invoked with token:', cleanToken);
     win.NATIVE_PUSH_TOKEN = cleanToken;
     win.expoPushToken = cleanToken;
-    savePushTokenToUserAccount(cleanToken);
+    void savePushTokenToUserAccount(cleanToken);
   };
 
   win.handleNativePushToken = function(token: string, platform?: string) {
@@ -443,7 +692,7 @@ export function initExpoPushTokenListeners() {
     console.log('[Expo Push] handleNativePushToken called with token:', cleanToken, 'platform:', platform);
     win.NATIVE_PUSH_TOKEN = cleanToken;
     win.expoPushToken = cleanToken;
-    savePushTokenToUserAccount(cleanToken);
+    void savePushTokenToUserAccount(cleanToken);
   };
 
   // 4. Request push token actively from native Expo React Native WebView wrapper
@@ -457,12 +706,39 @@ export function initExpoPushTokenListeners() {
   // 5. Listen for postMessage from React Native WebView
   const handleMessage = (event: MessageEvent) => {
     try {
-      const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
-      if (data && (data.type === 'NATIVE_PUSH_TOKEN' || data.type === 'EXPO_PUSH_TOKEN') && data.token) {
-        console.log('[Expo Push] Received NATIVE_PUSH_TOKEN via postMessage:', data.token);
-        savePushTokenToUserAccount(data.token);
+      if (typeof event.data === 'string' && isValidExpoPushToken(event.data)) {
+        const rawTok = event.data.trim();
+        console.log('[Expo Push] Received raw Expo token string via postMessage:', rawTok);
+        win.NATIVE_PUSH_TOKEN = rawTok;
+        win.expoPushToken = rawTok;
+        void savePushTokenToUserAccount(rawTok);
+        return;
       }
-    } catch (err) {
+      const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
+      const incomingToken =
+        data?.token ||
+        data?.pushToken ||
+        data?.expoPushToken ||
+        data?.data?.token ||
+        data?.data?.pushToken;
+      if (
+        data &&
+        (
+          data.type === 'NATIVE_PUSH_TOKEN' ||
+          data.type === 'EXPO_PUSH_TOKEN' ||
+          data.type === 'PUSH_TOKEN' ||
+          data.type === 'REGISTER_PUSH_TOKEN' ||
+          isValidExpoPushToken(incomingToken)
+        ) &&
+        isValidExpoPushToken(incomingToken)
+      ) {
+        const cleanIncoming = String(incomingToken).trim();
+        console.log('[Expo Push] Received NATIVE_PUSH_TOKEN via postMessage:', cleanIncoming);
+        win.NATIVE_PUSH_TOKEN = cleanIncoming;
+        win.expoPushToken = cleanIncoming;
+        void savePushTokenToUserAccount(cleanIncoming);
+      }
+    } catch {
       // Ignore non-JSON postMessage events
     }
   };
