@@ -45,7 +45,7 @@ import { calculateOrderPaystackFeeSplit, calculateDriverTipShare, calculateInHou
 import { calculateOrderServiceFee, getEffectiveVisibilityCommission } from '../utils/restaurantUtils';
 import { playOrderAlarm, stopOrderAlarm } from '../lib/sound';
 import { notifyAdminsForPendingBanner } from '../services/adminNotificationService';
-import { dispatchCustomerReadyForPickupPush, dispatchOrderMessagePush, savePushTokenToUserAccount, setActivePushRestaurantId } from '../services/pushNotificationService';
+import { dispatchCustomerReadyForPickupPush, dispatchOrderMessagePush, savePushTokenToUserAccount, setActivePushRestaurantId, getActiveExpoPushToken, getActiveExpoPlatform } from '../services/pushNotificationService';
 import { completeOrderDeliveryWithCodSettlement } from '../utils/codSettlement';
 import {
   OWNER_TEST_EMAIL,
@@ -2632,14 +2632,11 @@ export default function RestaurantPortal() {
 
     setActivePushRestaurantId(restaurant.id);
     const win = window as any;
-    const token =
-      win.NATIVE_PUSH_TOKEN ||
-      win.expoPushToken ||
-      localStorage.getItem('crave_native_push_token') ||
-      localStorage.getItem('native_expo_push_token') ||
-      (typeof profile?.pushToken === 'string' ? profile.pushToken : null);
-    if (typeof token === 'string' && token.trim()) {
-      void savePushTokenToUserAccount(token, user.uid, restaurant.id, profile?.role);
+    const token = getActiveExpoPushToken();
+    if (token) {
+      void savePushTokenToUserAccount(token, user.uid, restaurant.id, profile?.role, {
+        platform: getActiveExpoPlatform(),
+      });
     } else if (win.ReactNativeWebView?.postMessage) {
       try {
         win.ReactNativeWebView.postMessage(JSON.stringify({ type: 'GET_PUSH_TOKEN' }));
@@ -2661,7 +2658,6 @@ export default function RestaurantPortal() {
     restaurant?.userId,
     profile?.restaurantId,
     profile?.role,
-    profile?.pushToken,
     authUserInfo?.restaurantId
   ]);
 

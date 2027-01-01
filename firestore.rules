@@ -333,6 +333,29 @@ service cloud.firestore {
         && (!('tokensByKey' in data) || (data.tokensByKey is map && data.tokensByKey.size() <= 50));
     }
 
+    function canUpdateEmailHashRoute(data, existing) {
+      return isAdmin()
+        || (
+          data.ownerUid == request.auth.uid
+          && (
+            !('ownerUid' in existing)
+            || existing.ownerUid == null
+            || existing.ownerUid == request.auth.uid
+            || (
+              hasAuthEmail()
+              && request.auth.token.email_verified == true
+              && existing.ownerUid is string
+              && existing.ownerUid.size() > 0
+              && (
+                !exists(/databases/$(database)/documents/users/$(existing.ownerUid))
+                || (get(/databases/$(database)/documents/users/$(existing.ownerUid)).data.email is string
+                    && get(/databases/$(database)/documents/users/$(existing.ownerUid)).data.email.lower() == authEmailLower())
+              )
+            )
+          )
+        );
+    }
+
     function isAuthorizedDriverLiveRoute(routeId, data) {
       return data.routeType == 'driver_live'
         && isNonEmptyString(data.driverId, 128)
@@ -676,7 +699,7 @@ service cloud.firestore {
     match /pending_paystack_checkouts/{reference} {
       allow get: if isValidId(reference) && (
         isAdmin()
-        || (isSignedIn() && resource.data.customerId == request.auth.uid)
+        || (isSignedIn() && (resource == null || resource.data.customerId == request.auth.uid))
       );
       allow list: if isAdmin() || (isSignedIn() && resource.data.customerId == request.auth.uid);
       allow create, update: if isValidId(reference) && (
@@ -960,9 +983,7 @@ service cloud.firestore {
           || (request.resource.data.routeType == 'email_hash'
            && request.resource.data.emailHash is string
            && routeId == 'em_' + request.resource.data.emailHash
-           && (isAdmin()
-               || (request.resource.data.ownerUid == request.auth.uid
-                   && (!('ownerUid' in resource.data) || resource.data.ownerUid == null || resource.data.ownerUid == request.auth.uid))))
+           && canUpdateEmailHashRoute(request.resource.data, resource.data))
           || (request.resource.data.routeType == 'restaurant'
            && request.resource.data.restaurantId is string
            && routeId == 'rest_' + request.resource.data.restaurantId

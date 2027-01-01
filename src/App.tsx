@@ -118,20 +118,70 @@ function ActiveRouteTracker() {
   return null;
 }
 
+// Resilient lazy loader with backoff retries to survive transient 429 / chunk fetch failures
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  factory: () => Promise<{ default: T }>
+): React.LazyExoticComponent<T> {
+  return lazy(async () => {
+    const delays = [400, 1200, 2500];
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= delays.length; attempt++) {
+      try {
+        const mod = await factory();
+        try {
+          sessionStorage.removeItem('crave_lazy_reload_attempted');
+        } catch {}
+        return mod;
+      } catch (err) {
+        lastError = err;
+        if (attempt < delays.length) {
+          await new Promise((r) => setTimeout(r, delays[attempt]));
+        }
+      }
+    }
+    try {
+      const alreadyReloaded = sessionStorage.getItem('crave_lazy_reload_attempted') === 'true';
+      if (!alreadyReloaded) {
+        sessionStorage.setItem('crave_lazy_reload_attempted', 'true');
+        window.location.reload();
+        return new Promise<{ default: T }>(() => {});
+      }
+    } catch {}
+    throw lastError;
+  });
+}
+
+class SilentWidgetBoundary extends React.Component<
+  { children?: React.ReactNode },
+  { hasError: boolean }
+> {
+  state: { hasError: boolean } = { hasError: false };
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+  componentDidCatch(error: Error) {
+    console.warn('Non-critical widget error isolated:', error);
+  }
+  render() {
+    if (this.state.hasError) return null;
+    return ((this as any).props as { children?: React.ReactNode }).children;
+  }
+}
+
 // Storefront and primary landing remain eagerly loaded; secondary portals are code-split for fast initial boot
 import Order from './components/Order';
-const AdminDashboard = lazy(() => import('./components/AdminDashboard'));
-const DriverPortal = lazy(() => import('./components/DriverPortal'));
-const DriverHqPortal = lazy(() => import('./components/DriverHqPortal'));
-const RestaurantPortal = lazy(() => import('./components/RestaurantPortal'));
-const FranchisePortal = lazy(() => import('./components/FranchisePortal'));
-const TransportRentalPortal = lazy(() => import('./components/TransportRentalPortal'));
-const FormulaCalculator = lazy(() => import('./components/FormulaCalculator'));
-const SupportPortal = lazy(() => import('./components/SupportPortal'));
-const Policies = lazy(() => import('./components/Policies'));
-const TrackOrder = lazy(() => import('./components/TrackOrder'));
-const JoinUsPortal = lazy(() => import('./components/JoinUsPortal'));
-const SeniorAdminContractModal = lazy(() => import('./components/SeniorAdminContractModal'));
+const AdminDashboard = lazyWithRetry(() => import('./components/AdminDashboard'));
+const DriverPortal = lazyWithRetry(() => import('./components/DriverPortal'));
+const DriverHqPortal = lazyWithRetry(() => import('./components/DriverHqPortal'));
+const RestaurantPortal = lazyWithRetry(() => import('./components/RestaurantPortal'));
+const FranchisePortal = lazyWithRetry(() => import('./components/FranchisePortal'));
+const TransportRentalPortal = lazyWithRetry(() => import('./components/TransportRentalPortal'));
+const FormulaCalculator = lazyWithRetry(() => import('./components/FormulaCalculator'));
+const SupportPortal = lazyWithRetry(() => import('./components/SupportPortal'));
+const Policies = lazyWithRetry(() => import('./components/Policies'));
+const TrackOrder = lazyWithRetry(() => import('./components/TrackOrder'));
+const JoinUsPortal = lazyWithRetry(() => import('./components/JoinUsPortal'));
+const SeniorAdminContractModal = lazyWithRetry(() => import('./components/SeniorAdminContractModal'));
 
 import { collection, query, onSnapshot, doc, setDoc, getDoc } from 'firebase/firestore';
 import { db } from './firebase';
@@ -576,8 +626,12 @@ const AppShell = () => {
         </Suspense>
       </main>
       <Footer />
-      <OfflineIndicator />
-      <FloatingTeamChatWidget />
+      <SilentWidgetBoundary>
+        <OfflineIndicator />
+      </SilentWidgetBoundary>
+      <SilentWidgetBoundary>
+        <FloatingTeamChatWidget />
+      </SilentWidgetBoundary>
     </div>
   );
 };
@@ -590,14 +644,26 @@ export default function App() {
           <CartProvider>
             <ParentalControlProvider>
               <ActiveRouteTracker />
-              <GlobalExpoBridgeListener />
-              <GlobalDriverListener />
-              <GlobalRestaurantListener />
-              <GlobalCustomerArrivalListener />
-              <Suspense fallback={null}>
-                <SeniorAdminContractModal />
-              </Suspense>
-              <OwnerContractArchiveBanner />
+              <SilentWidgetBoundary>
+                <GlobalExpoBridgeListener />
+              </SilentWidgetBoundary>
+              <SilentWidgetBoundary>
+                <GlobalDriverListener />
+              </SilentWidgetBoundary>
+              <SilentWidgetBoundary>
+                <GlobalRestaurantListener />
+              </SilentWidgetBoundary>
+              <SilentWidgetBoundary>
+                <GlobalCustomerArrivalListener />
+              </SilentWidgetBoundary>
+              <SilentWidgetBoundary>
+                <Suspense fallback={null}>
+                  <SeniorAdminContractModal />
+                </Suspense>
+              </SilentWidgetBoundary>
+              <SilentWidgetBoundary>
+                <OwnerContractArchiveBanner />
+              </SilentWidgetBoundary>
               <AppShell />
             </ParentalControlProvider>
           </CartProvider>

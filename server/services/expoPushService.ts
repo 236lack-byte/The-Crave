@@ -57,7 +57,13 @@ const removeMemoryRouteToken = (routeId: string, token: string) => {
   }
 };
 
-export async function upsertPushRouteToken(params: {
+export interface UpsertPushRouteResult {
+  ok: boolean;
+  routeId: string;
+  error?: string;
+}
+
+export async function upsertPushRouteTokenDetailed(params: {
   routeType: PushRouteType;
   key: string;
   token: string;
@@ -68,11 +74,17 @@ export async function upsertPushRouteToken(params: {
   driverId?: string | null;
   experienceId?: string | null;
   exclusive?: boolean;
-}): Promise<boolean> {
+}): Promise<UpsertPushRouteResult> {
   const db = getDb();
   const cleanKey = params.key.trim();
   const cleanToken = params.token.trim();
-  if (!cleanKey || !isValidExpoPushToken(cleanToken)) return false;
+  if (!cleanKey || !isValidExpoPushToken(cleanToken)) {
+    return {
+      ok: false,
+      routeId: cleanKey ? buildPushRouteDocId(params.routeType, cleanKey) : params.routeType,
+      error: "Invalid push route key or Expo push token"
+    };
+  }
 
   const routeId = buildPushRouteDocId(params.routeType, cleanKey);
   if (params.experienceId) {
@@ -87,7 +99,9 @@ export async function upsertPushRouteToken(params: {
     addMemoryRouteToken(routeId, cleanToken);
   }
 
-  if (!db) return false;
+  if (!db) {
+    return { ok: false, routeId, error: "Firestore instance unavailable" };
+  }
 
   const nowIso = new Date().toISOString();
   const tokenMapKey = pushRouteTokenKey(cleanToken);
@@ -138,11 +152,31 @@ export async function upsertPushRouteToken(params: {
     if (params.driverId) payload.driverId = params.driverId;
 
     await docRef.set(payload);
-    return true;
+    return { ok: true, routeId };
   } catch (err: any) {
-    console.warn(`[PushRoute] Upsert failed for ${routeId}:`, err?.message || err);
-    return false;
+    const errMsg = err?.message || String(err);
+    console.error(
+      `[PushRoute] Upsert failed for ${routeId} (type=${params.routeType}, uid=${params.ownerUid || "none"}):`,
+      errMsg
+    );
+    return { ok: false, routeId, error: errMsg };
   }
+}
+
+export async function upsertPushRouteToken(params: {
+  routeType: PushRouteType;
+  key: string;
+  token: string;
+  ownerUid?: string | null;
+  emailHash?: string | null;
+  restaurantId?: string | null;
+  role?: string | null;
+  driverId?: string | null;
+  experienceId?: string | null;
+  exclusive?: boolean;
+}): Promise<boolean> {
+  const result = await upsertPushRouteTokenDetailed(params);
+  return result.ok;
 }
 
 export async function clearDriverLivePushRoute(driverId: string, ownerUid?: string | null): Promise<boolean> {

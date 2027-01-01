@@ -124,37 +124,64 @@
         }
       });
 
-      // 🌟 Expo iOS/Android Push Token bridge injected by TestFlight / Expo wrapper
+      // 🌟 Expo iOS/Android Push Token pre-boot capture & local queue (syncs after Firebase auth)
       (function() {
-        window.receiveExpoToken = function(token) {
-          if (!token || typeof token !== 'string') return;
-          var cleanToken = token.trim();
-          console.log("[Expo Push Bridge] Received token via window.receiveExpoToken:", cleanToken);
+        var EXPO_RE = /^(ExponentPushToken|ExpoPushToken)\[[^\]]+\]$/;
+        function detectPlatform(hint) {
+          if (typeof hint === 'string' && hint.trim()) return hint.trim().toLowerCase();
+          var ua = (typeof navigator !== 'undefined' && navigator.userAgent) ? navigator.userAgent : '';
+          if (/Android/i.test(ua)) return 'android';
+          if (/iPhone|iPad|iPod/i.test(ua)) return 'ios';
+          return 'unknown';
+        }
+        function queueEarlyExpoToken(rawToken, platformHint) {
+          if (!rawToken || typeof rawToken !== 'string') return;
+          var cleanToken = rawToken.trim();
+          if (!EXPO_RE.test(cleanToken)) return;
+          var platform = detectPlatform(platformHint);
+          console.log("[Expo Push Bridge] Queued native token (" + platform + "):", cleanToken);
           window.NATIVE_PUSH_TOKEN = cleanToken;
           window.expoPushToken = cleanToken;
+          window.NATIVE_PUSH_PLATFORM = platform;
           try {
             localStorage.setItem('crave_native_push_token', cleanToken);
             localStorage.setItem('native_expo_push_token', cleanToken);
+            localStorage.setItem('crave_native_push_platform', platform);
           } catch(e) {}
 
-          // Immediately register with backend so token is active in the database even before sign-in
-          try {
-            fetch('/api/save-token', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                expoPushToken: cleanToken,
-                pushToken: cleanToken,
-                platform: 'ios'
-              })
-            }).catch(function() {});
-          } catch(e) {}
-
-          if (typeof window.handleNativePushToken === 'function') {
-            window.handleNativePushToken(cleanToken);
+          if (typeof window.__craveSyncQueuedExpoToken === 'function') {
+            try { window.__craveSyncQueuedExpoToken(cleanToken, platform); } catch(e) {}
           }
-          window.dispatchEvent(new CustomEvent('craveExpoTokenReceived', { detail: { token: cleanToken } }));
+          window.dispatchEvent(new CustomEvent('craveExpoTokenReceived', { detail: { token: cleanToken, platform: platform } }));
+        }
+        window.__craveQueueEarlyExpoToken = queueEarlyExpoToken;
+
+        window.receiveExpoToken = function(token, platform) {
+          queueEarlyExpoToken(token, platform);
         };
+        window.handleNativePushToken = function(token, platform) {
+          queueEarlyExpoToken(token, platform);
+        };
+
+        function handleEarlyMessage(event) {
+          try {
+            var raw = event && event.data;
+            if (!raw) return;
+            if (typeof raw === 'string' && EXPO_RE.test(raw.trim())) {
+              queueEarlyExpoToken(raw.trim());
+              return;
+            }
+            var data = typeof raw === 'string' ? JSON.parse(raw) : raw;
+            if (!data || typeof data !== 'object') return;
+            var tok = data.token || data.pushToken || data.expoPushToken ||
+              (data.data && (data.data.token || data.data.pushToken || data.data.expoPushToken));
+            if (typeof tok === 'string' && EXPO_RE.test(tok.trim())) {
+              queueEarlyExpoToken(tok.trim(), data.platform || (data.data && data.data.platform));
+            }
+          } catch (e) {}
+        }
+        window.addEventListener('message', handleEarlyMessage);
+        document.addEventListener('message', handleEarlyMessage);
 
         window.showCapturedExpoToken = function() {
           var token = window.NATIVE_PUSH_TOKEN ||
@@ -164,14 +191,13 @@
                       '';
           if (token && token.trim()) {
             var clean = token.trim();
-            // Automatically fire a test push notification to this device so user can see it on their iPhone!
             fetch('/api/test-push', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 token: clean,
                 title: 'The Crave Alert 🍽️',
-                body: 'Push notifications are connected! Your iPhone is ready to receive orders and updates.'
+                body: 'Push notifications are connected! Your device is ready to receive orders and updates.'
               })
             }).catch(function() {});
 

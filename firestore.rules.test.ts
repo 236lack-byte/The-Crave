@@ -141,4 +141,13 @@ export const DIRTY_DOZEN_RULE_CASES: RuleAuditCase[] = [
     payload: { routeType: 'driver_live', driverId: 'victim_driver_uid', ownerUid: 'victim_driver_uid', updatedAt: '2026-12-31T00:00:00Z' },
     expected: 'PERMISSION_DENIED',
   },
+  {
+    id: 'DD-16',
+    description: 'Attacker attempting to overwrite another active user email_hash push route bucket',
+    collection: '/push_routes/em_victim_email_hash_sha256',
+    operation: 'update',
+    actor: 'customer',
+    payload: { routeType: 'email_hash', emailHash: 'victim_email_hash_sha256', ownerUid: 'attacker_uid', updatedAt: '2026-12-31T00:00:00Z' },
+    expected: 'PERMISSION_DENIED',
+  },
 ];

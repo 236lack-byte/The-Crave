@@ -226,6 +226,7 @@ const DISMISSED_LATE_WAIT_REFS_KEY = 'crave_dismissed_late_wait_refs_v1';
 interface PendingPaystackDraft {
   reference: string;
   attemptedReferences: string[];
+  checkedUnpaidRefs?: string[];
   customerId: string;
   customerEmail: string;
   restaurantId: string;
@@ -3743,13 +3744,36 @@ export default function Order() {
     let createdOrderId = '';
     let alreadyExisted = false;
 
-    const existingOrderSnap = await getDocs(
-      query(collection(db, 'orders'), where('paystackReference', '==', reference))
-    );
-    if (!existingOrderSnap.empty) {
-      createdOrderId = existingOrderSnap.docs[0].id;
-      alreadyExisted = true;
-    } else {
+    try {
+      const lockSnap = await getDoc(doc(db, 'paystack_fulfilled_refs', reference));
+      if (lockSnap.exists() && lockSnap.data()?.orderId) {
+        createdOrderId = String(lockSnap.data()?.orderId || '');
+        alreadyExisted = true;
+      }
+    } catch {
+      // Proceed to customer-scoped check / atomic transaction below
+    }
+
+    if (!createdOrderId && (user?.uid || sanitizedOrderData.customerId)) {
+      try {
+        const customerUidForCheck = user?.uid || sanitizedOrderData.customerId;
+        const existingOrderSnap = await getDocs(
+          query(
+            collection(db, 'orders'),
+            where('customerId', '==', customerUidForCheck),
+            where('paystackReference', '==', reference)
+          )
+        );
+        if (!existingOrderSnap.empty) {
+          createdOrderId = existingOrderSnap.docs[0].id;
+          alreadyExisted = true;
+        }
+      } catch {
+        // Fallback to atomic runTransaction below
+      }
+    }
+
+    if (!createdOrderId) {
       const txResult = await runTransaction(db, async (tx) => {
         const lockRef = doc(db, 'paystack_fulfilled_refs', reference);
         const lockSnap = await tx.get(lockRef);
@@ -3807,6 +3831,8 @@ export default function Order() {
     setDoc(
       doc(db, 'pending_paystack_checkouts', reference),
       {
+        reference,
+        customerId: user?.uid || sanitizedOrderData.customerId || '',
         status: 'completed',
         orderId: createdOrderId,
         completedAt: now,
@@ -3852,7 +3878,14 @@ export default function Order() {
       }
 
       try {
-        const resp = await fetch(`/api/paystack/verify/${encodeURIComponent(cleanRef)}`);
+        const verifyHeaders: Record<string, string> = {};
+        if (user) {
+          const tok = await user.getIdToken().catch(() => '');
+          if (tok) verifyHeaders.Authorization = `Bearer ${tok}`;
+        }
+        const resp = await fetch(`/api/paystack/verify/${encodeURIComponent(cleanRef)}`, {
+          headers: verifyHeaders
+        });
         const data = await resp.json().catch(() => ({}));
 
         if (resp.ok && data?.status === 'success') {
@@ -3889,13 +3922,17 @@ export default function Order() {
 
   const recoverFromPaystackServer = async (
     candidateRefs: string[],
-    expectedAmountZar?: number
+    expectedAmountZar?: number,
+    draftCreatedAtMs?: number
   ): Promise<any[]> => {
     if (!user) return [];
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 8000);
     try {
       const idToken = await user.getIdToken();
       const resp = await fetch('/api/paystack/recover-recent', {
         method: 'POST',
+        signal: controller.signal,
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${idToken}`
@@ -3903,6 +3940,7 @@ export default function Order() {
         body: JSON.stringify({
           candidateReferences: candidateRefs.filter(Boolean),
           expectedAmount: expectedAmountZar && expectedAmountZar > 0 ? expectedAmountZar : 0,
+          draftCreatedAtMs: typeof draftCreatedAtMs === 'number' && draftCreatedAtMs > 0 ? draftCreatedAtMs : 0,
           includeTest: Boolean(isTargetTheCrave && isAuthorizedTestUser)
         })
       });
@@ -3912,6 +3950,8 @@ export default function Order() {
     } catch (err) {
       console.warn('[Paystack Recovery] Server recovery check failed:', err);
       return [];
+    } finally {
+      clearTimeout(timeoutId);
     }
   };
 
@@ -3921,8 +3961,8 @@ export default function Order() {
     draftSnapshot?: PendingPaystackDraft | null,
     plannedRefundDebtRepaid: number = 0,
     plannedCodDebtRepaid: number = 0
-  ) => {
-    if (fulfillingRefSet.current.has(reference)) return;
+  ): Promise<boolean> => {
+    if (fulfillingRefSet.current.has(reference)) return true;
     fulfillingRefSet.current.add(reference);
     try {
       const existingDraft = draftSnapshot || loadPendingPaystackDraft();
@@ -3965,11 +4005,16 @@ export default function Order() {
 
       setPaymentErrorNotice(null);
       setPaymentStatusMessage(null);
+      return true;
     } catch (saveErr: any) {
       console.error('Payment was confirmed by Paystack, but saving order encountered an error:', saveErr);
       setPaymentStatusMessage(null);
+      setPaymentErrorNotice(
+        `We confirmed payment (Ref: ${reference}), but saving the order hit a snag (${saveErr?.message || 'permission or network issue'}). Please try again.`
+      );
       setPendingRecoveryRef(reference);
       setActiveLateWatchRef(reference);
+      return false;
     } finally {
       fulfillingRefSet.current.delete(reference);
     }
@@ -4103,6 +4148,7 @@ export default function Order() {
       prevDraft &&
       prevDraft.customerId === (user?.uid || '') &&
       prevDraft.restaurantId === (cart[0]?.restaurantId || activeRest?.id || '');
+    const checkedUnpaidRefs = sameContext && Array.isArray(prevDraft.checkedUnpaidRefs) ? prevDraft.checkedUnpaidRefs : [];
     const prevRefs = sameContext && Array.isArray(prevDraft.attemptedReferences) ? prevDraft.attemptedReferences : [];
     const attemptedReferences = Array.from(new Set([freshRef, ...prevRefs])).slice(0, 8);
 
@@ -4137,6 +4183,7 @@ export default function Order() {
     const draft: PendingPaystackDraft = stripUndefinedDeep({
       reference: freshRef,
       attemptedReferences,
+      checkedUnpaidRefs,
       customerId: user?.uid || '',
       customerEmail: (profile?.email || user?.email || '').trim().toLowerCase(),
       restaurantId: cart[0]?.restaurantId || activeRest?.id || '',
@@ -4211,43 +4258,71 @@ export default function Order() {
       return null;
     }
 
-    // Automatic duplicate-charge protection before opening a new checkout window
-    const existingDraft = loadPendingPaystackDraft();
-    const candidateRefs: string[] = [];
-    if (pendingRecoveryRef) candidateRefs.push(pendingRecoveryRef);
-    if (existingDraft?.reference) candidateRefs.push(existingDraft.reference);
-    if (Array.isArray(existingDraft?.attemptedReferences)) {
-      candidateRefs.push(...existingDraft.attemptedReferences);
-    }
-    const uniqueRefs = Array.from(new Set(candidateRefs.filter(Boolean))).slice(0, 6);
+    try {
+      // Automatic duplicate-charge protection before opening a new checkout window
+      const existingDraft = loadPendingPaystackDraft();
+      const sameCustomerDraft =
+        existingDraft &&
+        existingDraft.customerId === (user?.uid || '') &&
+        existingDraft.restaurantId === (cart[0]?.restaurantId || selectedRestaurant?.id || '');
 
-    const sameCustomerDraft =
-      existingDraft &&
-      existingDraft.customerId === (user?.uid || '') &&
-      existingDraft.restaurantId === (cart[0]?.restaurantId || selectedRestaurant?.id || '');
-
-    if (uniqueRefs.length > 0 && sameCustomerDraft) {
-      setPaymentStatusMessage('Checking previous payment attempt with Paystack before charging...');
-      const matches = await recoverFromPaystackServer(uniqueRefs, totalPrice);
-      if (matches.length > 0) {
-        const bestMatch = matches[0];
-        setPaymentStatusMessage(`Confirmed your previous Paystack payment (Ref: ${bestMatch.reference}). Completing your order now...`);
+      if (sameCustomerDraft && existingDraft.confirmedVerifyData && existingDraft.reference) {
+        setPaymentStatusMessage(`Confirmed your previous Paystack payment (Ref: ${existingDraft.reference}). Completing your order now...`);
         await fulfillConfirmedPaystackPayment(
-          bestMatch.reference,
-          bestMatch,
+          existingDraft.reference,
+          existingDraft.confirmedVerifyData,
           existingDraft,
           plannedRefundDebtRepaid,
           plannedCodDebtRepaid
         );
         return null;
       }
+
+      const alreadyCheckedSet = new Set(
+        sameCustomerDraft && Array.isArray(existingDraft?.checkedUnpaidRefs) ? existingDraft.checkedUnpaidRefs : []
+      );
+      const candidateRefs: string[] = [];
+      if (pendingRecoveryRef) candidateRefs.push(pendingRecoveryRef);
+      if (existingDraft?.reference) candidateRefs.push(existingDraft.reference);
+      if (Array.isArray(existingDraft?.attemptedReferences)) {
+        candidateRefs.push(...existingDraft.attemptedReferences);
+      }
+      const uncheckedRefs = Array.from(new Set(candidateRefs.filter(Boolean)))
+        .filter((ref) => !alreadyCheckedSet.has(ref))
+        .slice(0, 6);
+
+      if (uncheckedRefs.length > 0 && sameCustomerDraft) {
+        setPaymentStatusMessage('Checking previous payment attempt with Paystack before charging...');
+        const matches = await recoverFromPaystackServer(uncheckedRefs, totalPrice, existingDraft?.createdAtMs);
+        if (matches.length > 0) {
+          const bestMatch = matches[0];
+          setPaymentStatusMessage(`Confirmed your previous Paystack payment (Ref: ${bestMatch.reference}). Completing your order now...`);
+          await fulfillConfirmedPaystackPayment(
+            bestMatch.reference,
+            bestMatch,
+            existingDraft,
+            plannedRefundDebtRepaid,
+            plannedCodDebtRepaid
+          );
+          return null;
+        }
+        // Mark these references as already checked & unpaid so subsequent taps open Paystack immediately
+        savePendingPaystackDraft({
+          ...existingDraft,
+          checkedUnpaidRefs: Array.from(new Set([...(existingDraft.checkedUnpaidRefs || []), ...uncheckedRefs])).slice(0, 20),
+          attemptedReferences: (existingDraft.attemptedReferences || []).filter((r) => !uncheckedRefs.includes(r))
+        });
+        setPendingRecoveryRef(null);
+        setPaymentStatusMessage(null);
+      }
+
+      const freshRef = `CRV-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+      await createPendingCheckoutSnapshot(freshRef, plannedRefundDebtRepaid, plannedCodDebtRepaid);
+      paystackOpenedAtRef.current = { reference: freshRef, openedAtMs: Date.now() };
+      return freshRef;
+    } finally {
       setPaymentStatusMessage(null);
     }
-
-    const freshRef = `CRV-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
-    await createPendingCheckoutSnapshot(freshRef, plannedRefundDebtRepaid, plannedCodDebtRepaid);
-    paystackOpenedAtRef.current = { reference: freshRef, openedAtMs: Date.now() };
-    return freshRef;
   };
 
   const handlePaymentSuccess = async (
@@ -4338,7 +4413,7 @@ export default function Order() {
       }
 
       const refs = Array.from(new Set([attemptedReference, ...(currentDraft?.attemptedReferences || [])]));
-      const recovered = await recoverFromPaystackServer(refs, totalPrice);
+      const recovered = await recoverFromPaystackServer(refs, totalPrice, currentDraft?.createdAtMs);
       if (recovered.length > 0) {
         const best = recovered[0];
         await fulfillConfirmedPaystackPayment(
@@ -4364,6 +4439,16 @@ export default function Order() {
           currentDraft,
           gwStatus || 'popup_closed_after_attempt'
         );
+      } else {
+        // Popup closed/cancelled without payment: mark refs checked & unpaid so retrying Secure Checkout opens Paystack immediately
+        if (currentDraft) {
+          savePendingPaystackDraft({
+            ...currentDraft,
+            checkedUnpaidRefs: Array.from(new Set([...(currentDraft.checkedUnpaidRefs || []), ...refs])).slice(0, 20),
+            attemptedReferences: (currentDraft.attemptedReferences || []).filter((r) => !refs.includes(r))
+          });
+        }
+        setPendingRecoveryRef(null);
       }
     } catch (err) {
       console.warn('[Paystack onClose] Verification check note:', err);
@@ -4447,8 +4532,11 @@ export default function Order() {
         return;
       }
 
-      const refs = Array.from(new Set([savedDraft.reference, ...(savedDraft.attemptedReferences || [])]));
-      const matches = await recoverFromPaystackServer(refs, savedDraft.totalAmountValue);
+      const alreadyCheckedOnMount = new Set(savedDraft.checkedUnpaidRefs || []);
+      const refs = Array.from(new Set([savedDraft.reference, ...(savedDraft.attemptedReferences || [])]))
+        .filter((r) => !alreadyCheckedOnMount.has(r));
+      if (refs.length === 0) return;
+      const matches = await recoverFromPaystackServer(refs, savedDraft.totalAmountValue, savedDraft.createdAtMs);
       if (!cancelled && matches.length > 0) {
         const best = matches[0];
         await fulfillConfirmedPaystackPayment(
@@ -9387,25 +9475,32 @@ const PaystackGateway = memo(({
       if (onBeforeOpen) {
         const resolvedRef = await onBeforeOpen(plannedRefundDebtRecovery, plannedCodDebtRecovery);
         if (!resolvedRef) {
-          // Prior payment was recovered and order completed — do not open Paystack again
+          // Prior payment was recovered and order completed (or error notice displayed) — do not open Paystack again
           return;
         }
         freshRef = resolvedRef;
       }
+    } catch (prepErr) {
+      console.error('[PaystackGateway] Failed preparing checkout attempt:', prepErr);
+      return;
     } finally {
       setIsPreparingAttempt(false);
     }
 
-    initializePayment({
-      config: { ...config, reference: freshRef },
-      onSuccess: (resp: any) =>
-        onSuccess(
-          { ...(resp || {}), reference: resp?.reference || freshRef },
-          plannedRefundDebtRecovery,
-          plannedCodDebtRecovery
-        ),
-      onClose: () => onClose(freshRef, plannedRefundDebtRecovery, plannedCodDebtRecovery),
-    });
+    try {
+      initializePayment({
+        config: { ...config, reference: freshRef },
+        onSuccess: (resp: any) =>
+          onSuccess(
+            { ...(resp || {}), reference: resp?.reference || freshRef },
+            plannedRefundDebtRecovery,
+            plannedCodDebtRecovery
+          ),
+        onClose: () => onClose(freshRef, plannedRefundDebtRecovery, plannedCodDebtRecovery),
+      });
+    } catch (payInitErr) {
+      console.error('[PaystackGateway] Could not open Paystack popup:', payInitErr);
+    }
   };
 
   return (

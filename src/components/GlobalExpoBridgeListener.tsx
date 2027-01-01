@@ -3,11 +3,11 @@ import { useNavigate } from 'react-router-dom';
 import { useNativeAppResume } from '../hooks/useNativeAppResume';
 import {
   initExpoPushTokenListeners,
-  relinkPushTokenToUser,
   savePushTokenToUserAccount,
   setActivePushRestaurantId,
   hasConfirmedPushTokenForUser,
-  clearNativePushTokens,
+  getActiveExpoPushToken,
+  getActiveExpoPlatform,
   AUTO_LOGOUT_REASON_KEY,
   PENDING_AUTO_LOGOUT_KEY,
   AUTO_LOGOUT_REASON_MISSING_PUSH_TOKEN,
@@ -48,37 +48,40 @@ export const GlobalExpoBridgeListener: React.FC = () => {
   }, []);
 
   // A native token can arrive before Firebase finishes restoring the signed-in
-  // account. Re-associate it once the user's UID/email/restaurantId is known so restaurant orders
-  // can resolve the correct account token instead of leaving it anonymous.
+  // account. Re-associate this device's own token once the user's UID/role/restaurantId is known
+  // without overwriting local state with tokens from other devices on the same account.
   useEffect(() => {
     setActivePushRestaurantId(profile?.restaurantId || null);
     if (!user?.uid || typeof window === 'undefined') return;
     const win = window as any;
-    const token = win.NATIVE_PUSH_TOKEN ||
-                  win.expoPushToken ||
-                  localStorage.getItem('crave_native_push_token') ||
-                  localStorage.getItem('native_expo_push_token');
     const resolvedRole = profile?.role || (isOwner ? 'owner' : undefined);
-    if (typeof token === 'string' && token.trim()) {
-      void savePushTokenToUserAccount(token, user.uid, profile?.restaurantId || undefined, resolvedRole);
-    } else if (typeof profile?.pushToken === 'string' && profile.pushToken.trim()) {
-      void savePushTokenToUserAccount(profile.pushToken, user.uid, profile?.restaurantId || undefined, resolvedRole);
-    }
-    if (Array.isArray(profile?.pushTokens)) {
-      for (const extraToken of profile.pushTokens) {
-        if (typeof extraToken === 'string' && extraToken.trim() && extraToken.trim() !== String(token || profile?.pushToken || '').trim()) {
-          void savePushTokenToUserAccount(extraToken, user.uid, profile?.restaurantId || undefined, resolvedRole);
-        }
+
+    const syncDeviceToken = () => {
+      const token = getActiveExpoPushToken();
+      if (token) {
+        void savePushTokenToUserAccount(token, user.uid, profile?.restaurantId || undefined, resolvedRole, {
+          platform: getActiveExpoPlatform(),
+        });
       }
-    }
-    relinkPushTokenToUser(user, profile?.restaurantId || undefined);
-    if (win.ReactNativeWebView?.postMessage) {
+    };
+
+    syncDeviceToken();
+
+    if (!getActiveExpoPushToken() && win.ReactNativeWebView?.postMessage) {
       try {
         win.ReactNativeWebView.postMessage(JSON.stringify({ type: 'GET_PUSH_TOKEN' }));
         win.ReactNativeWebView.postMessage(JSON.stringify({ type: 'REQUEST_PUSH_TOKEN' }));
       } catch {}
     }
-  }, [user?.uid, user?.email, profile?.restaurantId, profile?.role, profile?.pushToken, isOwner]);
+
+    const onExpoTokenReceived = () => {
+      syncDeviceToken();
+    };
+    window.addEventListener('craveExpoTokenReceived', onExpoTokenReceived);
+    return () => {
+      window.removeEventListener('craveExpoTokenReceived', onExpoTokenReceived);
+    };
+  }, [user?.uid, user?.email, profile?.restaurantId, profile?.role, isOwner]);
 
   const role = profile?.role;
   const targetRoleKey = (() => {
@@ -117,21 +120,17 @@ export const GlobalExpoBridgeListener: React.FC = () => {
     if (typeof window === 'undefined' || !user?.uid) return;
 
     const retryPushTokenSyncIfNeeded = () => {
-      if (!isMobileAppWebView()) return;
+      const cachedToken = getActiveExpoPushToken();
+      if (!isMobileAppWebView() && !cachedToken) return;
       if (nativeAuthBusy) return;
-      if (hasConfirmedPushTokenForUser(user.uid, profile?.restaurantId)) return;
+      const resolvedRole = profile?.role || (isOwner ? 'owner' : undefined);
+      if (hasConfirmedPushTokenForUser(user.uid, profile?.restaurantId, resolvedRole)) return;
 
       const win = window as any;
-      const cachedToken =
-        win.NATIVE_PUSH_TOKEN ||
-        win.expoPushToken ||
-        localStorage.getItem('crave_native_push_token') ||
-        localStorage.getItem('native_expo_push_token') ||
-        (typeof profile?.pushToken === 'string' ? profile.pushToken : null);
-      const resolvedRole = profile?.role || (isOwner ? 'owner' : undefined);
-
-      if (typeof cachedToken === 'string' && cachedToken.trim()) {
-        void savePushTokenToUserAccount(cachedToken, user.uid, profile?.restaurantId || undefined, resolvedRole);
+      if (cachedToken) {
+        void savePushTokenToUserAccount(cachedToken, user.uid, profile?.restaurantId || undefined, resolvedRole, {
+          platform: getActiveExpoPlatform(),
+        });
       } else if (win.ReactNativeWebView?.postMessage) {
         try {
           win.ReactNativeWebView.postMessage(JSON.stringify({ type: 'GET_PUSH_TOKEN' }));
@@ -153,7 +152,7 @@ export const GlobalExpoBridgeListener: React.FC = () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('nativeAppResume', retryPushTokenSyncIfNeeded);
     };
-  }, [user?.uid, user?.email, profile?.restaurantId, profile?.role, profile?.pushToken, isOwner, nativeAuthBusy]);
+  }, [user?.uid, user?.email, profile?.restaurantId, profile?.role, isOwner, nativeAuthBusy]);
 
   // Detect if user logged in on external mobile browser (outside app wrapper) and trigger return to app
   useEffect(() => {

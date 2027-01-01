@@ -9,7 +9,7 @@ import {
   verifyFirebaseToken,
   resolvePaystackSecretKey
 } from "../firebaseBackend.js";
-import { extractFirebaseIdToken } from "../authAndRest.js";
+import { extractFirebaseIdToken, requestAuthStorage } from "../authAndRest.js";
 import {
   collectCustomerPushTokensServer,
   sendExpoPushNotification,
@@ -729,12 +729,38 @@ export function registerPaystackRoutes(
     let existingOrderId: string | null = null;
     if (db) {
       try {
-        const existingSnap = await db.collection('orders').where('paystackReference', '==', safeRef).limit(1).get();
-        if (!existingSnap.empty) {
-          existingOrderId = existingSnap.docs[0].id;
+        const lockSnap = await db.collection('paystack_fulfilled_refs').doc(safeRef).get();
+        if (lockSnap.exists && lockSnap.data()?.orderId) {
+          existingOrderId = String(lockSnap.data()?.orderId || '');
         }
-      } catch (e) {
-        console.warn("Could not check existing order for paystackReference:", e);
+      } catch {}
+
+      if (!existingOrderId) {
+        const idToken = extractFirebaseIdToken(req);
+        if (idToken) {
+          try {
+            const decoded = await verifyFirebaseToken(idToken);
+            const callerUid = String(decoded?.uid || decoded?.user_id || decoded?.sub || '').trim();
+            if (callerUid) {
+              const existingSnap = await db
+                .collection('orders')
+                .where('customerId', '==', callerUid)
+                .where('paystackReference', '==', safeRef)
+                .limit(1)
+                .get();
+              if (!existingSnap.empty) {
+                existingOrderId = existingSnap.docs[0].id;
+              }
+            }
+          } catch {}
+        } else {
+          try {
+            const existingSnap = await db.collection('orders').where('paystackReference', '==', safeRef).limit(1).get();
+            if (!existingSnap.empty) {
+              existingOrderId = existingSnap.docs[0].id;
+            }
+          } catch {}
+        }
       }
     }
 
@@ -854,7 +880,21 @@ export function registerPaystackRoutes(
     }), { merge: true });
 
     // Check immediately if Paystack or an existing order already succeeded right at the start of watch
-    const existingOrderSnap = await db.collection('orders').where('paystackReference', '==', safeRef).limit(1).get();
+    const existingLockSnap = await db.collection('paystack_fulfilled_refs').doc(safeRef).get();
+    if (existingLockSnap.exists && existingLockSnap.data()?.orderId) {
+      return res.status(200).json({
+        status: 'completed',
+        reference: safeRef,
+        orderId: String(existingLockSnap.data()?.orderId || '')
+      });
+    }
+
+    const existingOrderSnap = await db
+      .collection('orders')
+      .where('customerId', '==', callerUid)
+      .where('paystackReference', '==', safeRef)
+      .limit(1)
+      .get();
     if (!existingOrderSnap.empty) {
       const exDoc = existingOrderSnap.docs[0];
       const done = await fulfillLatePaystackOrderOnServer(safeRef, {
@@ -911,133 +951,187 @@ export function registerPaystackRoutes(
     ).slice(0, 10) as string[];
     const expectedAmountZar = Number(req.body?.expectedAmount || 0);
     const expectedAmountCents = expectedAmountZar > 0 ? Math.round(expectedAmountZar * 100) : 0;
+    const draftCreatedAtMs = Number(req.body?.draftCreatedAtMs || 0);
     const includeTest = Boolean(req.body?.includeTest);
 
-    const candidateKeys = await getPaystackCandidateKeys();
-    const keysToSearch = includeTest
-      ? candidateKeys
-      : candidateKeys.filter(k => k.startsWith('sk_live_'));
-    const effectiveKeys = keysToSearch.length > 0 ? keysToSearch : candidateKeys;
+    return requestAuthStorage.run({ idToken }, async () => {
+      const candidateKeys = await getPaystackCandidateKeys();
+      const keysToSearch = includeTest
+        ? candidateKeys
+        : candidateKeys.filter(k => k.startsWith('sk_live_'));
+      const effectiveKeys = keysToSearch.length > 0 ? keysToSearch : candidateKeys;
 
-    if (effectiveKeys.length === 0) {
-      return res.status(200).json({ status: "not_found", matches: [] });
-    }
-
-    const foundMap = new Map<string, any>();
-
-    const checkOrderExistsForRef = async (ref: string): Promise<boolean> => {
-      if (!db) return false;
-      try {
-        const snap = await db.collection('orders').where('paystackReference', '==', ref).limit(1).get();
-        return !snap.empty;
-      } catch {
-        return false;
+      if (effectiveKeys.length === 0) {
+        return res.status(200).json({ status: "not_found", matches: [] });
       }
-    };
 
-    // 1. Check any explicit candidate references first
-    for (const ref of candidateReferences) {
-      if (await checkOrderExistsForRef(ref)) continue;
+      const foundMap = new Map<string, any>();
 
-      let ownsPendingCheckout = false;
+      // Pre-load all references already belonging to callerUid's existing orders (customerId-scoped for Firestore rules)
+      const customerOrderRefs = new Set<string>();
       if (db) {
         try {
-          const pSnap = await db.collection('pending_paystack_checkouts').doc(ref).get();
-          if (pSnap.exists) {
-            const pData = pSnap.data() || {};
-            if (pData.customerId === callerUid || String(pData.customerEmail || '').toLowerCase() === callerEmail) {
-              ownsPendingCheckout = true;
+          const customerOrdersSnap = await db
+            .collection('orders')
+            .where('customerId', '==', callerUid)
+            .get();
+          customerOrdersSnap.forEach((docSnap: any) => {
+            const pRef = String(docSnap.data()?.paystackReference || '').trim();
+            if (pRef) customerOrderRefs.add(pRef);
+          });
+        } catch (ordListErr) {
+          console.warn("[Recover-recent] Could not pre-load customer orders:", ordListErr);
+        }
+      }
+
+      const checkOrderExistsForRef = async (ref: string): Promise<boolean> => {
+        if (!ref) return false;
+        if (customerOrderRefs.has(ref)) return true;
+        if (!db) return false;
+
+        try {
+          const lockSnap = await db.collection('paystack_fulfilled_refs').doc(ref).get();
+          if (lockSnap.exists && lockSnap.data()?.orderId) {
+            customerOrderRefs.add(ref);
+            return true;
+          }
+        } catch {}
+
+        try {
+          const pendingSnap = await db.collection('pending_paystack_checkouts').doc(ref).get();
+          if (pendingSnap.exists) {
+            const p = pendingSnap.data() || {};
+            if (p.status === 'completed' || p.orderId) {
+              customerOrderRefs.add(ref);
+              return true;
             }
           }
         } catch {}
+
+        try {
+          const snap = await db
+            .collection('orders')
+            .where('customerId', '==', callerUid)
+            .where('paystackReference', '==', ref)
+            .limit(1)
+            .get();
+          if (!snap.empty) {
+            customerOrderRefs.add(ref);
+            return true;
+          }
+        } catch {}
+
+        return false;
+      };
+
+      // 1. Check any explicit candidate references first
+      for (const ref of candidateReferences) {
+        if (await checkOrderExistsForRef(ref)) continue;
+
+        let ownsPendingCheckout = false;
+        if (db) {
+          try {
+            const pSnap = await db.collection('pending_paystack_checkouts').doc(ref).get();
+            if (pSnap.exists) {
+              const pData = pSnap.data() || {};
+              if (pData.customerId === callerUid || String(pData.customerEmail || '').toLowerCase() === callerEmail) {
+                ownsPendingCheckout = true;
+              }
+            }
+          } catch {}
+        }
+
+        for (const key of effectiveKeys) {
+          try {
+            const resp = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(ref)}`, {
+              headers: { Authorization: `Bearer ${key}` }
+            });
+            const payload = await resp.json();
+            if (payload?.status && String(payload?.data?.status || '').toLowerCase() === 'success') {
+              const tx = payload.data;
+              const txEmail = String(tx?.customer?.email || '').trim().toLowerCase();
+              if (txEmail === callerEmail || ownsPendingCheckout) {
+                const paystackDomain = tx?.domain === 'live' ? 'live' : 'test';
+                const isLiveGateway = paystackDomain === 'live' && key.startsWith('sk_live_');
+                foundMap.set(tx.reference, {
+                  reference: tx.reference,
+                  amountCents: Number(tx.amount || 0),
+                  amountZar: Math.round(Number(tx.amount || 0)) / 100,
+                  paidAt: tx.paid_at || tx.created_at || new Date().toISOString(),
+                  channel: tx.channel || 'card',
+                  gatewayMode: isLiveGateway ? 'live' : 'test',
+                  isLiveGateway,
+                  domain: paystackDomain,
+                  amountMatched: expectedAmountCents > 0 ? Math.abs(Number(tx.amount || 0) - expectedAmountCents) <= 150 : true,
+                  data: tx
+                });
+                break;
+              }
+            }
+          } catch (err) {
+            console.warn("Recover-recent ref verify error:", err);
+          }
+        }
       }
+
+      // 2. Query recent successful Paystack transactions for this customer's email (scoped to active checkout window / last 2h)
+      const fallbackWindowMs = 2 * 60 * 60 * 1000;
+      const cutoffMs = draftCreatedAtMs > 0
+        ? Math.max(Date.now() - fallbackWindowMs, draftCreatedAtMs - 5 * 60 * 1000)
+        : Date.now() - fallbackWindowMs;
 
       for (const key of effectiveKeys) {
         try {
-          const resp = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(ref)}`, {
+          const listResp = await fetch(`https://api.paystack.co/transaction?status=success&perPage=30`, {
             headers: { Authorization: `Bearer ${key}` }
           });
-          const payload = await resp.json();
-          if (payload?.status && String(payload?.data?.status || '').toLowerCase() === 'success') {
-            const tx = payload.data;
+          const listPayload = await listResp.json();
+          const txList = Array.isArray(listPayload?.data) ? listPayload.data : [];
+
+          for (const tx of txList) {
+            if (!tx?.reference || foundMap.has(tx.reference)) continue;
+            if (String(tx.status || '').toLowerCase() !== 'success') continue;
             const txEmail = String(tx?.customer?.email || '').trim().toLowerCase();
-            if (txEmail === callerEmail || ownsPendingCheckout) {
-              const paystackDomain = tx?.domain === 'live' ? 'live' : 'test';
-              const isLiveGateway = paystackDomain === 'live' && key.startsWith('sk_live_');
-              foundMap.set(tx.reference, {
-                reference: tx.reference,
-                amountCents: Number(tx.amount || 0),
-                amountZar: Math.round(Number(tx.amount || 0)) / 100,
-                paidAt: tx.paid_at || tx.created_at || new Date().toISOString(),
-                channel: tx.channel || 'card',
-                gatewayMode: isLiveGateway ? 'live' : 'test',
-                isLiveGateway,
-                domain: paystackDomain,
-                amountMatched: expectedAmountCents > 0 ? Math.abs(Number(tx.amount || 0) - expectedAmountCents) <= 150 : true,
-                data: tx
-              });
-              break;
-            }
+            if (txEmail !== callerEmail) continue;
+
+            const txTimeMs = new Date(tx.paid_at || tx.created_at || 0).getTime();
+            if (txTimeMs && txTimeMs < cutoffMs) continue;
+
+            const amountCents = Number(tx.amount || 0);
+            const amountMatched = expectedAmountCents > 0 ? Math.abs(amountCents - expectedAmountCents) <= 150 : true;
+            if (expectedAmountCents > 0 && !amountMatched) continue;
+
+            if (await checkOrderExistsForRef(tx.reference)) continue;
+
+            const paystackDomain = tx?.domain === 'live' ? 'live' : 'test';
+            const isLiveGateway = paystackDomain === 'live' && key.startsWith('sk_live_');
+            foundMap.set(tx.reference, {
+              reference: tx.reference,
+              amountCents,
+              amountZar: Math.round(amountCents) / 100,
+              paidAt: tx.paid_at || tx.created_at || new Date().toISOString(),
+              channel: tx.channel || 'card',
+              gatewayMode: isLiveGateway ? 'live' : 'test',
+              isLiveGateway,
+              domain: paystackDomain,
+              amountMatched,
+              data: tx
+            });
           }
         } catch (err) {
-          console.warn("Recover-recent ref verify error:", err);
+          console.warn("Recover-recent transaction list error:", err);
         }
       }
-    }
 
-    // 2. Query recent successful Paystack transactions for this customer's email (last 24h)
-    const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
-    for (const key of effectiveKeys) {
-      try {
-        const listResp = await fetch(`https://api.paystack.co/transaction?status=success&perPage=30`, {
-          headers: { Authorization: `Bearer ${key}` }
-        });
-        const listPayload = await listResp.json();
-        const txList = Array.isArray(listPayload?.data) ? listPayload.data : [];
+      const matches = Array.from(foundMap.values()).sort((a, b) => {
+        if (a.amountMatched !== b.amountMatched) return a.amountMatched ? -1 : 1;
+        return new Date(b.paidAt || 0).getTime() - new Date(a.paidAt || 0).getTime();
+      });
 
-        for (const tx of txList) {
-          if (!tx?.reference || foundMap.has(tx.reference)) continue;
-          if (String(tx.status || '').toLowerCase() !== 'success') continue;
-          const txEmail = String(tx?.customer?.email || '').trim().toLowerCase();
-          if (txEmail !== callerEmail) continue;
-
-          const txTimeMs = new Date(tx.paid_at || tx.created_at || 0).getTime();
-          if (txTimeMs && txTimeMs < cutoffMs) continue;
-
-          const amountCents = Number(tx.amount || 0);
-          const amountMatched = expectedAmountCents > 0 ? Math.abs(amountCents - expectedAmountCents) <= 150 : true;
-          if (expectedAmountCents > 0 && !amountMatched) continue;
-
-          if (await checkOrderExistsForRef(tx.reference)) continue;
-
-          const paystackDomain = tx?.domain === 'live' ? 'live' : 'test';
-          const isLiveGateway = paystackDomain === 'live' && key.startsWith('sk_live_');
-          foundMap.set(tx.reference, {
-            reference: tx.reference,
-            amountCents,
-            amountZar: Math.round(amountCents) / 100,
-            paidAt: tx.paid_at || tx.created_at || new Date().toISOString(),
-            channel: tx.channel || 'card',
-            gatewayMode: isLiveGateway ? 'live' : 'test',
-            isLiveGateway,
-            domain: paystackDomain,
-            amountMatched,
-            data: tx
-          });
-        }
-      } catch (err) {
-        console.warn("Recover-recent transaction list error:", err);
-      }
-    }
-
-    const matches = Array.from(foundMap.values()).sort((a, b) => {
-      if (a.amountMatched !== b.amountMatched) return a.amountMatched ? -1 : 1;
-      return new Date(b.paidAt || 0).getTime() - new Date(a.paidAt || 0).getTime();
-    });
-
-    return res.status(200).json({
-      status: matches.length > 0 ? "found" : "not_found",
-      matches
+      return res.status(200).json({
+        status: matches.length > 0 ? "found" : "not_found",
+        matches
+      });
     });
   });
 
@@ -1437,13 +1531,25 @@ export function registerPaystackRoutes(
     };
   }
 
-  async function isPaystackRefAlreadyLinkedToOrderServer(reference: string): Promise<boolean> {
+  async function isPaystackRefAlreadyLinkedToOrderServer(reference: string, customerId?: string): Promise<boolean> {
     if (!db || !reference) return false;
     try {
-      const orderSnap = await db.collection('orders').where('paystackReference', '==', reference).limit(1).get();
-      if (!orderSnap.empty) return true;
       const lockSnap = await db.collection('paystack_fulfilled_refs').doc(reference).get();
       if (lockSnap.exists && lockSnap.data()?.orderId) return true;
+      const pendingSnap = await db.collection('pending_paystack_checkouts').doc(reference).get();
+      if (pendingSnap.exists && (pendingSnap.data()?.orderId || pendingSnap.data()?.status === 'completed')) return true;
+      if (customerId) {
+        const orderSnap = await db
+          .collection('orders')
+          .where('customerId', '==', customerId)
+          .where('paystackReference', '==', reference)
+          .limit(1)
+          .get();
+        if (!orderSnap.empty) return true;
+      } else {
+        const orderSnap = await db.collection('orders').where('paystackReference', '==', reference).limit(1).get();
+        if (!orderSnap.empty) return true;
+      }
     } catch {}
     return false;
   }
@@ -1463,7 +1569,7 @@ export function registerPaystackRoutes(
     if (!extraRef || !activeOrderId || extraRef === activeRef) {
       return { createdOrUpdated: false };
     }
-    if (await isPaystackRefAlreadyLinkedToOrderServer(extraRef)) {
+    if (await isPaystackRefAlreadyLinkedToOrderServer(extraRef, String(activeOrderData?.customerId || '').trim())) {
       return { createdOrUpdated: false };
     }
 

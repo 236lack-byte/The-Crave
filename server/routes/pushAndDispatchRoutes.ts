@@ -23,6 +23,8 @@ import {
   STAFF_ROUTE_ROLES,
   hashPushEmail,
   upsertPushRouteToken,
+  upsertPushRouteTokenDetailed,
+  UpsertPushRouteResult,
   removePushRouteToken,
   clearDriverLivePushRoute,
   readPushRouteTokens,
@@ -211,7 +213,9 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
         return res.status(200).json({ success: true, message: "Push token disassociated on logout." });
       }
 
-      console.log(`[Expo Push] Registering push token "${resolvedToken.substring(0, 25)}..." for user: ${userId} (${resolvedEmailLower || 'no-email'})`);
+      console.log(
+        `[Expo Push] Registering push token "${resolvedToken.substring(0, 25)}..." platform=${platform || 'unknown'} role=${resolvedRole} user=${userId} (${resolvedEmailLower || 'no-email'})`
+      );
 
       const assignedRestaurantIds = await resolveVerifiedAssignedRestaurantIds(userId, resolvedEmailLower);
       const primaryRestaurantId = requestedRestaurantId && assignedRestaurantIds.has(requestedRestaurantId)
@@ -228,13 +232,14 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
             .map((t: unknown) => (typeof t === 'string' ? t.trim() : ''))
             .filter((t: string) => isValidExpoPushToken(t));
         }
-        const updatedTokens = Array.from(new Set([...existingTokens, resolvedToken]));
+        const dedupedWithoutCurrent = existingTokens.filter((t) => t !== resolvedToken);
+        const updatedTokens = [...dedupedWithoutCurrent, resolvedToken].slice(-45);
         await userDoc.set({
           pushToken: resolvedToken,
           pushTokens: updatedTokens,
           pushTokenUpdatedAt: FieldValue.serverTimestamp()
         }, { merge: true }).catch((uErr: any) => {
-          console.warn("[Expo Push] Non-fatal users doc token merge note:", uErr?.message || uErr);
+          console.warn(`[Expo Push] Users doc token merge note for ${userId}:`, uErr?.message || uErr);
         });
       }
 
@@ -263,13 +268,21 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
       }
       tokenPayload.restaurantId = primaryRestaurantId || null;
 
-      await tokenDocRef.set(tokenPayload, { merge: true });
+      let tokenDocError: string | null = null;
+      await tokenDocRef.set(tokenPayload, { merge: true }).catch((tokErr: any) => {
+        tokenDocError = tokErr?.message || String(tokErr);
+        console.error(
+          `[Expo Push] Failed saving push_tokens doc for user=${userId} (${resolvedEmailLower || 'no-email'}) platform=${platform || 'unknown'}:`,
+          tokenDocError
+        );
+      });
 
       const emailHash = hashPushEmail(resolvedEmailLower);
-      const routeOps: Array<{ label: string; promise: Promise<boolean> }> = [
+      const routeOps: Array<{ label: string; critical: boolean; promise: Promise<UpsertPushRouteResult> }> = [
         {
           label: `uid_${userId}`,
-          promise: upsertPushRouteToken({
+          critical: true,
+          promise: upsertPushRouteTokenDetailed({
             routeType: 'user',
             key: userId,
             ownerUid: userId,
@@ -280,7 +293,8 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
         ...(emailHash
           ? [{
               label: `em_${emailHash}`,
-              promise: upsertPushRouteToken({
+              critical: true,
+              promise: upsertPushRouteTokenDetailed({
                 routeType: 'email_hash',
                 key: emailHash,
                 ownerUid: userId,
@@ -293,7 +307,8 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
         ...((STAFF_ROUTE_ROLES as readonly string[]).includes(resolvedRole)
           ? [{
               label: `role_${resolvedRole}`,
-              promise: upsertPushRouteToken({
+              critical: false,
+              promise: upsertPushRouteTokenDetailed({
                 routeType: 'role',
                 key: resolvedRole,
                 role: resolvedRole,
@@ -305,7 +320,8 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
           : []),
         ...Array.from(assignedRestaurantIds).map((rid) => ({
           label: `rest_${rid}`,
-          promise: upsertPushRouteToken({
+          critical: true,
+          promise: upsertPushRouteTokenDetailed({
             routeType: 'restaurant',
             key: rid,
             restaurantId: rid,
@@ -316,10 +332,25 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
           })
         }))
       ];
+
       const routeResults = await Promise.allSettled(routeOps.map((op) => op.promise));
+      const criticalFailures: Array<{ route: string; error: string }> = [];
+      if (tokenDocError) {
+        criticalFailures.push({ route: 'push_tokens', error: tokenDocError });
+      }
       routeResults.forEach((result, idx) => {
-        if (result.status === 'rejected' || (result.status === 'fulfilled' && !result.value)) {
-          console.warn(`[PushRoute] Sync warning for ${routeOps[idx]?.label}:`, result.status === 'rejected' ? result.reason : 'write returned false');
+        const op = routeOps[idx];
+        if (result.status === 'rejected') {
+          const reason = result.reason?.message || String(result.reason);
+          console.error(`[PushRoute] Sync error for ${op.label}:`, reason);
+          if (op.critical) criticalFailures.push({ route: op.label, error: reason });
+        } else if (!result.value.ok) {
+          const errMsg = result.value.error || 'write returned false';
+          if (op.critical) {
+            criticalFailures.push({ route: op.label, error: errMsg });
+          } else {
+            console.warn(`[PushRoute] Non-critical sync warning for ${op.label}:`, errMsg);
+          }
         }
       });
 
@@ -349,15 +380,31 @@ export function registerPushAndDispatchRoutes(app: express.Express, server: http
         void dispatchMissedOrdersForRestaurant(rid);
       }
 
+      if (criticalFailures.length > 0) {
+        console.error(
+          `[Expo Push] Critical push persistence failure for user=${userId} (${resolvedEmailLower || 'no-email'}) platform=${platform || 'unknown'} role=${resolvedRole}:`,
+          criticalFailures
+        );
+        return res.status(500).json({
+          success: false,
+          partialWrite: true,
+          error: `Critical push route persistence failed (${criticalFailures.map((f) => `${f.route}: ${f.error}`).join('; ')})`,
+          failedRoutes: criticalFailures.map((f) => f.route),
+          pushToken: resolvedToken,
+          assignedRestaurantIds: Array.from(assignedRestaurantIds)
+        });
+      }
+
       return res.status(200).json({ 
         success: true, 
         message: "Push token registered successfully!",
         pushToken: resolvedToken,
+        platform: platform || 'unknown',
         assignedRestaurantIds: Array.from(assignedRestaurantIds)
       });
     } catch (err: any) {
       console.error("[Expo Push] Error saving push token to database:", err?.message || err);
-      return res.status(500).json({ success: false, error: "Failed to save push token" });
+      return res.status(500).json({ success: false, error: err?.message || "Failed to save push token" });
     }
   });
 

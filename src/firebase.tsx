@@ -4,6 +4,9 @@ import {
   resetPushTokenSyncState,
   clearNativePushTokens,
   disassociatePushTokenOnLogout,
+  relinkPushTokenToUser,
+  getActiveExpoPushToken,
+  isValidExpoPushToken,
   PENDING_AUTO_LOGOUT_KEY,
   AUTO_LOGOUT_REASON_KEY,
 } from './services/pushNotificationService';
@@ -263,10 +266,14 @@ if (typeof window !== 'undefined') {
 
           if (typeof window !== 'undefined' && (window as any).ReactNativeWebView?.postMessage) {
             userCredential.user.getIdToken().then((token) => {
-              (window as any).ReactNativeWebView.postMessage(
-                JSON.stringify({ type: 'AUTH_SUCCESS', token })
-              );
+              const wv = (window as any).ReactNativeWebView;
+              wv.postMessage(JSON.stringify({ type: 'AUTH_SUCCESS', token }));
+              wv.postMessage(JSON.stringify({ type: 'GET_PUSH_TOKEN' }));
+              wv.postMessage(JSON.stringify({ type: 'REQUEST_PUSH_TOKEN' }));
             }).catch(() => {});
+          }
+          if (userCredential.user) {
+            relinkPushTokenToUser(userCredential.user);
           }
 
           return userCredential;
@@ -358,10 +365,14 @@ if (typeof window !== 'undefined') {
           }
           if (typeof window !== 'undefined' && (window as any).ReactNativeWebView?.postMessage) {
             userCredential.user.getIdToken().then((token) => {
-              (window as any).ReactNativeWebView.postMessage(
-                JSON.stringify({ type: 'AUTH_SUCCESS', token })
-              );
+              const wv = (window as any).ReactNativeWebView;
+              wv.postMessage(JSON.stringify({ type: 'AUTH_SUCCESS', token }));
+              wv.postMessage(JSON.stringify({ type: 'GET_PUSH_TOKEN' }));
+              wv.postMessage(JSON.stringify({ type: 'REQUEST_PUSH_TOKEN' }));
             }).catch(() => {});
+          }
+          if (userCredential.user) {
+            relinkPushTokenToUser(userCredential.user);
           }
           return userCredential;
         })
@@ -1220,7 +1231,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             setLoading(true);
             try {
               const credential = GoogleAuthProvider.credential(idToken, payload.accessToken);
-              await signInWithCredential(auth, credential);
+              const credResult = await signInWithCredential(auth, credential);
+              if (credResult?.user) {
+                void notifyWebViewAuthSuccess(credResult.user);
+              }
             } finally {
               endNativeAuth();
             }
@@ -1244,7 +1258,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             beginNativeAuth();
             setLoading(true);
             try {
-              await signInWithCustomToken(auth, token);
+              const credResult = await signInWithCustomToken(auth, token);
+              if (credResult?.user) {
+                void notifyWebViewAuthSuccess(credResult.user);
+              }
             } finally {
               endNativeAuth();
             }
@@ -1435,7 +1452,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const notifyWebViewAuthSuccess = async (firebaseUser?: User | null) => {
-    if (!firebaseUser || typeof window === 'undefined' || !(window as any).ReactNativeWebView?.postMessage) return;
+    if (!firebaseUser || typeof window === 'undefined') return;
+    relinkPushTokenToUser(firebaseUser);
+    if (!(window as any).ReactNativeWebView?.postMessage) return;
     try {
       const idToken = await firebaseUser.getIdToken();
       (window as any).ReactNativeWebView.postMessage(JSON.stringify({ type: 'AUTH_SUCCESS', token: idToken }));
@@ -1497,7 +1516,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const currentUid = currentUser?.uid;
         const currentEmail = currentUser?.email || null;
         const idToken = currentUser ? await currentUser.getIdToken().catch(() => '') : '';
-        const pushTok = localStorage.getItem('crave_native_push_token') || localStorage.getItem('native_expo_push_token') || win.NATIVE_PUSH_TOKEN || win.expoPushToken;
+        const pushTok = getActiveExpoPushToken();
         if (options?.clearCachedPushToken) {
           clearNativePushTokens();
         } else {
@@ -1505,7 +1524,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
         if (currentUid) {
           const cleanupTasks: Promise<any>[] = [];
-          if (pushTok) {
+          if (pushTok && isValidExpoPushToken(pushTok)) {
             cleanupTasks.push(
               disassociatePushTokenOnLogout({
                 userId: currentUid,
